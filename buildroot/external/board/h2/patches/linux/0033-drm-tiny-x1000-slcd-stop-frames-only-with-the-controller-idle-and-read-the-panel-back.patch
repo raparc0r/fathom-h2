@@ -1,0 +1,390 @@
+From: Fathom <fathom@localhost>
+Subject: [PATCH] drm/tiny: x1000-slcd: stop frames only with the controller idle, and read the panel back
+
+Since patch 0030 the frame DMA was stopped (a client's last frame, before
+the next client's first) as soon as the end-of-frame interrupt had come.
+That interrupt comes before the frame's last bytes have left the controller:
+stopped then, those bytes stay in it and go out with the next commands, the
+window (column and page address) the next client's first frame sets, which
+gets them as its parameters. The panel's window is then a row or two high:
+the screen stays frozen on its last picture but for a line where every new
+frame goes, until the next client's start. Neither the bootloader nor the
+panel's setup sets the window, and the bootloader doesn't reset the panel,
+so a broken window outlasts a restart until the player draws.
+
+Seen on the H2 after a test client's last frame and on the next start (the
+player's, or a test client's), and reported by an F20 user since 0.25.0. On
+the H2, with a test client then another: with the stop as it was, the
+second client's screen was frozen but for a line each time (2 of 2), and so
+was the next one's even with the fix on (the bytes left by the stop before
+it); with the controller idle first, every client drew the whole screen
+(6 of 6, a start of the player included).
+
+- The stop waits for MSTATE.BUSY to clear and 1 ms more before stopping the
+  DMA, and for BUSY again before the bus settings change (as the driver did
+  before 0030, with its polled wait).
+- A sysfs file, "panel", reads the panel back through its pins (as Rockbox
+  does to tell its panels apart), with frames held back meanwhile: ID,
+  power mode (sleep, display on), address mode, pixel format, display mode
+  (inversion), status. Writing hex bytes sends a command and its parameters
+  ("2a 00 00 01 3f" and "2b 00 00 00 ef" set the whole screen again). It
+  can't read the window back. Data is PA0-7, WR PB17, DC PB20, switched to
+  GPIO and back; RD and CS are GPIOs already.
+
+Upstream-Status: Pending
+---
+--- a/drivers/gpu/drm/tiny/x1000-slcd.c
++++ b/drivers/gpu/drm/tiny/x1000-slcd.c
+@@ -24,6 +24,9 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/property.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/sysfs.h>
+ 
+ #include <drm/clients/drm_client_setup.h>
+ #include <drm/drm_atomic_helper.h>
+@@ -100,6 +103,25 @@
+ 
+ #define SLCD_CLOCK_HZ		20000000
+ 
++/*
++ * The panel read back through its pins, as Rockbox does to tell its panels
++ * apart: data on PA0-7, WR on PB17, DC on PB20 (the lcd-8bit group, switched
++ * to GPIO for the read and back), RD and CS already GPIOs. Board-specific:
++ * the Eros Q family's wiring.
++ */
++#define GPIO_PHYS		0x10010000
++#define GPIO_PORT_B		0x100
++#define GPIO_PIN		0x00
++#define GPIO_INT		0x10
++#define GPIO_MSK		0x20
++#define GPIO_PAT1		0x30
++#define GPIO_PAT0		0x40
++#define GPIO_SET		0x04
++#define GPIO_CLR		0x08
++#define PANEL_DATA_PINS		0xffu		/* port A */
++#define PANEL_WR		BIT(17)		/* port B */
++#define PANEL_DC		BIT(20)		/* port B */
++
+ enum x1000_slcd_panel { PANEL_GC9308, PANEL_ILI9342C };
+ 
+ struct x1000_slcd {
+@@ -127,6 +149,8 @@
+ 	bool busy;			/* a frame is going out */
+ 	bool queued;			/* the other shadow waits to go next */
+ 	wait_queue_head_t wq;		/* woken at each end of frame */
++	bool held;			/* frames wait: the panel is being read */
++	void __iomem *gpio;		/* ports A and B (the panel read) */
+ 	enum x1000_slcd_panel panel;
+ 	/*
+ 	 * The panel is set up and awake (by the bootloader, which leaves the
+@@ -260,6 +284,14 @@
+ 	s->busy = false;
+ }
+ 
++/* The controller has sent everything to the panel (the end of a frame can come before its last pixels have left the FIFO) */
++static void x1000_slcd_settle(struct x1000_slcd *s)
++{
++	u32 st;
++
++	readl_poll_timeout_atomic(s->base + SLCD_MSTATE, st, !(st & MSTATE_BUSY), 0, 2000);
++}
++
+ /*
+  * Send the front shadow (s->lock held, or no interrupt). The frame DMA is
+  * idle; the controller reads the frame descriptor after the command one, so
+@@ -268,12 +300,10 @@
+ static void x1000_slcd_start_frame(struct x1000_slcd *s)
+ {
+ 	struct x1000_slcd_desc *d1 = s->dma_vaddr + DMA_OFF_DESC1;
+-	u32 st;
+ 
+ 	WRITE_ONCE(d1->sa, s->shadow_phys[s->front]);
+ 	wmb();
+-	/* (the end of a frame can come before its last pixels have left the FIFO) */
+-	readl_poll_timeout_atomic(s->base + SLCD_MSTATE, st, !(st & MSTATE_BUSY), 0, 2000);
++	x1000_slcd_settle(s);
+ 	writel(readl(s->base + SLCD_MCTRL) | MCTRL_DMA_START | MCTRL_DMA_MODE, s->base + SLCD_MCTRL);
+ 	s->busy = true;
+ }
+@@ -289,7 +319,7 @@
+ 	writel(state & ~STATE_EOF, s->base + SLCD_STATE);
+ 
+ 	spin_lock(&s->lock);
+-	if (s->queued) {
++	if (s->queued && !s->held) {
+ 		s->queued = false;
+ 		s->front = !s->front;
+ 		x1000_slcd_start_frame(s);
+@@ -341,10 +371,22 @@
+ 
+ 	if (!(readl(s->base + SLCD_CTRL) & CTRL_ENABLE))
+ 		goto out;
++	/*
++	 * Only with the controller idle. Callers have waited for the end of the
++	 * last frame, but the end-of-frame interrupt comes before its last bytes
++	 * have left the controller: stopped then, those bytes stay in it and go
++	 * out with the next commands, the window the next client's first frame
++	 * sets, which then gets them as its parameters (the panel's window a row
++	 * or two high: the screen frozen on its last picture, but for a line).
++	 */
++	if (readl_poll_timeout(s->base + SLCD_MSTATE, st, !(st & MSTATE_BUSY), 10, 20000))
++		dev_warn(s->dbidev.drm.dev, "controller still busy at the stop\n");
++	usleep_range(1000, 1500);
+ 	writel(readl(s->base + SLCD_CTRL) & ~CTRL_ENABLE, s->base + SLCD_CTRL);
+ 	writel(readl(s->base + SLCD_MCTRL) & ~MCTRL_DMA_TX_EN, s->base + SLCD_MCTRL);
+ 	if (readl_poll_timeout(s->base + SLCD_STATE, st, st & STATE_QD, 100, 50000))
+ 		dev_warn(s->dbidev.drm.dev, "frame DMA did not stop\n");
++	readl_poll_timeout(s->base + SLCD_MSTATE, st, !(st & MSTATE_BUSY), 10, 20000);
+ out:
+ 	writel(0, s->base + SLCD_STATE);
+ 	writel(0, s->base + SLCD_MCFG_NEW);
+@@ -490,15 +532,227 @@
+ 		return;
+ 	}
+ 	spin_lock_irq(&s->lock);
+-	if (s->busy) {
+-		s->queued = true;	/* the end of the frame going out sends it */
++	if (s->busy || s->held) {
++		s->queued = true;	/* the end of the frame going out (or the read) sends it */
+ 	} else {
+ 		s->front = buf;
+ 		x1000_slcd_start_frame(s);
+ 	}
+ 	spin_unlock_irq(&s->lock);
++}
++
++/*
++ * The panel through its pins (the sysfs file "panel"), with frames held back
++ * meanwhile: what it says of itself (ID, sleep, display on, inversion...),
++ * and a command sent to it by hand. To tell its panels apart Rockbox reads
++ * the ID the same way. What it can't say is its window (no command reads it
++ * back; nor does this panel give its memory back): a screen frozen but for a
++ * line reads as normal here. "2a 00 00 01 3f" and "2b 00 00 00 ef" set the
++ * whole screen again.
++ */
++struct x1000_slcd_pins {
++	u32 a[4], b[4];		/* INT, MSK, PAT1, PAT0 as they were */
++};
++static const unsigned int x1000_slcd_pin_regs[4] = { GPIO_INT, GPIO_MSK, GPIO_PAT1, GPIO_PAT0 };
++
++static void gpio_bits(void __iomem *port, unsigned int reg, u32 mask, u32 val)
++{
++	if (mask & val)
++		writel(mask & val, port + reg + GPIO_SET);
++	if (mask & ~val)
++		writel(mask & ~val, port + reg + GPIO_CLR);
+ }
+ 
++/* Data pins inputs, WR and DC outputs at rest (high); the controller's function kept to give back */
++static void x1000_slcd_pins_take(struct x1000_slcd *s, struct x1000_slcd_pins *p)
++{
++	void __iomem *a = s->gpio, *b = s->gpio + GPIO_PORT_B;
++	u32 wd = PANEL_WR | PANEL_DC;
++	int i;
++
++	for (i = 0; i < 4; i++) {
++		p->a[i] = readl(a + x1000_slcd_pin_regs[i]);
++		p->b[i] = readl(b + x1000_slcd_pin_regs[i]);
++	}
++	/* (GPIO first: the function's PAT bits as they are make outputs at high) */
++	gpio_bits(b, GPIO_INT, wd, 0);
++	gpio_bits(b, GPIO_PAT0, wd, wd);
++	gpio_bits(b, GPIO_MSK, wd, wd);
++	gpio_bits(b, GPIO_PAT1, wd, 0);
++	gpio_bits(a, GPIO_INT, PANEL_DATA_PINS, 0);
++	gpio_bits(a, GPIO_MSK, PANEL_DATA_PINS, PANEL_DATA_PINS);
++	gpio_bits(a, GPIO_PAT1, PANEL_DATA_PINS, PANEL_DATA_PINS);
++}
++
++static void x1000_slcd_pins_give(struct x1000_slcd *s, const struct x1000_slcd_pins *p)
++{
++	void __iomem *a = s->gpio, *b = s->gpio + GPIO_PORT_B;
++	u32 wd = PANEL_WR | PANEL_DC;
++
++	/* (the PAT bits while still GPIOs, then the function back) */
++	gpio_bits(a, GPIO_PAT1, PANEL_DATA_PINS, p->a[2]);
++	gpio_bits(a, GPIO_PAT0, PANEL_DATA_PINS, p->a[3]);
++	gpio_bits(a, GPIO_INT, PANEL_DATA_PINS, p->a[0]);
++	gpio_bits(a, GPIO_MSK, PANEL_DATA_PINS, p->a[1]);
++	gpio_bits(b, GPIO_PAT1, wd, p->b[2]);
++	gpio_bits(b, GPIO_PAT0, wd, p->b[3]);
++	gpio_bits(b, GPIO_INT, wd, p->b[0]);
++	gpio_bits(b, GPIO_MSK, wd, p->b[1]);
++}
++
++/* One byte written to the panel: a command (DC low) or a parameter */
++static void x1000_slcd_pins_send(struct x1000_slcd *s, u8 v, bool cmd)
++{
++	void __iomem *a = s->gpio, *b = s->gpio + GPIO_PORT_B;
++
++	gpio_bits(b, GPIO_PAT0, PANEL_DC, cmd ? 0 : PANEL_DC);
++	gpio_bits(b, GPIO_PAT0, PANEL_WR, 0);
++	gpio_bits(a, GPIO_PAT0, PANEL_DATA_PINS, v);
++	gpio_bits(a, GPIO_PAT1, PANEL_DATA_PINS, 0);		/* outputs */
++	udelay(1);
++	gpio_bits(b, GPIO_PAT0, PANEL_WR, PANEL_WR);		/* latched on WR's rising edge */
++	gpio_bits(b, GPIO_PAT0, PANEL_DC, PANEL_DC);
++	gpio_bits(a, GPIO_PAT1, PANEL_DATA_PINS, PANEL_DATA_PINS);	/* inputs again */
++	udelay(1);
++}
++
++/* A read command: its dummy byte, then @n bytes */
++static void x1000_slcd_pins_read(struct x1000_slcd *s, u8 cmd, u8 *v, int n)
++{
++	int i;
++
++	x1000_slcd_pins_send(s, cmd, true);
++	for (i = -1; i < n; i++) {
++		u8 b;
++
++		gpiod_set_value(s->rd, 1);	/* RD low */
++		udelay(1);
++		b = readl(s->gpio + GPIO_PIN) & 0xff;
++		gpiod_set_value(s->rd, 0);
++		udelay(1);
++		if (i >= 0)
++			v[i] = b;
++	}
++}
++
++/*
++ * Frames held back, and the controller done with the last one, so its pins can
++ * be borrowed (cmdlock held: no command goes through the controller meanwhile).
++ * False if frames can't be held (no end-of-frame interrupt, frames running).
++ */
++static bool x1000_slcd_hold(struct x1000_slcd *s)
++{
++	if (s->dma_on && s->irq <= 0)
++		return false;
++	spin_lock_irq(&s->lock);
++	s->held = true;
++	spin_unlock_irq(&s->lock);
++	if (s->dma_on && !wait_event_timeout(s->wq, !READ_ONCE(s->busy), HZ / 5)) {
++		spin_lock_irq(&s->lock);
++		s->held = false;
++		spin_unlock_irq(&s->lock);
++		return false;
++	}
++	x1000_slcd_settle(s);
++	return true;
++}
++
++/* Frames go again: the one that waited, if one did */
++static void x1000_slcd_release(struct x1000_slcd *s)
++{
++	spin_lock_irq(&s->lock);
++	s->held = false;
++	if (s->queued && !s->busy && s->dma_on) {
++		s->queued = false;
++		if (s->nshadows > 1)
++			s->front = !s->front;
++		x1000_slcd_start_frame(s);
++	}
++	spin_unlock_irq(&s->lock);
++	wake_up(&s->wq);
++}
++
++static struct x1000_slcd *x1000_slcd_of_dev(struct device *dev)
++{
++	struct drm_device *drm = dev_get_drvdata(dev);
++
++	return drm ? container_of(drm_to_mipi_dbi_dev(drm), struct x1000_slcd, dbidev) : NULL;
++}
++
++static ssize_t panel_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct x1000_slcd *s = x1000_slcd_of_dev(dev);
++	struct x1000_slcd_pins p;
++	u8 id[3], pm, madctl, pix, mode, st[4];
++
++	if (!s || !s->gpio)
++		return -ENODEV;
++	mutex_lock(&s->dbidev.dbi.cmdlock);
++	if (!x1000_slcd_hold(s)) {
++		mutex_unlock(&s->dbidev.dbi.cmdlock);
++		return -EBUSY;
++	}
++	x1000_slcd_pins_take(s, &p);
++	x1000_slcd_pins_read(s, MIPI_DCS_GET_DISPLAY_ID, id, 3);
++	x1000_slcd_pins_read(s, MIPI_DCS_GET_POWER_MODE, &pm, 1);
++	x1000_slcd_pins_read(s, MIPI_DCS_GET_ADDRESS_MODE, &madctl, 1);
++	x1000_slcd_pins_read(s, MIPI_DCS_GET_PIXEL_FORMAT, &pix, 1);
++	x1000_slcd_pins_read(s, MIPI_DCS_GET_DISPLAY_MODE, &mode, 1);
++	x1000_slcd_pins_read(s, MIPI_DCS_GET_DISPLAY_STATUS, st, 4);
++	x1000_slcd_pins_give(s, &p);
++	x1000_slcd_release(s);
++	mutex_unlock(&s->dbidev.dbi.cmdlock);
++	return sysfs_emit(buf, "id %02x%02x%02x power %02x (sleep %s, display %s) address %02x pixel %02x mode %02x (inversion %s) status %02x%02x%02x%02x\n",
++			  id[0], id[1], id[2], pm, pm & 0x10 ? "out" : "IN", pm & 0x04 ? "on" : "OFF",
++			  madctl, pix, mode, mode & 0x20 ? "on" : "off", st[0], st[1], st[2], st[3]);
++}
++
++/* "21" or "2a 00 00 01 3f": a command and its parameters, in hex, sent to the panel */
++static ssize_t panel_store(struct device *dev, struct device_attribute *attr,
++			   const char *buf, size_t len)
++{
++	struct x1000_slcd *s = x1000_slcd_of_dev(dev);
++	struct x1000_slcd_pins p;
++	char *copy, *rest, *tok;
++	u8 b[16];
++	int n = 0, i, ret = 0;
++
++	if (!s || !s->gpio)
++		return -ENODEV;
++	copy = rest = kstrndup(buf, len, GFP_KERNEL);
++	if (!copy)
++		return -ENOMEM;
++	while (!ret && (tok = strsep(&rest, " \t\n"))) {
++		if (!*tok)
++			continue;
++		ret = n < ARRAY_SIZE(b) ? kstrtou8(tok, 16, &b[n++]) : -E2BIG;
++	}
++	kfree(copy);
++	if (!ret && !n)
++		ret = -EINVAL;
++	if (ret)
++		return ret;
++	mutex_lock(&s->dbidev.dbi.cmdlock);
++	if (!x1000_slcd_hold(s)) {
++		mutex_unlock(&s->dbidev.dbi.cmdlock);
++		return -EBUSY;
++	}
++	x1000_slcd_pins_take(s, &p);
++	for (i = 0; i < n; i++)
++		x1000_slcd_pins_send(s, b[i], i == 0);
++	x1000_slcd_pins_give(s, &p);
++	x1000_slcd_release(s);
++	mutex_unlock(&s->dbidev.dbi.cmdlock);
++	return len;
++}
++static DEVICE_ATTR_RW(panel);
++
++static struct attribute *x1000_slcd_attrs[] = {
++	&dev_attr_panel.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(x1000_slcd);
++
+ /* Full-screen window: each DMA frame starts with "write memory start" */
+ static void x1000_slcd_window(struct mipi_dbi *dbi, int w, int h)
+ {
+@@ -741,6 +995,8 @@
+ 	if (IS_ERR(s->base))
+ 		return PTR_ERR(s->base);
+ 
++	s->gpio = devm_ioremap(dev, GPIO_PHYS, 2 * GPIO_PORT_B);	/* (the panel read: not fatal) */
++
+ 	s->clk = devm_clk_get_enabled(dev, "lcd");
+ 	if (IS_ERR(s->clk))
+ 		return dev_err_probe(dev, PTR_ERR(s->clk), "no LCD clock\n");
+@@ -852,6 +1108,7 @@
+ 	.driver = {
+ 		.name = "x1000-slcd",
+ 		.of_match_table = x1000_slcd_of_match,
++		.dev_groups = x1000_slcd_groups,
+ 	},
+ 	.probe = x1000_slcd_probe,
+ 	.remove = x1000_slcd_remove,
