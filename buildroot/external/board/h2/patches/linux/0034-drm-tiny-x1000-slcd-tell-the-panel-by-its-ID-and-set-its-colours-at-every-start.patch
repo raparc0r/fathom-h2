@@ -1,0 +1,118 @@
+From: Fathom <fathom@localhost>
+Subject: [PATCH] drm/tiny: x1000-slcd: tell the panel by its ID, and set its colours at every start
+
+An F20 user's screen has shown everything in negative since 0.25.0 (the
+boot logo too), and still does on 0.25.2, whose patch 0033 stops the stray
+commands that could leave a panel inverted. Their player most likely has
+an ILI9342C, the panel of the F20 and early HiFi Walkers. Nothing ever
+takes an inversion back on that panel:
+
+- Rockbox's bootloader never pulls the panel's reset low, and its ILI9342C
+  setup never sends "inversion off" (only its GC9308 setup sets inversion,
+  on). A restart therefore keeps the panel inverted, and so does the boot
+  logo.
+- This driver keeps the panel as the bootloader left it.
+- Every H2's device tree says GC9308, so the driver wouldn't know the
+  panel anyway.
+
+So:
+
+- When the bootloader left the panel lit, the probe reads its ID through
+  its pins, as Rockbox does to tell its panels apart: e30000 is an
+  ILI9342C, 009308 a GC9308. Anything else leaves the device tree's panel,
+  and the colours alone. The pins are borrowed as patch 0033's "panel"
+  file does, before any frame goes out.
+- A client's first frame says the inversion again: on for a GC9308, as its
+  setup has it, and off for an ILI9342C. That's only for a panel told by
+  its ID, since a wrong guess would invert. A panel left inverted is then
+  set right at the next start, and the boot logo after it too, as the
+  panel keeps it.
+
+Tested on the owner's H2, which has a GC9308. The ILI9342C side couldn't be
+tested here.
+
+- The ID reads 009308 ("panel id 009308: GC9308").
+- The boot logo and the player's colours are as before.
+- Inversion switched off by hand (the "panel" file, "20") turned the screen
+  negative, and the player's next start set it right again.
+- After a test client's near-black then red, the whole screen is red, so
+  patch 0033's fix still holds.
+
+Upstream-Status: Pending
+---
+--- a/drivers/gpu/drm/tiny/x1000-slcd.c
++++ b/drivers/gpu/drm/tiny/x1000-slcd.c
+@@ -152,6 +152,7 @@
+ 	bool held;			/* frames wait: the panel is being read */
+ 	void __iomem *gpio;		/* ports A and B (the panel read) */
+ 	enum x1000_slcd_panel panel;
++	bool panel_read;		/* told by its ID (x1000_slcd_identify) */
+ 	/*
+ 	 * The panel is set up and awake (by the bootloader, which leaves the
+ 	 * boot logo on it, or by an earlier enable): an enable keeps it as it
+@@ -636,6 +637,39 @@
+ }
+ 
+ /*
++ * Which panel this is, read from it (as Rockbox's bootloader tells its panels
++ * apart), when the bootloader left it lit; the device tree's guess otherwise.
++ * Every H2's device tree says GC9308, but some Eros Q family players (the
++ * F20, early HiFi Walkers) have an ILI9342C. At probe nothing else uses the
++ * pins yet and no frame is going out.
++ */
++static void x1000_slcd_identify(struct x1000_slcd *s)
++{
++	struct device *dev = s->dbidev.drm.dev;
++	struct x1000_slcd_pins p;
++	u8 id[3];
++
++	if (!s->panel_up || !s->gpio || !s->rd || !s->cs)
++		return;
++	x1000_slcd_settle(s);
++	gpiod_set_value_cansleep(s->rd, 0);	/* read strobe idle */
++	gpiod_set_value_cansleep(s->cs, 1);	/* selected, as the bootloader left it */
++	x1000_slcd_pins_take(s, &p);
++	x1000_slcd_pins_read(s, MIPI_DCS_GET_DISPLAY_ID, id, 3);
++	x1000_slcd_pins_give(s, &p);
++	s->panel_read = true;
++	if (id[0] == 0xe3 && id[1] == 0x00 && id[2] == 0x00)
++		s->panel = PANEL_ILI9342C;
++	else if (id[0] == 0x00 && id[1] == 0x93 && id[2] == 0x08)
++		s->panel = PANEL_GC9308;
++	else
++		s->panel_read = false;
++	dev_info(dev, "panel id %02x%02x%02x: %s\n", id[0], id[1], id[2],
++		 !s->panel_read ? "unknown, its colours left as they are" :
++		 s->panel == PANEL_ILI9342C ? "ILI9342C" : "GC9308");
++}
++
++/*
+  * Frames held back, and the controller done with the last one, so its pins can
+  * be borrowed (cmdlock held: no command goes through the controller meanwhile).
+  * False if frames can't be held (no end-of-frame interrupt, frames running).
+@@ -770,6 +804,16 @@
+ 	struct drm_rect all = DRM_RECT_INIT(0, 0, fb->width, fb->height);
+ 	int i;
+ 
++	/*
++	 * Colours as each panel's own setup has them (the GC9308 inverted, the
++	 * ILI9342C not), said again at every start: a stray command could leave
++	 * the panel inverted before patch 0033, and nothing else ever puts it
++	 * back (the bootloader neither resets the panel nor sets its inversion).
++	 * Only for a panel told by its ID: on a guess, a wrong one would invert.
++	 */
++	if (s->panel_read)
++		slcd_cmd(&s->dbidev.dbi, s->panel == PANEL_ILI9342C ?
++			 MIPI_DCS_EXIT_INVERT_MODE : MIPI_DCS_ENTER_INVERT_MODE);
+ 	x1000_slcd_window(&s->dbidev.dbi, fb->width, fb->height);
+ 	s->front = 0;
+ 	for (i = 0; i < s->nshadows; i++)
+@@ -1029,6 +1073,8 @@
+ 	s->rd = devm_gpiod_get_optional(dev, "rd", GPIOD_OUT_LOW);
+ 	if (IS_ERR(s->rd))
+ 		return dev_err_probe(dev, PTR_ERR(s->rd), "RD GPIO\n");
++
++	x1000_slcd_identify(s);
+ 
+ 	/* Descriptors, and two RGB565 shadow frames streamed by the controller (CMA-backed) */
+ 	s->shadow_size = x1000_slcd_mode.hdisplay * x1000_slcd_mode.vdisplay * 2;
