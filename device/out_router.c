@@ -49,6 +49,12 @@ static int r_idle(void *c, int what)
     (void)c;
     return cur()->idle ? cur()->idle(cur()->ctx, what) : 0;
 }
+/* (Bluetooth has none: its pause ends the stream) */
+static int r_pause_fades(void *c)
+{
+    (void)c;
+    return cur()->pause_fades ? cur()->pause_fades(cur()->ctx) : 0;
+}
 static int r_set_eq(void *c, const eq_profile_t *p)
 {
     (void)c;
@@ -62,7 +68,8 @@ void out_router_create(audio_output_t *out, const audio_output_t *alsa, const au
     *out = (audio_output_t){.open = r_open, .write = r_write, .delay = r_delay, .drain = r_drain, .flush = r_flush,
                             .pause = r_pause, .close = r_close, .describe = r_describe, .ctx = &R, .set_eq = r_set_eq,
                             .flush_soft = r_flush_soft, .join_depth = r_join_depth,
-                            .open_keeps = r_open_keeps, .wire_bits = r_wire_bits, .idle = r_idle};
+                            .open_keeps = r_open_keeps, .wire_bits = r_wire_bits, .idle = r_idle,
+                            .pause_fades = r_pause_fades};
 }
 
 void out_router_alsa(void *ctx, void *device)

@@ -65,7 +65,7 @@ int update_is_newer(const char *latest, const char *running)
     return cmp > 0 || (cmp == 0 && pr == 1);
 }
 
-int update_auto_due(long now, long last_ok, long last_try)
+int update_auto_due(int64_t now, int64_t last_ok, int64_t last_try)
 {
     if (now < last_ok || now < last_try) return 1;           /* the clock went back */
     return now - last_ok >= UPDATE_AUTO_EVERY && now - last_try >= UPDATE_AUTO_RETRY;
@@ -147,6 +147,7 @@ const char *update_error_text(int err)
     case UPDATE_ERR_INSTALL: return N_("Couldn't install the update");
     case UPDATE_ERR_CANCELLED: return N_("Update cancelled");
     case UPDATE_ERR_TOO_LONG: return N_("GitHub's answer was too long to read");
+    case UPDATE_ERR_UNINSTALL: return N_("An uninstall is waiting: finish or cancel it in Uninstall Fathom");
     default: return N_("Couldn't update");
     }
 }
@@ -672,6 +673,13 @@ int update_install(const char *card, const char *stage)
             }
             player_kept = 1;
         }
+        /* The copies on the card before the marker that says they're there:
+         * each copy's data was synced, but not its name (the rename into
+         * uImage.prev sits in the card's top folder, which only a sync
+         * writes), while the marker's own fsync writes the marker. Power
+         * lost between the two left "kept" with no uImage.prev, and a new
+         * kernel that won't start had nothing for h2boot to go back to. */
+        sync();
         char text[64];
         snprintf(text, sizeof text, "installing\n%s%s", kept ? "kept\n" : "", player_kept ? "player\n" : "");
         if (write_marker(mark, text)) return UPDATE_ERR_INSTALL;

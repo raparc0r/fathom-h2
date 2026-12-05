@@ -9,6 +9,25 @@
  * no use for it (it asks for one screen, "nowplaying", which ui.c knows).
  */
 
+int g_set_text_fail;
+
+/* A label's text set, then set without memory for its copy, then set again: how many
+ * times its copy would be freed when it goes (1; and the label deleted, once) */
+int ui_test_set_text_oom(void)
+{
+    lv_obj_t *l = lv_label_create(lv_layer_top());
+    set_text(l, "one");
+    g_set_text_fail = 1;
+    set_text(l, "two");
+    set_text(l, "three");
+    int frees = 0;
+    for (uint32_t i = 0; i < lv_obj_get_event_count(l); i++)
+        if (lv_event_dsc_get_cb(lv_obj_get_event_dsc(l, i)) == text_copy_free) frees++;
+    int ok = text_is(l, "three") && !strcmp(lv_label_get_text(l), "three");
+    lv_obj_delete(l);
+    return ok ? frees : -1;
+}
+
 /* Screenshots: the directory's answer (saved ones, in the simulator) before the picture. */
 static void rd_wait(void)
 {
@@ -159,6 +178,10 @@ static void show_named(const char *what)
         S.stack[0].sel = home_index(art ? H_ARTISTS : aart ? H_ALBUM_ARTISTS : H_ALBUMS);
         push_ui(art ? L_ARTISTS : aart ? L_ALBUM_ARTISTS : L_ALBUMS, art ? "Artists" : aart ? "Album artists" : "Albums", 0);
         S.stack[S.depth - 1].sel = S.stack[S.depth - 1].items.n > 2 ? 2 : 0;
+        open_context();
+    } else if (!strcmp(what, "homealbumsmenu") || !strcmp(what, "homesearchmenu")) {
+        /* Menu on Home's Albums (Shuffle all, Hide from Home), on Search (Hide from Home) */
+        S.stack[0].sel = home_index(!strcmp(what, "homealbumsmenu") ? H_ALBUMS : H_SEARCH);
         open_context();
     } else if (!strncmp(what, "pod", 3)) {
         /* Podcasts (the simulator's sample shows): "podcasts" the list, "podshow" a
@@ -386,6 +409,15 @@ static void show_named(const char *what)
         S.stack[0].sel = home_index(H_SETTINGS);
         push_ui(L_SETTINGS, "Settings", 0);
         push_ui(L_INTERFACE, "Interface", 0);
+    } else if (!strcmp(what, "display") || !strcmp(what, "darkkeys")) {   /* Settings > Display (> Keys with screen off) */
+        S.stack[0].sel = home_index(H_SETTINGS);
+        push_ui(L_SETTINGS, "Settings", 0);
+        S.stack[S.depth - 1].sel = SET_DISPLAY;
+        push_ui(L_DISPLAY, "Display", 0);
+        if (!strcmp(what, "darkkeys")) {
+            S.stack[S.depth - 1].sel = list_count(&S.stack[S.depth - 1]) - 1;
+            push_ui(L_DARK_KEYS, "Keys with screen off", 0);
+        }
     } else if (!strcmp(what, "sound")) {
         S.stack[0].sel = home_index(H_SETTINGS);
         push_ui(L_SETTINGS, "Settings", 0);
@@ -404,7 +436,10 @@ static void show_named(const char *what)
         S.stack[S.depth - 1].sel = SET_SOUND;
         push_ui(L_SOUND, "Sound", 0);
         push_ui(L_SIGNAL, "Signal path", 0);
-    } else if (!strcmp(what, "homeedit")) {
+    } else if (!strcmp(what, "homereload")) {    /* (the checks: Home's items read again from home.items, as at a start) */
+        home_load();
+    } else if (!strcmp(what, "homeedit") || !strcmp(what, "homeeditlong")) {
+        /* Settings > Interface > Home screen items: on its sixth row; "homeeditlong" on Shuffle all albums (the longest) */
         S.stack[0].sel = home_index(H_SETTINGS);
         push_ui(L_SETTINGS, "Settings", 0);
         S.stack[S.depth - 1].sel = SET_INTERFACE;
@@ -412,6 +447,8 @@ static void show_named(const char *what)
         S.stack[S.depth - 1].sel = 1;                /* (Home screen items) */
         push_ui(L_HOME_EDIT, "Home screen items", 0);
         S.stack[S.depth - 1].sel = 5;
+        for (int i = 0; i < H_N && !strcmp(what, "homeeditlong"); i++)
+            if (S.home_order[i] == H_SHUFFLE_ALBUMS) S.stack[S.depth - 1].sel = i;
     } else if (!strcmp(what, "songs")) {
         S.stack[0].sel = home_index(H_SONGS);
         push_ui(L_SONGS, "Songs", 0);

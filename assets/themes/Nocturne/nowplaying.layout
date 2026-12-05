@@ -2,16 +2,17 @@
 ; Additional terms under GPLv3 section 7: see LICENSE.
 ; Nocturne's Now Playing: the title large (a favourite's with a lavender heart
 ; before it), the artist in peach and the album in sky blue under it, what comes
-; next, and a thin mint bar with the times.
+; next, and a thin mint bar with the times. The artist, album and next stay put;
+; a title of two lines grows up from the artist, not down onto them.
 [layout]
 format = 1
 
 [screen]
 bg = bg
 
-[text title]
+[text title]                   ; its last line just above the artist; a second line goes up
 x = 24
-y = 20
+bottom = 140
 w = 272
 text = {title}
 font = title
@@ -21,14 +22,14 @@ x.favourite = 46               ; a favourite: the title moves right, a heart bef
 
 [image heart]                  ; a favourite song: a small heart in lavender before the title's first line
 x = 24
-y = 31
+level_with = title
 file = heart.png
 color = select_bg
 when = favourite
 
 [text artist]
 x = 24
-below = title, 8
+y = 82
 w = 272
 text = {artist}
 font = body

@@ -109,7 +109,7 @@ static int write_playlist(library_t *lib, int64_t id)
     dir_of(path, dir, sizeof dir);
 
     char tmp[1200];
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    if (file_tmp_name(tmp, sizeof tmp, path)) return -1;
     FILE *f = fopen(tmp, "we");
     if (!f) return -1;
     fputs("#EXTM3U\n#PLAYLIST:", f);

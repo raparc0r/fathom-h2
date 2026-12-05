@@ -74,15 +74,28 @@ static const char *zone_name(const char *p)
     return p - q >= 3 ? p : NULL;
 }
 
+/* A number of 1 to 3 digits (none in a rule is longer: hours up to 167);
+ * NULL if p has none, or more (ten digits overflowed an int) */
+static const char *num(const char *p, int *v)
+{
+    if (!isdigit((unsigned char)*p)) return NULL;
+    int n = 0;
+    for (int d = 0; isdigit((unsigned char)*p); d++) {
+        if (d == 3) return NULL;
+        n = n * 10 + (*p++ - '0');
+    }
+    *v = n;
+    return p;
+}
+
 /* [+-]hh[:mm[:ss]] as seconds */
 static const char *hms(const char *p, int *secs)
 {
     int sign = 1;
     if (*p == '+' || *p == '-') sign = *p++ == '-' ? -1 : 1;
-    if (!isdigit((unsigned char)*p)) return NULL;
     int v[3] = {0, 0, 0};
     for (int i = 0; i < 3; i++) {
-        while (isdigit((unsigned char)*p)) v[i] = v[i] * 10 + (*p++ - '0');
+        if (!(p = num(p, &v[i]))) return NULL;
         if (i < 2 && *p == ':' && isdigit((unsigned char)p[1])) p++;
         else break;
     }
@@ -92,11 +105,9 @@ static const char *hms(const char *p, int *secs)
 
 static const char *when(const char *p, tz_when_t *w)
 {
-    if (*p++ != 'M') return NULL;
-    if (sscanf(p, "%d.%d.%d", &w->m, &w->w, &w->d) != 3 || w->m < 1 || w->m > 12 || w->w < 1 || w->w > 5 ||
-        w->d < 0 || w->d > 6)
+    if (*p++ != 'M' || !(p = num(p, &w->m)) || *p++ != '.' || !(p = num(p, &w->w)) || *p++ != '.' ||
+        !(p = num(p, &w->d)) || w->m < 1 || w->m > 12 || w->w < 1 || w->w > 5 || w->d > 6)
         return NULL;
-    while (*p && *p != '/' && *p != ',') p++;
     w->secs = 7200;                                    /* (2:00 unless said) */
     if (*p == '/' && !(p = hms(p + 1, &w->secs))) return NULL;
     return p;

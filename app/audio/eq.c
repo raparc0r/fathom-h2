@@ -80,7 +80,9 @@ int eq_parse(const char *text, eq_profile_t *p, char *err, size_t cap)
         if (!strncasecmp(s, "Preamp:", 7)) {
             char *end;
             double d = strtod(s + 7, &end);
-            if (end == s + 7) { snprintf(err, cap, "line %d: no preamp value", lineno); return -1; }
+            /* (not a number: strtod reads "nan" as one, and the preamp worked
+             * out from it was whatever rounding NaN gives: undefined) */
+            if (end == s + 7 || isnan(d)) { snprintf(err, cap, "line %d: no preamp value", lineno); return -1; }
             p->preamp_db = d;
             preamp = 1;
             continue;

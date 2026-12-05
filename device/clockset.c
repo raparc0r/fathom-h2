@@ -14,14 +14,14 @@
 
 void clock_restore(void)
 {
-    long saved = settings_get_int("clock.last", 0);
-    if (saved > 0 && time(NULL) < saved) {
-        struct timeval tv = {saved + 1, 0};
+    long long saved = settings_get_i64("clock.last", 0);
+    if (saved > 0 && saved < DT_END && time(NULL) < saved) {
+        struct timeval tv = {(time_t)(saved + 1), 0};
         if (settimeofday(&tv, NULL)) perror("settimeofday");
     }
 }
 
-void clock_save(void) { settings_set_int("clock.last", (int)time(NULL)); }
+void clock_save(void) { settings_set_i64("clock.last", (long long)time(NULL)); }
 
 /* ---- the clock from HTTPS, where NTP gets no answer ----
  * fathom-ntp (the udhcpc hook) keeps trying NTP while Wi-Fi is up, and counts

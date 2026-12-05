@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include "library/tags.h"
+#include "test_flac.h"
 #include "test_util.h"
 
 typedef struct { unsigned char b[4096]; size_t n; } buf_t;
@@ -338,6 +339,106 @@ int main(void)
     CHECK(tags_read(path, &t) == 0 && t.compilation);
     CHECK_STR(t.album_artist, "Various Artists");
 
+    /* Frames compressed or encrypted are skipped, not read as text; a v2.3 frame's group
+     * byte comes before its body */
+    {
+        fr.n = 0;
+        static const char junk[] = "\0Zlib Junk";        /* (its encoding byte, then the "text") */
+        put(&fr, "TIT2", 4); put_be(&fr, sizeof junk - 1, 4); put_be(&fr, 0x0080, 2); put(&fr, junk, sizeof junk - 1);
+        put(&fr, "TALB", 4); put_be(&fr, sizeof junk - 1, 4); put_be(&fr, 0x0040, 2); put(&fr, junk, sizeof junk - 1);
+        static const char grouped[] = "\x07\0Grouped Artist";
+        put(&fr, "TPE1", 4); put_be(&fr, sizeof grouped - 1, 4); put_be(&fr, 0x0020, 2); put(&fr, grouped, sizeof grouped - 1);
+        snprintf(path, sizeof path, "%s/flags3.mp3", dir);
+        write_mp3(path, 3, 0, NULL, &fr, NULL);
+        CHECK(tags_read(path, &t) == 0);
+        CHECKF(!strstr(t.title, "Junk") && !strstr(t.album, "Junk"), "v2.3 compressed/encrypted read: %s / %s", t.title, t.album);
+        CHECK_STR(t.artist, "Grouped Artist");
+        fr.n = 0;
+        put(&fr, "TALB", 4); put_syncsafe(&fr, sizeof junk - 1); put_be(&fr, 0x0004, 2); put(&fr, junk, sizeof junk - 1);
+        text(&fr, 4, "TPE1", "Four Artist");
+        snprintf(path, sizeof path, "%s/flags4.mp3", dir);
+        write_mp3(path, 4, 0, NULL, &fr, NULL);
+        CHECK(tags_read(path, &t) == 0);
+        CHECKF(!strstr(t.album, "Junk"), "v2.4 encrypted read: %s", t.album);
+        CHECK_STR(t.artist, "Four Artist");
+    }
+
+    /* TXXX in UTF-16 (Mp3tag's ID3v2.3, Picard's): ReplayGain and the
+     * compilation flag were read only from Latin-1 and UTF-8 ones. With a
+     * byte-order mark on each text, on the description's alone (the value
+     * in its order), and big-endian with none (encoding 2) */
+    {
+        static const struct { int enc; const char *key, *val; int bom_val, le; } TX[] = {
+            {1, "REPLAYGAIN_TRACK_GAIN", "-6.50 dB", 1, 1}, {1, "replaygain_album_gain", "-7.25 dB", 0, 1},
+            {1, "REPLAYGAIN_TRACK_PEAK", "0.875", 1, 0}, {2, "REPLAYGAIN_ALBUM_PEAK", "0.5", 0, 0},
+            {1, "COMPILATION", "1", 1, 1},
+        };
+        fr.n = 0;
+        text(&fr, 3, "TPE1", "Wide Artist");
+        for (size_t i = 0; i < sizeof TX / sizeof *TX; i++) {
+            unsigned char body[200];
+            size_t n = 0;
+            for (int part = 0; part < 2; part++) {   /* the description (and its two NULs), then the value */
+                const char *s = part ? TX[i].val : TX[i].key;
+                if (TX[i].enc == 1 && (!part || TX[i].bom_val)) {
+                    body[n++] = TX[i].le ? 0xFF : 0xFE;
+                    body[n++] = TX[i].le ? 0xFE : 0xFF;
+                }
+                size_t sl = strlen(s) + (part ? 0 : 1);
+                for (size_t k = 0; k < sl; k++) {
+                    body[n++] = TX[i].le ? (unsigned char)s[k] : 0;
+                    body[n++] = TX[i].le ? 0 : (unsigned char)s[k];
+                }
+            }
+            frame(&fr, 3, "TXXX", TX[i].enc, body, n);
+        }
+        snprintf(path, sizeof path, "%s/txxx16.mp3", dir);
+        write_mp3(path, 3, 0, NULL, &fr, NULL);
+        CHECK(tags_read(path, &t) == 0);
+        CHECKF(t.has_rg_track && t.rg_track_gain == -6.5f && t.rg_track_peak == 0.875f, "track gain %d %.3f peak %.3f",
+               t.has_rg_track, t.rg_track_gain, t.rg_track_peak);
+        CHECKF(t.has_rg_album && t.rg_album_gain == -7.25f && t.rg_album_peak == 0.5f, "album gain %d %.3f peak %.3f",
+               t.has_rg_album, t.rg_album_gain, t.rg_album_peak);
+        CHECK(t.compilation);
+        CHECK_STR(t.album_artist, "Various Artists");
+    }
+
+    /* A ReplayGain gain past ±24 dB is a damaged tag: none (a "+1000 dB"
+     * played at the engine's +18 dB cap); the other gain, if sound, kept */
+    {
+        static const struct { const char *tg, *ag, *r128t, *r128a; int has_t; float t; int has_a; float a; } RG[] = {
+            {"+1000 dB", "-3.00 dB", NULL, NULL, 0, 0, 1, -3.0f},        /* the track's damaged, the album's kept */
+            {"-2.50 dB", "nan", NULL, NULL, 1, -2.5f, 0, 0},              /* and the other way round */
+            {"+24.00 dB", "-24.01 dB", NULL, NULL, 1, 24.0f, 0, 0},       /* (the limits) */
+            {"-24.00 dB", "inf", NULL, NULL, 1, -24.0f, 0, 0},
+            {"-99 dB", NULL, "-1280", "-10000", 1, 0.0f, 0, 0},           /* R128 in its place (-5 dB + 5); -34 dB: none */
+        };
+        for (size_t i = 0; i < sizeof RG / sizeof *RG; i++) {
+            snprintf(path, sizeof path, "%s/rg%zu.flac", dir, i);
+            CHECK(t_write_flac(path, &(t_flac_t){.frames = 441, .tags = {{"TITLE", "Gains"},
+                                                                         {"REPLAYGAIN_TRACK_GAIN", RG[i].tg},
+                                                                         {"REPLAYGAIN_ALBUM_GAIN", RG[i].ag},
+                                                                         {"R128_TRACK_GAIN", RG[i].r128t},
+                                                                         {"R128_ALBUM_GAIN", RG[i].r128a}}}) == 0);
+            memset(&t, 0, sizeof t);
+            CHECK(tags_read(path, &t) == 0);
+            CHECKF(t.has_rg_track == RG[i].has_t && (!t.has_rg_track || t.rg_track_gain == RG[i].t) &&
+                   t.has_rg_album == RG[i].has_a && (!t.has_rg_album || t.rg_album_gain == RG[i].a),
+                   "gains %zu: track %d %.2f album %d %.2f", i, t.has_rg_track, t.rg_track_gain, t.has_rg_album,
+                   t.rg_album_gain);
+        }
+        /* an MP3's TXXX the same */
+        fr.n = 0;
+        text(&fr, 3, "TIT2", "Loud Tag");
+        frame(&fr, 3, "TXXX", 0, "REPLAYGAIN_TRACK_GAIN\0" "+1000 dB", 30);
+        frame(&fr, 3, "TXXX", 0, "REPLAYGAIN_ALBUM_GAIN\0" "-4.00 dB", 30);
+        snprintf(path, sizeof path, "%s/rgloud.mp3", dir);
+        write_mp3(path, 3, 0, NULL, &fr, NULL);
+        CHECK(tags_read(path, &t) == 0);
+        CHECKF(!t.has_rg_track && t.has_rg_album && t.rg_album_gain == -4.0f, "MP3 gains: track %d album %d %.2f",
+               t.has_rg_track, t.has_rg_album, t.rg_album_gain);
+    }
+
     /* ID3v2.3 with an extended header (6 bytes, its size not counting itself):
      * read as a frame, it ended the tag */
     fr.n = 0;
@@ -655,6 +756,40 @@ int main(void)
         CHECK(tags_picture_at(path, &off, &plen) == -1);
         unlink(path);
         alarm(0);
+    }
+
+    /* A text longer than a field (255 bytes) is cut at a character's start: a
+     * long title in Japanese (three bytes a character) ended in half of one.
+     * A FLAC's comment, an ID3v2.4 frame in UTF-8 and one in UTF-16 */
+    {
+        char longjp[400];
+        size_t n = 0;
+        longjp[n++] = 'a';                             /* (so that 255 falls inside a character) */
+        while (n + 3 < 300) { memcpy(longjp + n, "\xE4\xBA\xA4", 3); n += 3; }   /* 交 */
+        longjp[n] = '\0';
+        snprintf(path, sizeof path, "%s/longjp.flac", dir);
+        CHECK(t_write_flac(path, &(t_flac_t){.frames = 441, .tags = {{"TITLE", longjp}, {"ARTIST", longjp}}}) == 0);
+        CHECK(tags_read(path, &t) == 0);
+        CHECKF(strlen(t.title) == 253 && !memcmp(t.title, longjp, 253), "FLAC: %zu bytes", strlen(t.title));
+        CHECK(!strcmp(t.title, t.artist));
+        unlink(path);
+        fr.n = 0;
+        longjp[0] = 'b';                               /* ("bb": 253, where ID3 text stops, falls inside a character) */
+        memmove(longjp + 1, longjp, strlen(longjp) + 1);
+        frame(&fr, 4, "TIT2", 3, longjp, strlen(longjp));
+        unsigned char u16[700];
+        size_t un = 0;
+        u16[un++] = 0xFF, u16[un++] = 0xFE;
+        for (int k = 0; k < 120; k++) u16[un++] = 0xA4, u16[un++] = 0x4E;   /* (交, 120 of them) */
+        frame(&fr, 4, "TALB", 1, u16, un);
+        snprintf(path, sizeof path, "%s/longjp.mp3", dir);
+        write_mp3(path, 4, 0, NULL, &fr, NULL);
+        CHECK(tags_read(path, &t) == 0);
+        CHECKF(strlen(t.title) % 3 == 2 && strlen(t.title) >= 250 && !memcmp(t.title, longjp, strlen(t.title)),
+               "MP3: %zu bytes", strlen(t.title));
+        CHECKF(strlen(t.album) % 3 == 0 && strlen(t.album) >= 249 && !memcmp(t.album, longjp + 2, strlen(t.album)),
+               "MP3 UTF-16: %zu bytes", strlen(t.album));
+        unlink(path);
     }
 
     const char *names[] = {"v22", "v23ext", "v24ext", "v1only", "both", "Bare Name"};

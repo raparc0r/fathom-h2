@@ -55,7 +55,7 @@ set(FATHOM_SRC_PLAYER
 
 # The interface: what needs no LVGL, and what does
 set(FATHOM_SRC_UI_BASE
-  ${_r}/ui/theme.c ${_r}/ui/coverflow.c ${_r}/ui/glyphpack.c ${_r}/ui/layout.c)
+  ${_r}/ui/theme.c ${_r}/ui/coverflow.c ${_r}/ui/glyphpack.c ${_r}/ui/layout.c ${_r}/ui/fontcov.c)
 set(FATHOM_SRC_UI
   ${_r}/ui/fonts.c ${_r}/ui/assets.c ${_r}/ui/ui.c ${_r}/ui/ui_graphs.c ${_r}/ui/ui_lyrics.c
   ${_r}/ui/ui_layout.c ${_r}/ui/ui_covers.c
@@ -72,7 +72,9 @@ set(FATHOM_SRC_UI
   ${_r}/ui/ui_typing.c
   ${_r}/ui/ui_scroll.c
   ${_r}/ui/ui_context.c
-  ${_r}/ui/ui_settings.c)
+  ${_r}/ui/ui_settings.c
+  ${_r}/ui/ui_pane.c
+  ${_r}/ui/ui_grid.c)
 
 # What a tool that only plays or measures a file needs beside the decoders
 set(FATHOM_SRC_DECODE_TOOL

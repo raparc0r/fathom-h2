@@ -1,6 +1,6 @@
 ; SPDX-License-Identifier: GPL-3.0-or-later
 ; Additional terms under GPLv3 section 7: see LICENSE.
-; Side B's Home: the insert's front, five tall ruled rows, the same margin
+; Side B's Home: the insert's front, six ruled rows, the same margin
 ; line and a wider highlighter stroke.
 [layout]
 format = 1
@@ -10,11 +10,14 @@ bg = bg
 image = paper.png
 
 [list]
-rows = 5
+rows = 6                    ; (the lists' type, six rows: the song after "Now playing" shows more; the owner's pick)
 gap = 0
 margin = 38
+margin_right = 6
+text_right = 10             ; (a selected row's value or arrow ends inside the highlighter's stroke, which stops
+                            ;   ~20 px short of the edge: on Side B's dark paper it was lost past it)
 top = 4
-font = 24
+font = body
 value_font = value
 color = text
 value_color = text_muted
@@ -27,6 +30,7 @@ style = bar
 bg = select_bg
 radius = 0
 image = highlight-home.png
+bold = yes
 
 [box rule]
 x = 0

@@ -32,6 +32,10 @@ card_disk() {
 
 # Mount disk $1 on /mnt/sd: its first partition, or the whole disk (FAT either
 # way); prints the device it mounted.
+# gid=33, fmask and dmask 0002: every file root's and writable by www-data's
+# group too, which only the network drive's lighttpd runs as (fathom-share:
+# shut in a folder of its own that holds the music folder alone). FAT has
+# one owner and one mode for all its files; before, only root could write.
 # dirsync: a file renamed over another (how settings, the queue, playlists...
 # are saved) has its entry written at once. Without it the entry on the card
 # goes on naming the old file's clusters for up to 30 s after they're freed:
@@ -43,7 +47,7 @@ card_disk() {
 card_mount() {
     [ -n "$1" ] || return 1
     for d in /dev/${1}p1 /dev/$1; do
-        [ -b "$d" ] && mount -t vfat -o rw,noatime,dirsync,errors=continue "$d" $MNT 2>/dev/null && { echo "$d"; return 0; }
+        [ -b "$d" ] && mount -t vfat -o rw,noatime,dirsync,errors=continue,gid=33,fmask=0002,dmask=0002 "$d" $MNT 2>/dev/null && { echo "$d"; return 0; }
     done
     return 1
 }

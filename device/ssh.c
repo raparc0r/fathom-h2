@@ -37,8 +37,12 @@ static void set_state(int st)
 
 static int apply(int on, const char *password)
 {
-    char qp[80], c[200];
-    sh_quote(password, qp, sizeof qp);
+    char qp[4 * 64 + 3], c[400];                 /* (a password of 64 bytes, all quotes) */
+    if (sh_quote(password, qp, sizeof qp)) {     /* (cut, it was another password than the one shown) */
+        fprintf(stderr, "ssh: the password is too long to set\n");
+        memset(qp, 0, sizeof qp);
+        return -1;
+    }
     snprintf(c, sizeof c, "printf '%%s\\n' %s | " FATHOM_SSH " %s >/dev/null 2>&1", qp, on ? "on" : "off");
     memset(qp, 0, sizeof qp);
     int st = system(c);

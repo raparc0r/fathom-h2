@@ -611,6 +611,15 @@ static void control_characters(void)
     n = pod_parse_feed(xml, strlen(xml), &show, e, 4);
     CHECKF(n == 1 && !strcmp(e[0].url, "https://cdn.example/b%20b.mp3"), "episodes %d", n);
     CHECK_STR(show.image, "");
+    /* a title naming half a surrogate pair or no character at all: U+FFFD, not bytes that
+     * aren't UTF-8 */
+    const char *half = "<rss><channel><title>a&#xD800;b&#x110000;c&#57343;</title>"
+                       "<item><title>A</title><enclosure url=\"https://cdn.example/a.mp3\" type=\"audio/mpeg\"/></item>"
+                       "</channel></rss>";
+    memset(&show, 0, sizeof show);
+    n = pod_parse_feed(half, strlen(half), &show, e, 4);
+    CHECK(n == 1);
+    CHECK_STR(show.title, "a\xEF\xBF\xBD" "b\xEF\xBF\xBD" "c\xEF\xBF\xBD");
     /* OPML: the same */
     const char *opml = "<opml><body><outline text=\"X\" xmlUrl=\"https://a.example/x&#1;https://b.example/y\"/>"
                        "<outline text=\"Y\" xmlUrl=\"https://a.example/y\"/></body></opml>";

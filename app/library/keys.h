@@ -27,7 +27,11 @@ void key_album(const char *artist, const char *album_artist, const char *album,
  * which main names are not ("Simon & Garfunkel" stays one). Returns the count.
  */
 #define KEY_CREDIT_MAX 8
-#define KEY_CREDIT_LEN 128
+/* (a tag's text is 255 bytes at most, tags.h: a name from it is never cut. At
+ * 128, a longer one, a classical recording's soloists, orchestra and
+ * conductor in one tag, was cut, and listed in Artists as another artist than
+ * its songs', its name ending in half a character) */
+#define KEY_CREDIT_LEN 256
 int key_credits(const char *artist, const char *title, char names[KEY_CREDIT_MAX][KEY_CREDIT_LEN]);
 
 /* True if the album artist marks a compilation ("Various Artists", "VA", ...). */

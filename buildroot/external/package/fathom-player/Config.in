@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 config BR2_PACKAGE_FATHOM_PLAYER
 	bool "fathom-player"
 	depends on BR2_TOOLCHAIN_HAS_THREADS

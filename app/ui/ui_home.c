@@ -58,10 +58,12 @@ static void home_rebuild(void)
 }
 
 /* home.items: ids in order, "-" before a hidden one; unknown ids are ignored
- * and items missing from it (new ones) are added, shown, before Settings. */
+ * and items missing from it (new ones) are added, shown, before Settings
+ * (Shuffle all albums after Shuffle all songs, hidden: the owner's choice, so an update adds no
+ * line to anyone's Home; shown only to one who shuffled by albums in 0.25). */
 void home_load(void)
 {
-    int n = 0, seen[H_N] = {0};
+    int n = 0, seen[H_N] = {0}, shown = 0;
     memset(S.home_hidden, 0, sizeof S.home_hidden);
     char buf[512];
     snprintf(buf, sizeof buf, "%s", settings_get("home.items", ""));
@@ -80,13 +82,17 @@ void home_load(void)
         int at = n;
         for (int i = 0; i < n; i++)
             if (S.home_order[i] == H_SETTINGS) at = i;
+        for (int i = 0; i < n && h == H_SHUFFLE_ALBUMS; i++)   /* (Shuffle all albums: beside Shuffle all songs) */
+            if (S.home_order[i] == H_SHUFFLE) at = i + 1;
         memmove(&S.home_order[at + 1], &S.home_order[at], (size_t)(n - at) * sizeof S.home_order[0]);
         S.home_order[at] = h;
         S.home_hidden[h] = home_hidden_by_default(h);
+        if (h == H_SHUFFLE_ALBUMS && settings_get_int("shuffle.albums", 0) == 1)   /* (one who shuffled albums with */
+            S.home_hidden[h] = 0, shown = 1;         /* 0.25's Shuffle by: shown, and kept, as the key goes after) */
         n++;
     }
     /* a fresh install's shorter Home, kept (from the next start it's no longer new) */
-    if (g_new_install && !settings_get("home.items", "")[0]) home_save();
+    if ((g_new_install && !settings_get("home.items", "")[0]) || shown) home_save();
     home_rebuild();
 }
 
@@ -113,6 +119,19 @@ void home_changed(void)
         if (S.home[i] == was) sel = i;
     S.stack[0].sel = sel;
     if (S.stack[0].top > sel) S.stack[0].top = sel;
+}
+
+/* Menu > Hide from Home on item h: hidden, kept, and Home's selection where it was (on the
+ * item that took its place; the last if it was the last) */
+void home_hide(int h)
+{
+    if (h < 0 || h >= H_N || h == H_SETTINGS) return;
+    int at = S.stack[0].sel;
+    S.home_hidden[h] = 1;
+    home_save();
+    home_rebuild();
+    S.stack[0].sel = at < S.home_n ? at : S.home_n - 1;
+    if (S.stack[0].top > S.stack[0].sel) S.stack[0].top = S.stack[0].sel;
 }
 
 /* The update entry came or went (a check found one, it was installed or
@@ -184,7 +203,7 @@ void tiles_build(void)
     g_tiles.w = w;
     g_tiles.h = h;
     g_tiles.pitch_x = w + l->list.gap;
-    g_tiles.pitch_y = (UI_H - HEADER_H - l->list.top - l->list.bottom) / rows;
+    g_tiles.pitch_y = (AREA_H - l->list.top - l->list.bottom) / rows;
     g_tiles.bottom = l->list.bottom;
     g_tiles.x0 = l->list.margin_l;
     g_tiles.y0 = l->list.top;
@@ -213,8 +232,9 @@ void tiles_build(void)
     g_tiles.icon_y = tt + (h - tt - block) / 2;
     g_tiles.name_y = g_tiles.icon_y + (s ? s + LAYOUT_TILE_SPACE : 0);
 
-    lv_obj_t *b = g_tiles.box = box(S.list, 0, 0, UI_W, UI_H - HEADER_H);
+    lv_obj_t *b = g_tiles.box = box(S.list, 0, 0, UI_W, AREA_H);
     fill(b, layout_rgb(l->bg, t));
+    fill_to(b, l->bg_to.set, layout_rgb(l->bg_to, t), l->grad_h);   /* ([screen] bg_to) */
     const lv_image_dsc_t *back = lay_picture(l, l->image);
     if (back) {
         lv_obj_t *o = lv_image_create(b);
@@ -232,6 +252,7 @@ void tiles_build(void)
         lv_image_set_src(g_tiles.sel_img, sel);
     } else {
         fill(g_tiles.sel, layout_rgb(l->list.sel_bg, t));
+        fill_to(g_tiles.sel, l->list.sel_bg_to.set && !line, layout_rgb(l->list.sel_bg_to, t), l->list.sel_grad_h);
         lv_obj_set_style_radius(g_tiles.sel, sel_radius(l, bar), 0);
         if (line) {                                /* a line round the tile, or under it */
             lv_obj_set_style_border_width(g_tiles.sel, l->list.sel_line, 0);
@@ -274,6 +295,12 @@ void tiles_build(void)
                 lv_obj_set_style_transform_pivot_y(ic, LV_PCT(50), 0);
             }
         }
+        if (s) {                                   /* ([icon_images]: the layout's own picture, in the icon's place) */
+            lv_obj_t *pc = g_tiles.pic[k] = lv_image_create(o);
+            lv_obj_remove_flag(pc, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_set_style_image_recolor_opa(pc, l->icon_tint ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+            show(pc, 0);
+        }
         lv_obj_t *nm = g_tiles.name[k] = label(o);
         style_label(nm, nf, layout_rgb(l->list.color, t));
         lv_obj_set_style_text_align(nm, LV_TEXT_ALIGN_CENTER, 0);
@@ -290,10 +317,18 @@ void tiles_build(void)
         show(dt, 0);
         show(o, 0);
     }
-    /* what is playing: a dot in its tile's corner */
+    /* what is playing: a dot in its tile's corner, or the layout's picture there, and a line
+     * at its edge if the layout has one (as the rows' marks; mark = no: no dot nor picture) */
     g_tiles.dot = box(b, 0, 0, 8, 8);
     lv_obj_set_style_radius(g_tiles.dot, LV_RADIUS_CIRCLE, 0);
     show(g_tiles.dot, 0);
+    g_tiles.mimg = lv_image_create(b);
+    lv_obj_remove_flag(g_tiles.mimg, LV_OBJ_FLAG_CLICKABLE);
+    show(g_tiles.mimg, 0);
+    if (l->list.mark_edge) {
+        g_tiles.medge = box(b, 0, 0, l->list.mark_edge_w, h);
+        show(g_tiles.medge, 0);
+    }
     g_tiles.bar = box(b, UI_W - POSBAR_W - 1, POSBAR_PAD, POSBAR_W, POSBAR_MIN);   /* (as the lists' S.posbar) */
     posbar_style(g_tiles.bar, l);
     show(g_tiles.bar, 0);
@@ -314,7 +349,7 @@ static void tiles_color(int sel_k)
         if (!g_tiles.shown[k]) continue;
         int sel = k == sel_k, acc = g_tiles.accent[k];
         layout_flags_t flags = common | (sel ? LAYOUT_BIT(LF_selected) : 0) | (g_tiles.playing[k] ? LAYOUT_BIT(LF_current) : 0) |
-                               ((g_tiles.first + k) & 1 ? LAYOUT_BIT(LF_odd) : 0);
+                               ((g_tiles.first + k) & 1 ? LAYOUT_BIT(LF_odd) : 0) | (g_tiles.opens[k] ? LAYOUT_BIT(LF_opens_more) : 0);
         uint32_t ink = layout_rgb(layout_list_color(l, LLC_COLOR, flags), t), val = layout_rgb(layout_list_color(l, LLC_VALUE, flags), t),
                  ico = layout_rgb(layout_list_color(l, LLC_ICON, flags), t);
         set_text_color(g_tiles.name[k], C(sel ? on : acc ? t->signal : ink));
@@ -323,18 +358,36 @@ static void tiles_color(int sel_k)
         lv_color_t icc = C(sel ? on : acc ? t->signal : ico);
         if (ic && t->icons_pixel && !lv_color_eq(lv_obj_get_style_image_recolor(ic, 0), icc)) lv_obj_set_style_image_recolor(ic, icc, 0);
         else if (ic && !t->icons_pixel) set_text_color(ic, icc);
+        lv_obj_t *pc = g_tiles.pic[k];             /* (a picture of the layout's: tinted with tint = yes) */
+        if (pc && l->icon_tint && !lv_color_eq(lv_obj_get_style_image_recolor(pc, 0), icc)) lv_obj_set_style_image_recolor(pc, icc, 0);
         if (g_tiles.playing[k]) {
             dot = k;
-            fill(g_tiles.dot, sel ? on : layout_rgb(layout_list_color(l, LLC_MARK, flags), t));
+            uint32_t mark = sel ? on : layout_rgb(layout_list_color(l, LLC_MARK, flags), t);
+            fill(g_tiles.dot, mark);
+            if (g_tiles.medge) fill(g_tiles.medge, mark);
         }
         for (int j = 0; j < l->n && j < LAYOUT_MAX_DECOR; j++)   /* the layout's boxes and pictures: shown in their states */
             lay_deco_apply(g_tiles.deco[k][j], l, &l->el[j], flags, &g_tiles.deco_file[k][j], 1);
     }
-    show(g_tiles.dot, dot >= 0);
+    /* the mark: the dot, or the layout's picture (paused, the other if it has one), or none */
+    int marked = dot >= 0 && !l->list.no_mark;
+    const lv_image_dsc_t *mi = NULL;
+    if (marked && l->list.mark_image) {
+        if (!S.now.playing && l->list.mark_paused) mi = lay_picture(l, l->list.mark_paused);
+        if (!mi) mi = lay_picture(l, l->list.mark_image);
+    }
+    show(g_tiles.dot, marked && !l->list.mark_image);
+    show(g_tiles.mimg, mi != NULL);
+    if (g_tiles.medge) show(g_tiles.medge, dot >= 0);
     if (dot >= 0) {
-        int x = g_tiles.x0 + dot % g_tiles.cols * g_tiles.pitch_x + g_tiles.w - LAYOUT_TILE_PAD - 8;
-        int y = g_tiles.y0 + dot / g_tiles.cols * g_tiles.pitch_y + LAYOUT_TILE_PAD;
+        int tx = g_tiles.x0 + dot % g_tiles.cols * g_tiles.pitch_x, ty = g_tiles.y0 + dot / g_tiles.cols * g_tiles.pitch_y;
+        int x = tx + g_tiles.w - LAYOUT_TILE_PAD - 8, y = ty + LAYOUT_TILE_PAD;
         if (lv_obj_get_style_x(g_tiles.dot, 0) != x || lv_obj_get_style_y(g_tiles.dot, 0) != y) lv_obj_set_pos(g_tiles.dot, x, y);
+        if (mi) {                                  /* (in the dot's corner) */
+            if (lv_image_get_src(g_tiles.mimg) != mi) lv_image_set_src(g_tiles.mimg, mi);
+            lv_obj_set_pos(g_tiles.mimg, tx + g_tiles.w - LAYOUT_TILE_PAD - (int)mi->header.w, y);
+        }
+        if (g_tiles.medge) lv_obj_set_pos(g_tiles.medge, l->list.mark_edge == LEDGE_RIGHT ? tx + g_tiles.w - l->list.mark_edge_w : tx, ty);
     }
     g_tiles.colored = sel_k;
 }
@@ -346,7 +399,7 @@ static void tiles_fill(const level_t *l, int n)
         int i = g_tiles.first + k, visible = i < n;
         g_tiles.shown[k] = (unsigned char)visible;
         show(g_tiles.tile[k], visible);
-        g_tiles.playing[k] = g_tiles.accent[k] = 0;
+        g_tiles.playing[k] = g_tiles.accent[k] = g_tiles.opens[k] = 0;
         if (!visible) continue;
         char main[256], meta[128];
         int playing;
@@ -354,7 +407,21 @@ static void tiles_fill(const level_t *l, int n)
         int hid = S.home[i];
         g_tiles.playing[k] = (unsigned char)playing;
         g_tiles.accent[k] = hid == H_UPDATE || hid == H_PACKS;
+        g_tiles.opens[k] = (unsigned char)row_opens_more(l, i);
         if (hid == H_PACKS) hid = H_UPDATE;        /* (the offer of packs: the update's icon) */
+        /* the layout's own picture for it ([icon_images]) where it fits the icon's place: at its own size, in the
+         * middle of it, Fathom's icon hidden; a larger one is left out (Fathom's shows) */
+        const lv_image_dsc_t *own = g_tiles.pic[k] ? icon_picture(&g_home_layout, hid) : NULL;
+        if (own && ((int)own->header.w > g_tiles.icon_px || (int)own->header.h > g_tiles.icon_px)) own = NULL;
+        if (g_tiles.pic[k]) {
+            show(g_tiles.pic[k], own != NULL);
+            if (own && lv_image_get_src(g_tiles.pic[k]) != own) {
+                lv_image_set_src(g_tiles.pic[k], own);
+                lv_obj_set_pos(g_tiles.pic[k], g_tiles.w / 2 - (int)own->header.w / 2,
+                               g_tiles.icon_y + g_tiles.icon_px / 2 - (int)own->header.h / 2);
+            }
+        }
+        if (g_tiles.icon[k]) show(g_tiles.icon[k], !own);
         if (g_tiles.icon[k] && T()->icons_pixel) {
             const lv_image_dsc_t *img = pixel_icon(hid);
             if (lv_image_get_src(g_tiles.icon[k]) != img) lv_image_set_src(g_tiles.icon[k], img);
@@ -457,7 +524,7 @@ void render_tiles(render_mode_t mode)
     show(S.posbar, 0);
     int long_list = all > g_tiles.rows && !g_home_layout.list.sb_hide;
     show(g_tiles.bar, long_list);
-    if (long_list) posbar_place(g_tiles.bar, g_tiles.rows, all, row, g_tiles.bottom);
+    if (long_list) posbar_place(g_tiles.bar, &g_home_layout, g_tiles.rows, all, row, g_tiles.bottom);
     if (mode == R_ANIMATE && new_level) start_transition(S.depth >= S.last_depth ? TR_FORWARD : TR_BACK);
     S.last_depth = S.depth;
     S.last_top = l->top;

@@ -8,8 +8,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
-static const char *const VETTED_FONTS[] = { "atkinson", "arkpixel", "vt323" };
+#include "ui/fontcov.h"
+#include "ui/layout.h"
+
+static const char *const VETTED_FONTS[] = { "atkinson", "arkpixel", "galmuri", "vt323" };
 
 const char *const THEME_ICON_KEYS[THEME_ICON_N] = {"play", "pause", "shuffle", "repeat", "repeat_one", "charging",
                                                    "stop", "bluetooth", "wifi"};
@@ -86,6 +90,11 @@ static int pick(const char *v, const char *const *opts, int n)
     return -1;
 }
 
+int theme_pixel_family(const char *family)
+{
+    return !strcmp(family, "arkpixel") || !strcmp(family, "galmuri");
+}
+
 const char *theme_folder(const theme_t *t)
 {
     size_t n = strlen(t->file);
@@ -144,7 +153,8 @@ int theme_parse(const char *text, theme_t *t, char *err, size_t errcap)
         if (!*l) continue;
         if (*l == '[') {
             char *end = strchr(l, ']');
-            if (!end) { errf(err, errcap, "line %d: bad section\n", lineno); bad++; continue; }
+            /* (nothing after the ']' but a comment: "[font] body = 20" was the section alone) */
+            if (!end || end[1]) { errf(err, errcap, "line %d: bad section\n", lineno); bad++; continue; }
             *end = '\0';
             snprintf(section, sizeof section, "%s", l + 1);
             continue;
@@ -158,8 +168,36 @@ int theme_parse(const char *text, theme_t *t, char *err, size_t errcap)
             if (!strcmp(k, "name")) snprintf(t->name, sizeof t->name, "%s", v);
             else if (!strcmp(k, "author")) snprintf(t->author, sizeof t->author, "%s", v);
             else if (!strcmp(k, "licence") || !strcmp(k, "license")) snprintf(t->licence, sizeof t->licence, "%s", v);
-            else if (!strcmp(k, "format")) t->format = atoi(v);
-            else if (!strcmp(k, "base")) t->dark = strcmp(v, "light") != 0;
+            else if (!strcmp(k, "preview")) {     /* (a picture of the theme for the theme list: inside its folder) */
+                int where = theme_path_check(v);
+                if (!*v) {
+                    errf(err, errcap, "line %d: [theme] preview = : a PNG file in the theme's folder (preview.png)\n", lineno);
+                    bad++;
+                } else if (where != THEME_PATH_OK) {
+                    errf(err, errcap, "line %d: [theme] preview = %s: %s\n", lineno, v,
+                         where == THEME_PATH_OUTSIDE ? "the preview must be inside the theme's folder" : "use / between folders (no \\ or :)");
+                    bad++;
+                } else snprintf(t->preview, sizeof t->preview, "%s", v);
+            }
+            else if (!strcmp(k, "format")) {
+                /* (a newer format's file may mean other things by its keys: not read as this one's) */
+                int f = whole(v, 0, 9999);
+                if (f > THEME_FORMAT) {
+                    errf(err, errcap, "line %d: [theme] format = %s: written for a newer Fathom (theme format %d; this one reads %d)\n",
+                         lineno, v, f, THEME_FORMAT);
+                    bad++;
+                } else if (f != THEME_FORMAT) {
+                    errf(err, errcap, "line %d: [theme] format = %s: %d\n", lineno, v, THEME_FORMAT);
+                    bad++;
+                } else {
+                    t->format = f;
+                }
+            } else if (!strcmp(k, "base")) {
+                static const char *const bases[] = {"dark", "light"};
+                int b = pick(v, bases, 2);   /* (anything but "light" was dark: "Light" too) */
+                if (b < 0) { errf(err, errcap, "line %d: [theme] base = %s: dark or light\n", lineno, v); bad++; }
+                else t->dark = b == 0;
+            }
             else t->unknown_keys++;
             continue;
         }
@@ -194,25 +232,39 @@ int theme_parse(const char *text, theme_t *t, char *err, size_t errcap)
             int role = -1;
             for (int r = 0; r < THEME_PX_N; r++)
                 if (!strcmp(k, roles[r])) role = r;
-            if (!strcmp(k, "family")) snprintf(t->font, sizeof t->font, "%s", v);
-            else if (!strcmp(k, "file")) snprintf(t->font_file, sizeof t->font_file, "%s", v);
-            else if (!strcmp(k, "file_title")) snprintf(t->font_file_title, sizeof t->font_file_title, "%s", v);
-            else if (!strcmp(k, "extra")) snprintf(t->font_file_extra, sizeof t->font_file_extra, "%s", v);
+            if (!strcmp(k, "family")) {
+                /* (one of Fathom's own, as written: "Atkinson" loaded with a warning, in the default font) */
+                if (pick(v, VETTED_FONTS, (int)(sizeof VETTED_FONTS / sizeof VETTED_FONTS[0])) < 0) {
+                    errf(err, errcap, "line %d: [font] family = %s: atkinson, arkpixel, galmuri or vt323\n", lineno, v);
+                    bad++;
+                } else {
+                    snprintf(t->font, sizeof t->font, "%s", v);
+                }
+            }
+            else if (!strcmp(k, "file") || !strcmp(k, "file_title") || !strcmp(k, "extra")) {
+                char *dst = k[0] == 'e' ? t->font_file_extra : k[4] ? t->font_file_title : t->font_file;
+                snprintf(dst, sizeof t->font_file, "%s", v);
+                /* (said of its own line alone: every [font] line after one outside said so again) */
+                int where = theme_path_check(v);
+                if (!*v) {                    /* (none named: as if the line weren't there) */
+                    errf(err, errcap, "line %d: [font] %s = : a font file in the theme's folder (fonts/MyFont.ttf)\n", lineno, k);
+                    bad++;
+                } else if (where != THEME_PATH_OK) {
+                    errf(err, errcap, "line %d: [font] %s = %s: %s\n", lineno, k, v,
+                         where == THEME_PATH_OUTSIDE ? "font files must be inside the theme's folder" : "use / between folders (no \\ or :)");
+                    bad++;
+                }
+            }
             else if (!strcmp(k, "small")) {           /* text under 15 px, chosen: not warned of */
                 if (!strcmp(v, "yes") || !strcmp(v, "no")) t->small_text = !strcmp(v, "yes");
                 else { errf(err, errcap, "line %d: [font] small = %s: yes or no\n", lineno, v); bad++; }
             }
             else if (role >= 0) {
-                int px = atoi(v);
-                if (px < 6 || px > 64) { errf(err, errcap, "line %d: [font] %s = %s: a size from 6 to 64 px\n", lineno, k, v); bad++; }
+                int px = whole(v, 6, 64);     /* (as written: "15px" was 15) */
+                if (px < 0) { errf(err, errcap, "line %d: [font] %s = %s: a size from 6 to 64 px\n", lineno, k, v); bad++; }
                 else t->font_px[role] = px;
             } else {
                 t->unknown_keys++;
-            }
-            if (strstr(t->font_file, "..") || strstr(t->font_file_title, "..") || t->font_file[0] == '/' || t->font_file_title[0] == '/' ||
-                strstr(t->font_file_extra, "..") || t->font_file_extra[0] == '/') {
-                errf(err, errcap, "line %d: font files must be inside the theme's folder\n", lineno);
-                bad++;
             }
             continue;
         }
@@ -221,8 +273,13 @@ int theme_parse(const char *text, theme_t *t, char *err, size_t errcap)
             for (int ic = 0; ic < THEME_ICON_N; ic++)
                 if (!strcmp(k, THEME_ICON_KEYS[ic])) which = ic;
             if (which < 0) { t->unknown_keys++; continue; }
-            if (strstr(v, "..") || v[0] == '/') {
-                errf(err, errcap, "line %d: icon files must be inside the theme's folder\n", lineno);
+            int where = theme_path_check(v);
+            if (!*v) {                        /* (none named: Fathom's own, without a word) */
+                errf(err, errcap, "line %d: [icons] %s = : an icon file in the theme's folder (icons/play.png)\n", lineno, k);
+                bad++;
+            } else if (where != THEME_PATH_OK) {
+                errf(err, errcap, "line %d: [icons] %s = %s: %s\n", lineno, k, v,
+                     where == THEME_PATH_OUTSIDE ? "icon files must be inside the theme's folder" : "use / between folders (no \\ or :)");
                 bad++;
             } else {
                 snprintf(t->icon[which], sizeof t->icon[which], "%s", v);
@@ -265,6 +322,7 @@ int theme_parse(const char *text, theme_t *t, char *err, size_t errcap)
             }
             continue;
         }
+        const char *allowed = "";       /* (what the key takes: said when it's given something else) */
         int ok = 1;
         if (!strcmp(section, "shape")) {
             static const char *const sel[] = {"pill", "bar"}, *const cor[] = {"round", "stepped", "square"},
@@ -272,14 +330,14 @@ int theme_parse(const char *text, theme_t *t, char *err, size_t errcap)
                                      *const cu[] = {"none", "arrow"}, *const pl[] = {"dot", "equalizer"},
                                      *const mo[] = {"smooth", "stepped"};
             int r = -1;
-            if (!strcmp(k, "selection")) { r = pick(v, sel, 2); t->selection_bar = r; }
-            else if (!strcmp(k, "corner")) { r = pick(v, cor, 3); t->corner = (theme_corner_t)r; }
-            else if (!strcmp(k, "radius")) { r = atoi(v); t->radius = r; if (r < 0 || r > 20) r = -1; }
-            else if (!strcmp(k, "shadow")) { r = pick(v, sh, 2); t->shadow_hard = r; }
-            else if (!strcmp(k, "progress")) { r = pick(v, pr, 2); t->progress_segments = r; }
-            else if (!strcmp(k, "cursor")) { r = pick(v, cu, 2); t->cursor_arrow = r; }
-            else if (!strcmp(k, "playing")) { r = pick(v, pl, 2); t->playing_equalizer = r; }
-            else if (!strcmp(k, "motion")) { r = pick(v, mo, 2); t->motion_stepped = r; }
+            if (!strcmp(k, "selection")) { r = pick(v, sel, 2); t->selection_bar = r; allowed = "pill or bar"; }
+            else if (!strcmp(k, "corner")) { r = pick(v, cor, 3); t->corner = (theme_corner_t)r; allowed = "round, stepped or square"; }
+            else if (!strcmp(k, "radius")) { r = whole(v, 0, 20); if (r >= 0) t->radius = r; allowed = "0 to 20 px"; }   /* ("big" was 0) */
+            else if (!strcmp(k, "shadow")) { r = pick(v, sh, 2); t->shadow_hard = r; allowed = "none or hard"; }
+            else if (!strcmp(k, "progress")) { r = pick(v, pr, 2); t->progress_segments = r; allowed = "bar or segments"; }
+            else if (!strcmp(k, "cursor")) { r = pick(v, cu, 2); t->cursor_arrow = r; allowed = "none or arrow"; }
+            else if (!strcmp(k, "playing")) { r = pick(v, pl, 2); t->playing_equalizer = r; allowed = "dot or equalizer"; }
+            else if (!strcmp(k, "motion")) { r = pick(v, mo, 2); t->motion_stepped = r; allowed = "smooth or stepped"; }
             else { t->unknown_keys++; continue; }   /* a newer key: ignored */
             ok = r >= 0;
         } else if ((!strcmp(section, "art") && !strcmp(k, "style")) ||
@@ -288,12 +346,13 @@ int theme_parse(const char *text, theme_t *t, char *err, size_t errcap)
         } else if (!strcmp(section, "decor") && !strcmp(k, "icons")) {
             static const char *const ic[] = {"line", "pixel"};
             int r = pick(v, ic, 2); t->icons_pixel = r; ok = r >= 0;
+            allowed = "line or pixel";
             set_icons = 1;
         } else {
             t->unknown_keys++;      /* a newer format's section or key: ignored */
             continue;
         }
-        if (!ok) { errf(err, errcap, "line %d: [%s] %s = %s is not valid\n", lineno, section, k, v); bad++; }
+        if (!ok) { errf(err, errcap, "line %d: [%s] %s = %s: %s\n", lineno, section, k, v, allowed); bad++; }
     }
     free(copy);
 
@@ -307,7 +366,7 @@ int theme_parse(const char *text, theme_t *t, char *err, size_t errcap)
     if (!set_warn) t->warning = t->dark ? 0xFFC845 : 0x8A5A00;
     if (!set_danger) t->danger = t->dark ? 0xFF6B6B : 0xB3261E;
     if (!set_artist) t->artist = t->text_muted;
-    if (!set_icons) t->icons_pixel = !t->font_file[0] && !strcmp(t->font, "arkpixel");   /* (as before the key) */
+    if (!set_icons) t->icons_pixel = !t->font_file[0] && theme_pixel_family(t->font);   /* (as before the key) */
     if (!set_album) t->album = t->text_muted;
     /* the format chip: a pale surface, or (stepped corners) a block of info colour */
     if (!set_chip_bg) t->chip_bg = t->corner == THEME_CORNER_STEPPED ? t->info : t->surface;
@@ -343,6 +402,65 @@ int theme_load_file(const char *path, theme_t *t, char *err, size_t errcap)
     int r = theme_parse(buf, t, err, errcap);
     free(buf);
     return r;
+}
+
+int theme_path_check(const char *name)
+{
+    if (name[0] == '/' || strstr(name, "..")) return THEME_PATH_OUTSIDE;
+    if (strpbrk(name, "\\:")) return THEME_PATH_SEPARATOR;
+    return THEME_PATH_OK;
+}
+
+int theme_font_file(const char *path, const char *name, struct font_cov **cov, char *msg, size_t cap)
+{
+    struct stat st;
+    msg[0] = '\0';
+    if (cov) *cov = NULL;
+    if (stat(path, &st) || !S_ISREG(st.st_mode)) snprintf(msg, cap, "font file %s not found", name);
+    else if (st.st_size == 0) snprintf(msg, cap, "font file %s is empty", name);
+    else if (st.st_size > THEME_FONT_FILE_MAX) snprintf(msg, cap, "font file %s is %lld KB, over 2 MB", name, ((long long)st.st_size + 1023) / 1024);
+    else {
+        /* read whole, as the player reads it to draw from */
+        FILE *f = fopen(path, "rbe");
+        size_t len = (size_t)st.st_size;
+        void *data = f ? malloc(len) : NULL;
+        int got = data && fread(data, 1, len, f) == len;
+        if (f) fclose(f);
+        font_cov_t *c = got ? font_cov_new(data, len) : NULL;
+        free(data);
+        if (!got) snprintf(msg, cap, "font file %s can't be read", name);
+        else if (!c) snprintf(msg, cap, "font file %s isn't a font the player can read (TrueType or OpenType)", name);
+        else if (cov) *cov = c;
+        else font_cov_free(c);
+    }
+    return msg[0] ? -1 : 0;
+}
+
+int theme_icon_file(const char *path, const char *name, int *w, int *h, char *msg, size_t cap)
+{
+    struct stat st;
+    int alpha;
+    msg[0] = '\0';
+    if (stat(path, &st) || !S_ISREG(st.st_mode)) snprintf(msg, cap, "icon %s not found", name);
+    else if (st.st_size == 0) snprintf(msg, cap, "icon %s is empty", name);
+    else if (st.st_size > THEME_ICON_FILE_MAX) snprintf(msg, cap, "icon %s is %lld KB, over 64 KB", name, ((long long)st.st_size + 1023) / 1024);
+    else if (layout_png_info(path, w, h, &alpha)) snprintf(msg, cap, "icon %s isn't a PNG", name);
+    return msg[0] ? -1 : 0;
+}
+
+int theme_preview_file(const char *path, const char *name, int *w, int *h, char *msg, size_t cap)
+{
+    struct stat st;
+    int alpha;
+    msg[0] = '\0';
+    if (stat(path, &st) || !S_ISREG(st.st_mode)) snprintf(msg, cap, "preview %s not found", name);
+    else if (st.st_size == 0) snprintf(msg, cap, "preview %s is empty", name);
+    else if (st.st_size > THEME_PREVIEW_FILE_MAX)
+        snprintf(msg, cap, "preview %s is %lld KB, over %d KB", name, ((long long)st.st_size + 1023) / 1024, THEME_PREVIEW_FILE_MAX / 1024);   /* (KB rounded up: a byte over is "129 KB, over 128 KB") */
+    else if (layout_png_info(path, w, h, &alpha)) snprintf(msg, cap, "preview %s isn't a PNG", name);
+    else if (*w > THEME_PREVIEW_W || *h > THEME_PREVIEW_H)
+        snprintf(msg, cap, "preview %s is %dx%d, over %dx%d (not shown)", name, *w, *h, THEME_PREVIEW_W, THEME_PREVIEW_H);
+    return msg[0] ? -1 : 0;
 }
 
 int theme_validate(const theme_t *t, char *err, size_t errcap)
@@ -427,6 +545,7 @@ int theme_format(const theme_t *t, char *out, size_t cap)
     put_text(&o, "name", t->name);
     if (t->author[0]) put_text(&o, "author", t->author);
     if (t->licence[0]) put_text(&o, "licence", t->licence);
+    if (t->preview[0]) put_text(&o, "preview", t->preview);
     put(&o, "format   = 1\nbase     = %s\n\n[color]\n", t->dark ? "dark" : "light");
     const struct { const char *k; uint32_t v; } col[] = {
         {"bg", t->bg}, {"surface", t->surface}, {"text", t->text}, {"text_muted", t->text_muted},

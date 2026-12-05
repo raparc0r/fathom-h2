@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Additional terms under GPLv3 section 7: see LICENSE.
+#
 # Off-device test of fathom-wifi's network choice, names, joining and DHCP handling, with a
 # stand-in wpa_cli and udhcpc.
 #   sh tests/test_fathom_wifi.sh       (in the build container too: docker/run.sh sh tests/test_fathom_wifi.sh)
@@ -7,7 +10,7 @@ set -u
 mkdir -p $T/wifi/usr/sbin $T/run $T/ctrl $T/st $T/fw
 # (nothing of the machine it runs on is touched: its modules, its MMC hosts, its /var/run and resolv.conf)
 sed -e "s#^W=.*#W=$T/wifi#" -e "s#^RUN=.*#RUN=$T/run#" -e "s#^CTRL=.*#CTRL=$T/ctrl#" \
-    -e "s#^FW=.*#FW=$T/fw/brcmfmac43430-sdio.bin#" -e "s#^JOIN=.*#JOIN=6#" -e "s#^SETTINGS=[^ ]*#SETTINGS=$T/settings.ini#" \
+    -e "s#^FW=.*#FW=$T/fw/brcmfmac43430-sdio.bin#" -e "s#^JOIN=.*#JOIN=6#" -e "s#^REFUSED=.*#REFUSED=12#" -e "s#^SETTINGS=[^ ]*#SETTINGS=$T/settings.ini#" \
     -e "s#^UPTIME=.*#UPTIME=$T/uptime#" -e "s#^LOCK=[^ ]*#LOCK=$T/run/lock#" -e "s#^NTPLOCK=[^ ]*#NTPLOCK=$T/run/ntp.lock#" \
     -e "s#^MMC=.*#MMC=$T/mmc#" -e "s#/proc/modules#$T/modules#g" -e "s#^NET=[^ ]*#NET=$T/net/wlan0#" -e "s#^VM=.*#VM=$T/vm#" \
     -e "s#^BUDDY=.*#BUDDY=$T/buddyinfo#" -e "s#^CHIPWAIT=[^ ]*#CHIPWAIT=30#" -e "s#/tmp/fathom-lat#$T/lat#" \
@@ -37,6 +40,9 @@ status)
         wrong:1) echo 4WAY_HANDSHAKE > \$S/state ;;
         wrong:*) echo DISCONNECTED > \$S/state; set_col \$id 3 t; rm \$S/sel ;;
         refuse:*) echo SCANNING > \$S/state; set_col \$id 3 t; rm \$S/sel ;;
+        steer:*)    # (a router steering to 5 GHz: no to the first two joins, then in)
+            if [ \$(cat \$S/selects) -le 2 ]; then echo SCANNING > \$S/state; set_col \$id 3 t; rm \$S/sel
+            else echo COMPLETED > \$S/state; echo \$id > \$S/cur; rm \$S/sel; fi ;;
         esac
     fi
     echo "bssid=\$(cat \$S/bssid 2>/dev/null || echo 00:11:22:33:44:55)"; echo "wpa_state=\$(cat \$S/state)"
@@ -46,7 +52,7 @@ list_networks) echo "network id / ssid / bssid / flags"
     awk -F'\t' '{f=\$3=="d"?"[DISABLED]":\$3=="t"?"[TEMP-DISABLED]":""; print \$1"\t"\$2"\tany\t"f}' \$S/nets ;;
 enable_network) if [ "\$2" = all ]; then awk -F'\t' -v OFS='\t' '{\$3="e"}1' \$S/nets > \$S/n; mv \$S/n \$S/nets; else set_col \$2 3 e; fi; echo OK ;;
 select_network) awk -F'\t' -v OFS='\t' -v i=\$2 '{\$3=(\$1==i)?"e":"d"}1' \$S/nets > \$S/n; mv \$S/n \$S/nets
-    echo \$2 > \$S/sel; echo 0 > \$S/step; echo OK ;;
+    echo \$2 > \$S/sel; echo 0 > \$S/step; echo \$((\$(cat \$S/selects 2>/dev/null || echo 0) + 1)) > \$S/selects; echo OK ;;
 add_network) n=\$(cat \$S/next 2>/dev/null || echo 10); echo \$((n + 1)) > \$S/next
     printf '%s\t\te\tWPA-PSK NONE\n' \$n >> \$S/nets; echo \$n ;;
 remove_network) awk -F'\t' -v i=\$2 '\$1!=i' \$S/nets > \$S/n; mv \$S/n \$S/nets; echo OK ;;
@@ -59,7 +65,12 @@ set_network)
             print o }')
         set_col \$2 2 "\$e" ;;
     key_mgmt) set_col \$2 4 "\$4" ;;
-    psk) case "\$4" in \"????????*\") ;; *) echo FAIL; exit 0 ;; esac ;;
+    psk) case "\$4" in   # (as wpa_supplicant: words in quotes, 8 to 63; or 64 hex digits, unquoted)
+         \"????????*\") [ \${#4} -le 65 ] || { echo FAIL; exit 0; } ;;
+         *[!0-9A-Fa-f]*|"") echo FAIL; exit 0 ;;
+         *) [ \${#4} -eq 64 ] || { echo FAIL; exit 0; } ;;
+         esac
+         set_col \$2 5 "\$4" ;;
     esac
     echo OK ;;
 save_config) { printf 'ctrl_interface=x\nupdate_config=1\n'; awk -F'\t' '{print "\nnetwork={\n\tssid=\""\$2"\"\n\tpsk=\"x\""; if(\$3=="d")print "\tdisabled=1"; print "}"}' \$S/nets; } > $T/wifi/networks.conf; echo OK ;;
@@ -180,11 +191,32 @@ echo wrong > $T/st/join
 $T/fathom-wifi connect Cafe wrongpass 2>/dev/null >/dev/null; rc=$?
 check "wrong password: exit 4" '[ $rc = 4 ]'
 check "...the new network not kept, the others back on" '! grep -q "^9	" $T/st/nets && grep -q "^0	Home	e" $T/st/nets && ! grep -q Cafe $CONF'
-echo refuse > $T/st/join
+echo refuse > $T/st/join; : > $T/st/calls
 $T/fathom-wifi connect Cafe goodpass1 2>/dev/null >/dev/null; rc=$?
 check "refused before the key exchange: exit 5, not kept" '[ $rc = 5 ] && ! grep -q "Cafe" $T/st/nets'
+check "...after trying again while REFUSED lasted (not given up at the first no)" '[ "$(grep -c "^select_network" $T/st/calls)" -ge 4 ]'
+echo refuse > $T/st/join; : > $T/st/calls; : > $T/run/join-final
+$T/fathom-wifi connect Cafe goodpass1 2>/dev/null >/dev/null; rc=$?
+check "a no for good (the player heard its security isn't the H2's: join-final): exit 5 at the first, not tried again" \
+    '[ $rc = 5 ] && [ "$(grep -c "^select_network" $T/st/calls)" = 1 ] && ! grep -q "Cafe" $T/st/nets'
+rm -f $T/run/join-final
+echo steer > $T/st/join; echo 0 > $T/st/selects; : > $T/st/calls
+$T/fathom-wifi connect Cafe goodpass1 >/dev/null; rc=$?
+check "a router that says no twice, then lets the H2 in: joined" '[ $rc = 0 ] && grep -q "Cafe" $CONF && [ "$(cat $T/st/selects)" = 3 ]'
+check "...the set-aside access points cleared before each try again" '[ "$(grep -c "^bssid_ignore clear" $T/st/calls)" = 3 ]'
+$T/fathom-wifi forget Cafe >/dev/null
 $T/fathom-wifi connect Cafe short 2>/dev/null >/dev/null; rc=$?
 check "a password too short: exit 3, nothing added" '[ $rc = 3 ] && ! grep -q "Cafe" $T/st/nets'
+# (64 characters: words too long, unless all hexadecimal digits: a router's key, passed unquoted)
+K=0123456789abcdefABCDEF0123456789abcdef0123456789abcdef0123456789
+$T/fathom-wifi connect Cafe "${K%?}g" 2>/dev/null >/dev/null; rc=$?
+check "64 characters, not all hex digits: exit 3, nothing added" '[ $rc = 3 ] && ! grep -q "Cafe" $T/st/nets'
+$T/fathom-wifi connect Cafe "${K}0" 2>/dev/null >/dev/null; rc=$?
+check "65 hex digits: exit 3, nothing added" '[ $rc = 3 ] && ! grep -q "Cafe" $T/st/nets'
+echo ok > $T/st/join
+$T/fathom-wifi connect Cafe "$K" >/dev/null; rc=$?
+check "a key of 64 hex digits: joined, given to wpa_supplicant unquoted" '[ $rc = 0 ] && [ "$(awk -F"\t" "\$2==\"Cafe\"{print \$5}" $T/st/nets)" = "$K" ]'
+$T/fathom-wifi forget Cafe >/dev/null
 echo ok > $T/st/join
 $T/fathom-wifi connect Cafe goodpass1 >/dev/null; rc=$?
 check "joined: exit 0, saved" '[ $rc = 0 ] && grep -q "Cafe" $CONF'
@@ -343,6 +375,19 @@ if [ -r /proc/$$/cmdline ]; then                   # (where a pid can be asked w
     check "a lock whose pid is some other program's by now: the same" 'grep -q list_networks $T/st/calls && [ ! -e $L ]'
     kill $X
 fi
+# The same with a /proc made here (a copy that looks there), so it runs where there's no
+# /proc too: a run's command line as the kernel gives it, its arguments apart by NULs
+mkdir -p $T/proc; sed "s#/proc/#$T/proc/#g" $T/fathom-wifi > $T/fathom-wifi-fp; chmod +x $T/fathom-wifi-fp
+$SLEEP 300 & X=$!
+mkdir -p $T/proc/$X; printf '/bin/sh\000/usr/sbin/fathom-wifi\000connect\000Home\000' > $T/proc/$X/cmdline
+mkdir $L; echo $X > $L/pid; : > $T/st/calls
+$T/fathom-wifi-fp forget Nothing & F=$!
+sleep 1
+check "a run's lock, its command line read as the kernel gives it: waited for" 'kill -0 $F 2>/dev/null && [ ! -s $T/st/calls ] && [ "$(cat $L/pid 2>/dev/null)" = $X ]'
+printf 'sleep\000300\000' > $T/proc/$X/cmdline
+wait $F
+check "...and a lock whose pid is some other program's by now: cleared, the run made" 'grep -q list_networks $T/st/calls && [ ! -e $L ] && kill -0 $X 2>/dev/null'
+kill $X; { wait $X; } 2>/dev/null
 : > $T/st/join
 $T/fathom-wifi connect Home >/dev/null 2>&1 & F=$!
 sleep 1.5

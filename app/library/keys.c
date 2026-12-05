@@ -94,7 +94,10 @@ static void add_name(const char *s, size_t len, char names[KEY_CREDIT_MAX][KEY_C
     while (len && isspace((unsigned char)*s)) { s++; len--; }
     while (len && (isspace((unsigned char)s[len - 1]) || s[len - 1] == ')' || s[len - 1] == ']')) len--;
     if (!len || *n >= KEY_CREDIT_MAX) return;
-    if (len >= KEY_CREDIT_LEN) len = KEY_CREDIT_LEN - 1;
+    if (len >= KEY_CREDIT_LEN) {                    /* (cut at a character's start) */
+        len = KEY_CREDIT_LEN - 1;
+        while (len && ((unsigned char)s[len] & 0xC0) == 0x80) len--;
+    }
     for (int i = 0; i < *n; i++)
         if (strlen(names[i]) == len && !strncasecmp(names[i], s, len)) return;
     memcpy(names[*n], s, len);

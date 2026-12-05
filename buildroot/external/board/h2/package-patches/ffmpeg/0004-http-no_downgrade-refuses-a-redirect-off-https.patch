@@ -1,0 +1,70 @@
+From: Fathom <fathom@localhost>
+Subject: [PATCH] http: no_downgrade, a redirect off https refused at each hop
+
+Fathom fetches some pictures that should stay on https (covers found
+online, stations' icons, podcasts' pictures). FFmpeg follows redirects by
+itself, and the caller could only look at where they ended (the "location"
+option): a chain https -> http -> https got through, so whoever could change
+the plain-http hop could send the fetch on to any https address.
+
+With the new option no_downgrade set, a redirect (or a cached one) from an
+https address to anything that isn't https is refused with EACCES, at each
+hop. Off by default: every other use (radio streams, feeds) is unchanged.
+
+Upstream-Status: Inappropriate [a player's own policy]
+
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -138,6 +138,7 @@
+     AVDictionary *redirect_cache;
+     uint64_t filesize_from_content_range;
+     int max_redirects;
++    int no_downgrade;
+ } HTTPContext;
+ 
+ #define OFFSET(x) offsetof(HTTPContext, x)
+@@ -181,6 +182,7 @@
+     { "reply_code", "The http status code to return to a client", OFFSET(reply_code), AV_OPT_TYPE_INT, { .i64 = 200}, INT_MIN, 599, E},
+     { "short_seek_size", "Threshold to favor readahead over seek.", OFFSET(short_seek_size), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, INT_MAX, D },
+     { "max_redirects", "Maximum number of redirects", OFFSET(max_redirects), AV_OPT_TYPE_INT, { .i64 = MAX_REDIRECTS }, 0, INT_MAX, D },
++    { "no_downgrade", "Refuse a redirect from https to anything but https", OFFSET(no_downgrade), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, D },
+     { NULL }
+ };
+ 
+@@ -353,6 +355,16 @@
+         return ret;
+ 
+     return 0;
++}
++
++/* A redirect from an https address to one that isn't https, refused when
++ * the caller asked for no_downgrade: each hop is checked, so a chain
++ * https -> http -> https can't be steered by whoever sees the plain hop */
++static int http_downgrade(const HTTPContext *s, const char *to)
++{
++    return s->no_downgrade && s->location && to &&
++           !av_strncasecmp(s->location, "https:", 6) &&
++           av_strncasecmp(to, "https:", 6);
+ }
+ 
+ /* return non zero if error */
+@@ -371,6 +383,8 @@
+     if (cached) {
+         if (redirects++ >= s->max_redirects)
+             return AVERROR(EIO);
++        if (http_downgrade(s, cached))   /* (cached: in the cache, not ours to free) */
++            return AVERROR(EACCES);
+ 
+         av_free(s->location);
+         s->location = av_strdup(cached);
+@@ -430,6 +444,10 @@
+         ffurl_closep(&s->hd);
+         if (redirects++ >= s->max_redirects)
+             return AVERROR(EIO);
++        if (http_downgrade(s, s->new_location)) {
++            av_log(h, AV_LOG_WARNING, "Redirect from https to %s refused\n", s->new_location);
++            return AVERROR(EACCES);
++        }
+ 
+         if (!s->expires) {
+             s->expires = (s->http_code == 301 || s->http_code == 308) ? INT64_MAX : -1;

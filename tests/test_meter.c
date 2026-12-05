@@ -83,9 +83,45 @@ static void levels(void)
     meter_free(m);
 }
 
+/* The music's level (meter_levels): a full-scale sine is 100, 20 dB down is half way (the scale is
+ * 40 dB), silence 0; each channel its own, both together their mean power; with the level alone
+ * asked, no bands (no FFT) and the same level */
+static void level(void)
+{
+    static int32_t buf[1024 * 2];
+    meter_t *m = meter_new();
+    for (int want = 0; want <= METER_WANT_LEVEL; want += METER_WANT_LEVEL) {
+        meter_reset(m);
+        meter_want(m, want);
+        uint64_t at = 0;
+        for (int chunk = 0; chunk < 44; chunk++) {     /* (a second: the left at full scale, the right 20 dB down) */
+            for (int i = 0; i < 1024; i++) {
+                double s = sin(2 * M_PI * 1000.0 * (double)(at + (uint64_t)i) / 44100.0) * 2147483647.0;
+                buf[2 * i] = (int32_t)s;
+                buf[2 * i + 1] = (int32_t)(s * 0.1);
+            }
+            at += 1024;
+            meter_feed(m, buf, 1024, 2, 44100, at);
+        }
+        uint8_t lv[3], bands[METER_BANDS];
+        CHECK(meter_levels(m, at, lv));
+        CHECKF(lv[1] >= 99 && abs(lv[2] - 50) <= 1, "want %d: the left %d (100), the right %d (50)", want, lv[1], lv[2]);
+        /* both: the mean of their powers, 2.96 dB under the left's */
+        CHECKF(abs(lv[0] - 93) <= 1, "want %d: both channels %d (93)", want, lv[0]);
+        CHECK(meter_bands(m, at, bands));
+        int lit = 0;
+        for (int b = 0; b < METER_BANDS; b++) lit |= bands[b];
+        CHECKF(want == METER_WANT_LEVEL ? !lit : lit > 200, "want %d: the bands %s", want, want ? "not measured" : "measured");
+        at = feed(m, 44100, 0.0, 0.0, at, 0.5);       /* silence: 0 */
+        CHECK(meter_levels(m, at, lv) && lv[0] == 0 && lv[1] == 0 && lv[2] == 0);
+    }
+    meter_free(m);
+}
+
 int main(void)
 {
     levels();
+    level();
     tone(44100);
     tone(96000);
     tone(352800);   /* (a step down that isn't a power of two: 7) */

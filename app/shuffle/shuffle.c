@@ -88,6 +88,13 @@ static int cmp_artist_album_score(const void *a, const void *b)
     return x->first < y->first ? -1 : (x->first > y->first);
 }
 
+static int cmp_album(const void *a, const void *b)
+{
+    const unit_t *x = &g_units[*(const uint32_t *)a], *y = &g_units[*(const uint32_t *)b];
+    if (x->album != y->album) return x->album < y->album ? -1 : 1;
+    return x->first < y->first ? -1 : (x->first > y->first);
+}
+
 static int cmp_pos(const void *a, const void *b)
 {
     const unit_t *x = &g_units[*(const uint32_t *)a], *y = &g_units[*(const uint32_t *)b];
@@ -124,13 +131,14 @@ static void radix_sort(kv_t *a, kv_t *tmp, size_t n)
  * least digit first: the same as radix_sort on (key, index) pairs gave,
  * with a scratch of n indexes in place of two arrays of pairs (0.2 MB,
  * not 1.6, at 50,000 songs). 0, or -1 without the memory. */
-enum { BY_POS, BY_SCORE_DOWN, BY_ARTIST_ALBUM };
+enum { BY_POS, BY_SCORE_DOWN, BY_ARTIST_ALBUM, BY_ALBUM };
 
 static inline uint64_t unit_key(const unit_t *x, int by)
 {
     switch (by) {
     case BY_POS: return (uint64_t)(x->pos + (FX_ONE << 4));            /* (positions lie well within +-16) */
     case BY_SCORE_DOWN: return (uint64_t)((FX_ONE << 4) - x->score);   /* (higher scores first; scores too) */
+    case BY_ALBUM: return x->album;
     default: return (uint64_t)x->artist << 32 | x->album;
     }
 }
@@ -155,12 +163,6 @@ static int sort_units(uint32_t *ord, uint32_t n, const unit_t *u, int by)
     return 0;
 }
 
-static int cmp_u32(const void *a, const void *b)
-{
-    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
-    return x < y ? -1 : (x > y);
-}
-
 /* ---- scoring ---- */
 
 static fx_t freshness_of(const shuf_track_t *t, int64_t now)
@@ -177,40 +179,74 @@ static fx_t skip_rate_of(const shuf_track_t *t)
     return total ? ((fx_t)t->skip_count << 32) / total : 0;
 }
 
+/* A weight in Q16, held to 0..8 (none past it, negative or not a number: 0),
+ * so that scores and positions stay within the sort keys' +-16 (and a
+ * weight of 32,768 or more no longer overflows). */
+static int32_t weight_q16(double w)
+{
+    return !(w > 0) ? 0 : w > 8 ? 8 << 16 : (int32_t)(w * 65536.0);
+}
+
 /* x * w, w in Q16 */
 static fx_t fx_w(fx_t x, int32_t w16) { return (x * w16) >> 16; }
 
 /* Uniform in 0..span (span up to 1.0) */
 static fx_t fx_rand(rng_t *r, fx_t span) { return (fx_t)(((uint64_t)span * rng_u32(r)) >> 32); }
 
-/* Spread `count` items evenly on 0..1 with a random offset and small jitter. */
+/* Spread `count` items evenly on 0..1 with a random offset and small jitter,
+ * on a circle: a position the jitter takes below 0 comes in again under 1,
+ * and one past 1 just above 0. (Left below 0, one artist in 13 with a single
+ * song jumped ahead of every big artist's first: the head of a 20,000-song
+ * shuffle was one song an artist, and the biggest artist, a tenth of the
+ * library, was in its first 20 one time in five, not two times a cycle.) */
 static fx_t spread_pos(rng_t *r, fx_t offset, uint32_t i, uint32_t count)
 {
     fx_t step = FX_ONE / count;
     fx_t unit = (step * ((int64_t)(rng_u32(r) >> 8) - (1 << 23))) >> 23;   /* -1..1 of a step */
-    return offset + (fx_t)i * step + unit * JITTER_PCT / 100;
+    fx_t p = offset + (fx_t)i * step + unit * JITTER_PCT / 100;
+    return p < 0 ? p + FX_ONE : p >= FX_ONE ? p - FX_ONE : p;
 }
 
-/* Units required between two units of a group holding `group` of `total` units. */
+/* Units required between two units of a group holding `group` of `total`
+ * units: half the ideal distance (slack for the rest), but 1 at least
+ * wherever there's room for one between every two (an artist with 34-50 %
+ * of a playlist had 0, and nearly as many back-to-back as at random: 10 a
+ * cycle at 40 %). The caps are 255 at most (a gap is a byte). */
 static uint8_t gap_for(uint32_t total, uint32_t group, uint32_t cap)
 {
     if (group == 0) return 0;
     uint32_t spacing = total / group;          /* ideal distance */
-    uint32_t g = spacing > 0 ? (spacing - 1) / 2 : 0;  /* leave slack */
+    uint32_t g = spacing >= 2 ? (spacing - 1) / 2 : 0;  /* leave slack */
+    if (spacing >= 2 && g < 1) g = 1;
+    if (cap > 255) cap = 255;
     return (uint8_t)(g < cap ? g : cap);
 }
 
+/* What played last in the previous cycle, latest first, a unit each: the
+ * places before this cycle's first. */
+typedef struct { uint32_t artist, album; } prev_t;
+
 static int violates(const unit_t *u, const uint32_t *ord, uint32_t i, uint32_t cand,
-                    uint32_t seam, uint32_t lookback)
+                    uint32_t seam, uint32_t lookback, const prev_t *pv, uint32_t npv)
 {
     const unit_t *c = &u[cand];
     if (i < seam && c->tail) return 1;
-    for (uint32_t d = 1; d <= lookback && d <= i; d++) {
-        const unit_t *p = &u[ord[i - d]];
-        if (p->artist == c->artist && d <= c->gap_artist) return 1;
-        if (p->album == c->album && d <= c->gap_album) return 1;
+    for (uint32_t d = 1; d <= lookback; d++) {
+        uint32_t artist, album;
+        if (d <= i) { const unit_t *p = &u[ord[i - d]]; artist = p->artist; album = p->album; }
+        else if (d - i - 1 < npv) { artist = pv[d - i - 1].artist; album = pv[d - i - 1].album; }
+        else break;
+        if (artist == c->artist && d <= c->gap_artist) return 1;
+        if (album == c->album && d <= c->gap_album) return 1;
     }
     return 0;
+}
+
+static int cmp_kv(const void *a, const void *b)
+{
+    const kv_t *x = a, *y = b;
+    if (x->key != y->key) return x->key < y->key ? -1 : 1;
+    return x->v < y->v ? -1 : (x->v > y->v);
 }
 
 long shuf_build(const shuf_track_t *t, size_t n, const shuf_opts_t *o,
@@ -228,8 +264,12 @@ long shuf_build(const shuf_track_t *t, size_t n, const shuf_opts_t *o,
     member_t *m = malloc(n * sizeof *m);
     unit_t *u = NULL;
     uint32_t *ord = NULL;
-    uint32_t *tail = NULL;
-    if (prev_tail && prev_tail_n) tail = malloc(prev_tail_n * sizeof *tail);
+    kv_t *tail = NULL;          /* the previous cycle's tail: (id, place in it), by id */
+    uint32_t *tail_unit = NULL; /* each place's unit here, or UINT32_MAX */
+    if (prev_tail && prev_tail_n) {
+        tail = malloc(prev_tail_n * (sizeof *tail + sizeof *tail_unit));
+        tail_unit = tail ? (uint32_t *)(tail + prev_tail_n) : NULL;
+    }
     if (!m || (prev_tail_n && prev_tail && !tail)) {
         free(m); free(tail);
         return -1;
@@ -237,8 +277,8 @@ long shuf_build(const shuf_track_t *t, size_t n, const shuf_opts_t *o,
 
     rng_t rng;
     rng_seed(&rng, seed, 0x46415448u /* "FATH" */);
-    const int32_t w_fresh = (int32_t)(o->w_fresh * 65536.0), w_skip = (int32_t)(o->w_skip * 65536.0),
-                  w_recent = (int32_t)(o->w_recent * 65536.0);
+    const int32_t w_fresh = weight_q16(o->w_fresh), w_skip = weight_q16(o->w_skip),
+                  w_recent = weight_q16(o->w_recent);
 
     /* 1. Eligible tracks -> members, grouped into units. */
     uint32_t nm = 0;
@@ -290,8 +330,12 @@ long shuf_build(const shuf_track_t *t, size_t n, const shuf_opts_t *o,
     }
 
     if (tail) {
-        memcpy(tail, prev_tail, prev_tail_n * sizeof *tail);
-        qsort(tail, prev_tail_n, sizeof *tail, cmp_u32);
+        for (size_t p = 0; p < prev_tail_n; p++) {
+            tail[p].key = prev_tail[p];
+            tail[p].v = (uint32_t)p;
+            tail_unit[p] = UINT32_MAX;
+        }
+        qsort(tail, prev_tail_n, sizeof *tail, cmp_kv);
     }
 
     uint32_t nu = 0;
@@ -314,8 +358,11 @@ long shuf_build(const shuf_track_t *t, size_t n, const shuf_opts_t *o,
             const shuf_track_t *x = &t[m[u[k].first + j].idx];
             fresh += freshness_of(x, o->now);
             skip += skip_rate_of(x);
-            if (tail && bsearch(&x->id, tail, prev_tail_n, sizeof *tail, cmp_u32))
-                u[k].tail = 1;
+            if (tail) {   /* (the places this id has in the tail: ids may repeat) */
+                size_t lo = 0, hi = prev_tail_n;
+                while (lo < hi) { size_t mid = (lo + hi) / 2; if (tail[mid].key < x->id) lo = mid + 1; else hi = mid; }
+                for (; lo < prev_tail_n && tail[lo].key == x->id; lo++) tail_unit[tail[lo].v] = k;
+            }
             if ((int64_t)m[u[k].first + j].idx == o->first)
                 first_unit = (int32_t)k;
         }
@@ -329,8 +376,50 @@ long shuf_build(const shuf_track_t *t, size_t n, const shuf_opts_t *o,
         ord[k] = k;
     }
 
+    /* The seam: the first `seam` places hold no unit from the end of the
+     * previous cycle. A third of the units at most, and 1 where there are
+     * two or more; the tail's latest units only, as many as there are places
+     * after the seam (a 10-song playlist's 30-id tail held every song, none
+     * could be swapped, and the song that just ended came first again one
+     * time in 10; 2 albums shuffled: one time in 2). Its units are counted
+     * walking the tail back from its end, as they played. The same walk
+     * gives the repair pass the units that played last, so that a new cycle
+     * doesn't open with the artist or album that just ended one. */
+    uint32_t seam = o->seam;
+    if (seam > nu / 3) seam = nu / 3;
+    if (seam == 0 && o->seam > 0 && nu >= 2) seam = 1;
+    uint32_t lookback = o->max_artist_gap > o->max_album_gap ? o->max_artist_gap : o->max_album_gap;
+    if (lookback > 255) lookback = 255;                  /* (no gap is more) */
+    prev_t pv[255];
+    uint32_t npv = 0;
+    if (tail) {
+        uint32_t limit = nu - seam, marked = 0, last = UINT32_MAX;
+        for (size_t p = prev_tail_n; p-- > 0;) {
+            uint32_t k = tail_unit[p];
+            if (k == UINT32_MAX) continue;              /* (not in this cycle) */
+            if (k != last && npv < lookback) { pv[npv].artist = u[k].artist; pv[npv].album = u[k].album; npv++; }
+            last = k;
+            if (marked < limit && !u[k].tail && (int32_t)k != first_unit) { u[k].tail = 1; marked++; }
+        }
+    }
+
     /* 3. Within each artist, spread albums; then spread artists over the cycle. */
     g_units = u;
+    /* An album's gap from all its units, whatever their artists: a
+     * compilation's songs each have their track artist's key, and counted
+     * by (artist, album) each was its album's only song, with a gap of 8
+     * the repair pass couldn't keep (40 songs of a compilation in a
+     * 100-song playlist: 62 % of them in the cycle's last quarter, and 31
+     * back-to-back a cycle). ord is put back in unit order after. */
+    if (sort_units(ord, nu, u, BY_ALBUM)) qsort(ord, nu, sizeof *ord, cmp_album);
+    for (uint32_t b = 0; b < nu;) {
+        uint32_t b_end = b;
+        while (b_end < nu && u[ord[b_end]].album == u[ord[b]].album) b_end++;
+        uint8_t gap = gap_for(nu, b_end - b, o->max_album_gap);
+        for (uint32_t i = b; i < b_end; i++) u[ord[i]].gap_album = gap;
+        b = b_end;
+    }
+    for (uint32_t k = 0; k < nu; k++) ord[k] = k;
     /* by artist, album, then best score first (as cmp_artist_album_score):
      * by score, then, keeping that order, by artist and album */
     if (sort_units(ord, nu, u, BY_SCORE_DOWN) || sort_units(ord, nu, u, BY_ARTIST_ALBUM))
@@ -342,12 +431,9 @@ long shuf_build(const shuf_track_t *t, size_t n, const shuf_opts_t *o,
             uint32_t b_end = b;
             while (b_end < a_end && u[ord[b_end]].album == u[ord[b]].album) b_end++;
             uint32_t cnt = b_end - b;
-            uint8_t gap = gap_for(nu, cnt, o->max_album_gap);
             fx_t off = fx_rand(&rng, FX_ONE / cnt);
-            for (uint32_t i = 0; i < cnt; i++) {  /* best score first */
+            for (uint32_t i = 0; i < cnt; i++)    /* best score first */
                 u[ord[b + i]].pos = spread_pos(&rng, off, i, cnt);
-                u[ord[b + i]].gap_album = gap;
-            }
             b = b_end;
         }
         qsort(ord + a, a_end - a, sizeof *ord, cmp_pos);
@@ -364,7 +450,7 @@ long shuf_build(const shuf_track_t *t, size_t n, const shuf_opts_t *o,
         }
         a = a_end;
     }
-    /* along the 0..1 line (positions run from a little below 0 to under 3) */
+    /* along the 0..1 line (positions run from 0 to under 1 + w_recent) */
     if (sort_units(ord, nu, u, BY_POS)) qsort(ord, nu, sizeof *ord, cmp_pos);
 
     /* 4. A requested first track goes to the front. */
@@ -379,8 +465,6 @@ long shuf_build(const shuf_track_t *t, size_t n, const shuf_opts_t *o,
     }
 
     /* 5. Seam: no unit from the previous cycle's tail in the first `seam` positions. */
-    uint32_t seam = o->seam;
-    if (seam > nu / 3) seam = nu / 3;
     if (tail && seam > 0) {
         uint32_t next = seam;
         for (uint32_t i = fixed; i < seam; i++) {
@@ -392,14 +476,13 @@ long shuf_build(const shuf_track_t *t, size_t n, const shuf_opts_t *o,
         }
     }
 
-    /* 6. Repair: enforce minimum artist/album gaps with forward swaps. */
-    uint32_t lookback = o->max_artist_gap > o->max_album_gap ? o->max_artist_gap : o->max_album_gap;
+    /* 6. Repair: enforce minimum artist/album gaps with forward swaps (from
+     * the units that ended the previous cycle, too). */
     for (uint32_t i = fixed; i < nu; i++) {
-        if (!violates(u, ord, i, ord[i], seam, lookback)) continue;
-        uint32_t lim = i + o->repair_window;
-        if (lim >= nu) lim = nu - 1;
+        if (!violates(u, ord, i, ord[i], seam, lookback, pv, npv)) continue;
+        uint32_t lim = o->repair_window < nu - 1 - i ? i + o->repair_window : nu - 1;   /* (a big window went past 2^32 and round) */
         for (uint32_t k = i + 1; k <= lim; k++) {
-            if (!violates(u, ord, i, ord[k], seam, lookback)) {
+            if (!violates(u, ord, i, ord[k], seam, lookback, pv, npv)) {
                 uint32_t tmp = ord[i]; ord[i] = ord[k]; ord[k] = tmp;
                 break;
             }

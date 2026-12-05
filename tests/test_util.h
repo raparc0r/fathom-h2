@@ -59,15 +59,30 @@ static inline void t_sleep_ms(int ms)
     nanosleep(&t, NULL);
 }
 
-/* The most memory the process has held, in KB. */
+/* Under AddressSanitizer every allocation carries its shadow and red zones (about
+ * three times the memory): the tests' limits are for the real build, so its
+ * figures are divided by that. (A 30 MB picture decoded still fails them.) */
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define T_MEM_FACTOR 3
+#endif
+#endif
+#if !defined(T_MEM_FACTOR) && defined(__SANITIZE_ADDRESS__)
+#define T_MEM_FACTOR 3
+#endif
+#ifndef T_MEM_FACTOR
+#define T_MEM_FACTOR 1
+#endif
+
+/* The most memory the process has held, in KB (the real build's, under ASan too). */
 static inline long t_peak_kb(void)
 {
     struct rusage u;
     getrusage(RUSAGE_SELF, &u);
 #ifdef __APPLE__
-    return (long)(u.ru_maxrss / 1024);
+    return (long)(u.ru_maxrss / 1024) / T_MEM_FACTOR;
 #else
-    return (long)u.ru_maxrss;
+    return (long)u.ru_maxrss / T_MEM_FACTOR;
 #endif
 }
 

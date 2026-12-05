@@ -12,7 +12,7 @@ import sys
 
 # Home items in the UI's order: now playing, shuffle, search, albums, artists,
 # album artists, songs, playlists, favourites, recently added, history, radio,
-# settings, then genres, composers, years, folders, podcasts
+# settings, then genres, composers, years, folders, podcasts, shuffle albums
 ICONS = {
     'nowplaying': [
         '..........',
@@ -212,6 +212,19 @@ ICONS = {
         '....XX....',
         '...XXXX...',
         '..........'],
+    # Shuffle all albums: Shuffle all songs' arrows, their tails two albums (squares) one
+    # above the other, the lines leaving from their corners
+    'shufflealbums': [
+        '..........',
+        'XXX....X..',
+        'X.X...XXX.',
+        'XXX..X.X..',
+        '...XX.....',
+        '...XX.....',
+        'XXX..X.X..',
+        'X.X...XXX.',
+        'XXX....X..',
+        '..........'],
     # Home's "Update available!", shown only while there's one: not a Home item
     # Settings > Home can show or move (H_UPDATE, after the items)
     'update': [
@@ -237,11 +250,23 @@ ICONS = {
         '...X......',
         '...X......',
         '..........'],
+    # Settings > Interface > Home screen items: the item being moved (Menu), after the smart one's
+    'move': [
+        '..X.......',
+        '.XXX......',
+        'X.X.X.....',
+        '..X....X..',
+        '..X....X..',
+        '..X....X..',
+        '..X....X..',
+        '..X..X.X.X',
+        '......XXX.',
+        '.......X..'],
 }
 # (in the UI's H_* order: items added later come after settings)
 ORDER = ['nowplaying', 'shuffle', 'search', 'albums', 'artists', 'albumartists', 'songs',
          'playlists', 'favourites', 'recent', 'history', 'radio', 'settings',
-         'genres', 'composers', 'years', 'folders', 'podcasts', 'update', 'smart']
+         'genres', 'composers', 'years', 'folders', 'podcasts', 'shufflealbums', 'update', 'smart', 'move']
 
 
 def main(out, preview):

@@ -209,10 +209,12 @@ void thumbs_reset(int64_t tag)
         if (S.cov_id[j] >= 0 && (S.cov_id[j] & tag)) S.cov_id[j] = -1;
     for (int k = 0; g_cov && k < g_cov->n_cache; k++)
         if (g_cov->cache[k].id >= 0 && (g_cov->cache[k].id & tag)) g_cov->cache[k].used = 0;
+    pane_forget(tag == COV_POD ? 'p' : tag == COV_RADIO ? 'r' : 0);   /* (Home's pane, if it shows one of them) */
 }
 
 /* (the theme changed, or the library: each row's cover drawn again; a new
- * library's covers read again, and the cover flow's where it had none) */
+ * library's covers read again, and the cover flow's where it had none; forget
+ * = 2: the cover flow's every one, an album's that had one too) */
 void covers_reset(int forget)
 {
     rd_forget();                           /* (what the reader was asked: for covers as they were) */
@@ -223,7 +225,9 @@ void covers_reset(int forget)
     }
     for (int j = 0; j < SLOTS; j++) S.cov_id[j] = -1;
     if (forget && g_cov) for (int k = 0; k < g_cov->n_cache; k++) g_cov->cache[k].used = 0;
-    if (forget) flow_forget(0);
+    if (forget) flow_forget(forget > 1);
+    if (forget) grid_covers_forget();      /* (the albums' grid's: read again as they show) */
+    if (forget) pane_forget(0);            /* (Home's pane's too: it showed the old one until the song changed) */
 }
 
 /* ---------- covers read in the background while the wheel spins ----------
@@ -251,9 +255,9 @@ static struct {
     pthread_mutex_t m;
     pthread_cond_t c;
     int on, stop, busy;           /* the thread is up; told to stop; reading now */
-    struct rd_req { int64_t id; int e; unsigned gen; } req[RD_REQ];
+    struct rd_req { int64_t id; int e; unsigned gen; int grid; } req[RD_REQ];   /* (grid: the albums' grid's, at its size) */
     int nreq;                     /* (newest last) */
-    struct rd_res { int64_t id; int e; unsigned gen; int ok; uint16_t *px; } res[RD_RES];
+    struct rd_res { int64_t id; int e; unsigned gen; int grid; int ok; uint16_t *px; } res[RD_RES];
     int nres;
     unsigned gen;                 /* covers_reset: what was asked before it is let go */
     int tiny_want, tiny_building; /* the previews' file to be read; previews being made from the covers stored */
@@ -289,7 +293,7 @@ static void rd_serve(void)
     pthread_mutex_lock(&g_rd.m);
     g_rd.busy = 0;
     if (px && g_rd.nres < RD_RES && r.gen == g_rd.gen)
-        g_rd.res[g_rd.nres++] = (struct rd_res){r.id, r.e, r.gen, ok, px};
+        g_rd.res[g_rd.nres++] = (struct rd_res){r.id, r.e, r.gen, r.grid, ok, px};
     else
         free(px);
     pthread_cond_broadcast(&g_rd.c);
@@ -399,20 +403,33 @@ static void rd_poll_arm(void)
     lv_timer_resume(g_rd.poll);
 }
 
-/* An album's cover asked of the reader (the same one waiting: left where it is) */
-void rd_request(int64_t id)
+/* An album's cover at e px asked of the reader, for the rows or the albums' grid (the same one waiting: left where
+ * it is) */
+static void rd_ask_cover(int64_t id, int e, int grid)
 {
-    if (!g_cov) return;
     pthread_mutex_lock(&g_rd.m);
     int k = 0;
-    while (k < g_rd.nreq && g_rd.req[k].id != id) k++;
+    while (k < g_rd.nreq && (g_rd.req[k].id != id || g_rd.req[k].grid != grid || g_rd.req[k].e != e)) k++;
     if (k == g_rd.nreq && !g_rd.stop) {
         if (g_rd.nreq == RD_REQ) memmove(g_rd.req, g_rd.req + 1, sizeof g_rd.req[0] * (RD_REQ - 1)), g_rd.nreq--;   /* (the oldest let go) */
-        g_rd.req[g_rd.nreq++] = (struct rd_req){id, g_cov->e, g_rd.gen};
+        g_rd.req[g_rd.nreq++] = (struct rd_req){id, e, g_rd.gen, grid};
         pthread_cond_signal(&g_rd.c);
     }
     pthread_mutex_unlock(&g_rd.m);
     rd_poll_arm();
+}
+
+/* An album's cover asked of the reader for the rows */
+void rd_request(int64_t id)
+{
+    if (g_cov) rd_ask_cover(id, g_cov->e, 0);
+}
+
+/* ...for the albums' grid, at its covers' size: given to it when read (grid_cover_in). The newest asked are read
+ * first: ask the tiles shown last. */
+void rd_request_grid(int64_t id, int e)
+{
+    rd_ask_cover(id, e, 1);
 }
 
 /* Covers asked for before now let go (a reset, the covers' memory given back) */
@@ -477,7 +494,8 @@ static void covers_in_poll(lv_timer_t *t)
     unsigned gen = g_rd.gen;
     pthread_mutex_unlock(&g_rd.m);
     for (int k = 0; k < n; k++) {
-        if (got[k].gen == gen && g_cov && got[k].e == g_cov->e) {
+        if (got[k].gen == gen && got[k].grid) grid_cover_in(got[k].id, got[k].e, got[k].ok, got[k].px);
+        else if (got[k].gen == gen && g_cov && got[k].e == g_cov->e) {
             cache_put(got[k].id, got[k].ok, got[k].px);
             for (int j = 0; j < SLOTS; j++)
                 if (S.cov_id[j] == COV_LATER_OF(got[k].id)) { slot_cover_show(j, got[k].id, got[k].ok ? got[k].px : NULL, 1); g_rd_applied++; }
@@ -531,14 +549,12 @@ void slot_cover_show(int j, int64_t id, const uint16_t *px, int cover)
     if (px || cover) slot_cover_drawn(j);
 }
 
-/* Slot j shows album id's preview (g_tiny), enlarged smoothly to the row's
- * cover: 1 if it has one. While the wheel spins, until its cover is read. */
-int slot_preview(int j, int64_t id)
+/* Album id's preview (g_tiny), enlarged smoothly to cs x cs RGB565 into to: 1 if it has one.
+ * While the wheel spins, until its cover is read (a row's, a grid's tile). */
+int cover_preview(int64_t id, uint16_t *to, int cs)
 {
     uint16_t t[LIB_TINY * LIB_TINY];
     if (!g_tiny || library_tiny_get(g_tiny, g_tiny_len, id, t) != 0) return 0;
-    uint16_t *to = cov_slot(j);
-    int cs = S.cov_size;
     for (int y = 0; y < cs; y++) {
         int fy = ((2 * y + 1) * LIB_TINY * 128) / cs - 128;   /* (in 256ths of a cell, from the first cell's middle) */
         if (fy < 0) fy = 0;
@@ -558,9 +574,22 @@ int slot_preview(int j, int64_t id)
             to[y * cs + x] = (uint16_t)(ch[0] << 11 | ch[1] << 5 | ch[2]);
         }
     }
+    g_previews_drawn++;
+    return 1;
+}
+
+/* The previews asked of the reader if they aren't here yet (a grid of covers shown: for a spin) */
+void cover_previews_want(void)
+{
+    if (!g_tiny) rd_tiny_want();
+}
+
+/* Slot j shows album id's preview, enlarged smoothly to the row's cover: 1 if it has one */
+int slot_preview(int j, int64_t id)
+{
+    if (!cover_preview(id, cov_slot(j), S.cov_size)) return 0;
     S.cov_has[j] = 1;
     slot_cover_drawn(j);
-    g_previews_drawn++;
     return 1;
 }
 

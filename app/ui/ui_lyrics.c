@@ -9,6 +9,8 @@
  * rests. Lyrics without times, and a song that isn't
  * the one playing, are a page the wheel moves a line at a time. A song with
  * none says so, and Play looks them up online (net/lyricfind.h), with Wi-Fi.
+ * Words alone found online before are asked again for timed ones, with a
+ * network, now and then; found, they take the page's place.
  *
  * Play is the music's as on Now Playing while lyrics show; Back puts the
  * screen away. Menu changes how timed lyrics move: with the song, or only
@@ -73,14 +75,17 @@ static uint32_t mix_bg(uint32_t bg, int r, int g, int b)
 static void backdrop(int64_t album)
 {
     enum { N = LIB_ART_LARGE };
-    if (S.lyr_bg_px && album == S.lyr_bg_album) return;          /* (the same album's next song) */
+    if (album == S.lyr_bg_album) return;                           /* (the same album's next song; none at first) */
     S.lyr_bg_album = album;
     S.lyr_bg_on = 0;
     int64_t t0 = clock_ms();
     uint16_t *src = malloc(N * N * sizeof *src);
-    uint8_t *c = malloc(N * N * 3 + N);                            /* its three colours apart, and a line to blur through */
-    if (!S.lyr_bg_px) S.lyr_bg_px = malloc(UI_W * UI_H * sizeof *S.lyr_bg_px);
-    if (src && c && S.lyr_bg_px && S.lib && album > 0 && library_art(S.lib, album, N, src) == 0) {
+    uint8_t *c = NULL;                                             /* its three colours apart, and a line to blur through */
+    /* (the screen's picture only for a cover: it was taken first, 150 KB
+     * held while the screen was up for an album that has none) */
+    int art = src && S.lib && album > 0 && library_art(S.lib, album, N, src) == 0;
+    if (art && (c = malloc(N * N * 3 + N)) &&
+        (S.lyr_bg_px || (S.lyr_bg_px = malloc(UI_W * UI_H * sizeof *S.lyr_bg_px)))) {
         uint32_t bg = T()->bg;
         for (int i = 0; i < N * N; i++) {
             uint16_t px = src[i];
@@ -131,9 +136,17 @@ static void backdrop(int64_t album)
         lv_image_set_src(S.lyr_bg, &S.lyr_bg_dsc);
         lv_obj_invalidate(S.lyr_bg);
     }
+    /* (memory short: tried again at the album's next song, not left plain for the rest of it;
+     * an album with no cover, or one that can't be read, isn't read again) */
+    if (!S.lyr_bg_on && (!src || art)) S.lyr_bg_album = 0;
     free(src);
     free(c);
     show(S.lyr_bg, S.lyr_bg_on);
+    if (!S.lyr_bg_on && S.lyr_bg_px) {                             /* (another album's, and this one has none) */
+        lv_image_cache_drop(&S.lyr_bg_dsc);
+        free(S.lyr_bg_px);
+        S.lyr_bg_px = NULL;
+    }
     /* (on the interface's own thread, once a song: said when it is long enough to be felt) */
     if (clock_ms() - t0 >= 100) fprintf(stderr, "lyrics: the cover behind the words took %d ms\n", (int)(clock_ms() - t0));
 }
@@ -368,6 +381,39 @@ static void lyrics_draw_as(int slide_ms)
     } else {
         /* a page: from the first line shown, as many whole lines as fit */
         int room = UI_H - LYR_TOP - LYR_FOOT, width = UI_W - 2 * LYR_SIDE;   /* (the body's: not laid out yet at the first draw) */
+        const char *first = lyrics_line(&S.lyr, S.lyr_line);
+        if (!first[0]) first = " ";
+        int fh = text_h(first, S.f->body, width);
+        S.lyr_rows_more = 0;
+        if (fh > room) {
+            /* a line taller than the page (a verse written as one line): the
+             * whole rows of it that fit, the wheel going down it a row at a
+             * time. (It was set whole: it ran past the page, over the line
+             * at the foot and off the screen, and the rest of it couldn't be
+             * read.) */
+            int space = lv_obj_get_style_text_line_space(S.lyr_page, 0);
+            int row = lv_font_get_line_height(S.f->body) + space, rows = (fh + space) / row, fit = room / row;
+            if (fit < 1) fit = 1;
+            if (S.lyr_skip > rows - fit) S.lyr_skip = rows - fit;
+            if (S.lyr_skip < 0) S.lyr_skip = 0;
+            S.lyr_rows_more = S.lyr_skip < rows - fit;
+            S.lyr_last = S.lyr_line;
+            S.lyr_drawn = S.lyr_line;
+            set_text(S.lyr_page, first);
+            lv_obj_set_height(S.lyr_page, fit * row - space);
+            lv_obj_set_height(S.lyr_pagewin, fit * row - space);   /* (a label's letters may go past its edge: cut here) */
+            lv_obj_update_layout(S.lyr_page);
+            lv_obj_scroll_to_y(S.lyr_page, S.lyr_skip * row, LV_ANIM_OFF);
+            if (S.lyr_rows_more || S.lyr_line < S.lyr.n - 1) hint = "Turn for more";
+            set_text(S.lyr_hint, tr(hint));
+            return;
+        }
+        S.lyr_skip = 0;
+        if (lv_obj_get_style_height(S.lyr_page, 0) != LV_SIZE_CONTENT) {
+            lv_obj_scroll_to_y(S.lyr_page, 0, LV_ANIM_OFF);
+            lv_obj_set_height(S.lyr_page, LV_SIZE_CONTENT);
+            lv_obj_set_height(S.lyr_pagewin, LYR_ROOM);
+        }
         int last = S.lyr_line;
         lines_text(buf, sizeof buf, S.lyr_line, last);
         for (int i = S.lyr_line + 1; i < S.lyr.n; i++) {
@@ -427,21 +473,104 @@ static void lyrics_song(const lib_track_t *t)
     s->duration_s = (int)((t->duration_ms + 500) / 1000);
     lyrics_free(&S.lyr);
     S.lyr_track = t->id;
-    S.lyr_line = S.lyr_last = 0;
+    S.lyr_line = S.lyr_last = S.lyr_skip = 0;
     S.lyr_drawn = S.lyr_drawn_sung = -2;
     for (int k = 0; k < LYR_SLOTS; k++) S.lyr_slot_line[k] = -1;   /* (another song's lines: nothing to slide from) */
     S.lyr_manual = 0;
     S.lyr_online = S.lyr_tried = 0;
-    S.lyr_state = lf_ask(s, 0) == 0 ? LF_LOOKING : LF_NONE;
+    char why[96];
+    int net = S.hooks.radio_ready && S.hooks.radio_ready(why, sizeof why) == 0;
+    S.lyr_state = lf_ask(s, net ? LF_ASK_TIMED : 0) == 0 ? LF_LOOKING : LF_NONE;
     backdrop(t->album_id);
     const theme_t *th = T();
     set_text_color(S.lyr_title, C(ink(th->text, 4.5)));
-    set_text_color(S.lyr_artist, C(ink(th->text_muted, 3.0)));
+    set_text_color(S.lyr_artist, C(ink(th->artist, 3.0)));   /* (the theme's artist colour: text_muted unless it says) */
     set_text_color(S.lyr_hint, C(ink(th->text_muted, 3.0)));
     set_text_color(S.lyr_msg, C(ink(th->text_muted, 3.0)));
     set_text_color(S.lyr_page, C(ink(th->text, 4.5)));
     lyrics_heading(t);
     lyrics_draw();
+}
+
+/* ---------- a line of the song's lyrics, for a layout ({lyric}) ---------- */
+
+/* The lines a layout shows: what plays' timed lyrics, from what it has by itself (the lookup the
+ * Lyrics screen uses, never online): asked for once a song, followed ten times a second */
+enum { LL_ASK, LL_LOOKING, LL_DONE };
+#define LL_TICK_MS 100
+#define LL_LAST_MIN_MS 3000            /* the last line shows for the lines' average gap, at least this... */
+#define LL_LAST_MAX_MS 10000           /* ...and at most this */
+
+/* The line being sung at ms (as the Lyrics screen's, from the same place), or -1: before the first,
+ * or a while after the last (as long as a line lasts on average) */
+static int ll_at(int32_t ms)
+{
+    const lyrics_t *l = &S.ll;
+    int i = lyrics_at(l, ms);
+    if (i < 0 || i < l->n - 1) return i;
+    int gap = l->n > 1 ? (l->line[l->n - 1].ms - l->line[0].ms) / (l->n - 1) : LL_LAST_MAX_MS;
+    if (gap < LL_LAST_MIN_MS) gap = LL_LAST_MIN_MS;
+    if (gap > LL_LAST_MAX_MS) gap = LL_LAST_MAX_MS;
+    return ms - l->line[i].ms < gap ? i : -1;
+}
+
+static void ll_tick(lv_timer_t *timer)
+{
+    (void)timer;
+    if (S.asleep || !S.player) return;
+    player_now_t n;
+    player_now(S.player, &n);
+    int64_t track = n.active && !n.radio && !n.podcast ? n.track.id : 0;
+    if (track != S.ll_track) {                     /* another song: its lyrics asked for */
+        lyrics_free(&S.ll);
+        S.ll_track = track;
+        S.ll_state = track ? LL_ASK : LL_DONE;
+    }
+    /* (the Lyrics screen asks for its own: the lookup is one song's at a time, so not while it shows) */
+    if (S.ll_state == LL_ASK && !S.lyr_ov) {
+        lf_song_t s;
+        memset(&s, 0, sizeof s);
+        s.track = n.track.id;
+        snprintf(s.path, sizeof s.path, "%s", n.track.path);
+        snprintf(s.artist, sizeof s.artist, "%s", n.track.artist);
+        snprintf(s.title, sizeof s.title, "%s", n.track.title);
+        snprintf(s.album, sizeof s.album, "%s", n.track.album);
+        s.duration_s = (int)((n.track.duration_ms + 500) / 1000);
+        S.ll_state = lf_ask(&s, 0) == 0 ? LL_LOOKING : LL_DONE;
+    }
+    if (S.ll_state == LL_LOOKING && !S.lyr_ov) {
+        int64_t asked = 0;
+        int online = 0, tried = 0, st = lf_state(&asked, &online, &tried);
+        if (asked != track || st == LF_IDLE) S.ll_state = LL_ASK;   /* (asked for another since: again) */
+        else if (st == LF_FOUND) S.ll_state = lf_take(&S.ll, NULL) ? LL_ASK : LL_DONE;   /* (taken by the Lyrics screen: again) */
+        else if (st != LF_LOOKING) S.ll_state = LL_DONE;
+    }
+    int line = S.ll_state == LL_DONE ? ll_at((int32_t)n.pos_ms) : -1;
+    if (line != S.ll_line) {
+        S.ll_line = line;
+        np_lyric_moved();
+    }
+}
+
+void lyric_line_want(int on)
+{
+    if (on && !S.ll_timer) {
+        S.ll_timer = lv_timer_create(ll_tick, LL_TICK_MS, NULL);
+        S.ll_track = -1;                           /* (asked for at the first tick) */
+        S.ll_line = -1;
+    } else if (!on && S.ll_timer) {
+        lv_timer_delete(S.ll_timer);
+        S.ll_timer = NULL;
+        lyrics_free(&S.ll);
+        S.ll_track = 0;
+        S.ll_line = -1;
+    }
+}
+
+const char *lyric_line(int next)
+{
+    int i = S.ll_line < 0 ? -1 : S.ll_line + (next ? 1 : 0);
+    return S.ll_timer && i >= 0 && i < S.ll.n ? lyrics_line(&S.ll, i) : "";
 }
 
 void lyrics_close(void)
@@ -450,12 +579,13 @@ void lyrics_close(void)
     if (S.lyr_timer) lv_timer_delete(S.lyr_timer);
     S.lyr_timer = NULL;
     lv_obj_delete(S.lyr_ov);                       /* (and a slide under way with it) */
-    S.lyr_ov = S.lyr_roll = S.lyr_win = S.lyr_bg = NULL;
+    S.lyr_ov = S.lyr_roll = S.lyr_win = S.lyr_pagewin = S.lyr_bg = NULL;
     free(S.lyr_bg_px);
     S.lyr_bg_px = NULL;
     S.lyr_bg_on = 0;
     lyrics_free(&S.lyr);
     S.lyr_state = LF_IDLE;
+    ui_cover_changed();                            /* (Now Playing under them moves again) */
 }
 
 void lyrics_open(int64_t track, int from_np)
@@ -475,7 +605,7 @@ void lyrics_open(int64_t track, int from_np)
     S.lyr_title = label(S.lyr_ov);                 /* (placed, with the artist after it, by lyrics_heading) */
     style_label(S.lyr_title, S.f->head, th->text);
     S.lyr_artist = label(S.lyr_ov);
-    style_label(S.lyr_artist, S.f->meta, th->text_muted);
+    style_label(S.lyr_artist, S.f->meta, th->artist);
     S.lyr_body = box(S.lyr_ov, LYR_SIDE, LYR_TOP, UI_W - 2 * LYR_SIDE, UI_H - LYR_TOP - LYR_END);
     S.lyr_win = box(S.lyr_body, 0, 0, UI_W - 2 * LYR_SIDE, LYR_ROOM);
     S.lyr_roll = box(S.lyr_win, 0, -LYR_ROOM, UI_W - 2 * LYR_SIDE, 3 * LYR_ROOM);   /* (anim_roll) */
@@ -484,7 +614,9 @@ void lyrics_open(int64_t track, int from_np)
         S.lyr_slot_line[k] = -1;
     }
     S.lyr_shift = 0;
-    S.lyr_page = words(S.lyr_body, S.f->body, th->text);
+    S.lyr_pagewin = box(S.lyr_body, 0, 0, UI_W - 2 * LYR_SIDE, LYR_ROOM);   /* (the body's height, but for a line taller than a page) */
+    S.lyr_page = words(S.lyr_pagewin, S.f->body, th->text);
+    lv_obj_set_scrollbar_mode(S.lyr_page, LV_SCROLLBAR_MODE_OFF);   /* (a line taller than the page is scrolled through) */
     S.lyr_msg = words(S.lyr_body, S.f->body, th->text_muted);
     lv_obj_align(S.lyr_msg, LV_ALIGN_CENTER, 0, -(LYR_FOOT - LYR_END) / 2);
     S.lyr_hint = label(S.lyr_ov);
@@ -493,6 +625,7 @@ void lyrics_open(int64_t track, int from_np)
     set_pos_width(S.lyr_hint, LYR_SIDE, UI_H - LYR_FOOT + 3, UI_W - 2 * LYR_SIDE);
     lv_label_set_text(S.lyr_hint, "");
     lv_obj_move_background(S.lyr_ov);            /* (toasts and the volume bar stay over it) */
+    ui_cover_changed();                            /* (Now Playing under them, or the header, stops moving) */
     S.lyr_from_np = from_np;
     S.lyr_depth = S.depth;
     /* the song playing is followed (the lyrics change with the song); another
@@ -526,10 +659,19 @@ static void lyrics_tick(lv_timer_t *timer)
             S.lyr_tried = tried;
             if (st == LF_FOUND && lf_take(&S.lyr, NULL)) st = LF_NONE;
             S.lyr_state = st;
-            S.lyr_line = 0;
+            S.lyr_line = S.lyr_skip = 0;
             lyrics_draw();
         }
         return;
+    }
+    if (S.lyr_state == LF_FOUND && !S.lyr.synced) {
+        lyrics_t l;
+        if (lf_take_timed(S.lyr_track, &l)) return;
+        lyrics_free(&S.lyr);                       /* (the words alone: timed ones found since) */
+        S.lyr = l;
+        S.lyr_line = S.lyr_skip = 0;
+        S.lyr_manual = 0;
+        lyrics_draw();
     }
     if (S.lyr_state != LF_FOUND || !S.lyr.synced) return;
     if (S.lyr_manual && lv_tick_elaps(S.lyr_manual_at) >= LYR_REST_MS && S.lyr_follow && S.lyr_auto) S.lyr_manual = 0;
@@ -551,9 +693,14 @@ int lyrics_key(ui_key_t k)
             if (S.lyr_line > S.lyr.n - 1) S.lyr_line = S.lyr.n - 1;
             S.lyr_manual = 1;
             S.lyr_manual_at = lv_tick_get();
-        } else {
-            if (d > 0 && S.lyr_last < S.lyr.n - 1) S.lyr_line++;
-            if (d < 0 && S.lyr_line > 0) S.lyr_line--;
+        } else if (d > 0) {
+            if (S.lyr_rows_more) S.lyr_skip++;                     /* (down a line taller than the page) */
+            else if (S.lyr_last < S.lyr.n - 1) { S.lyr_line++; S.lyr_skip = 0; }
+        } else if (S.lyr_skip > 0) {
+            S.lyr_skip--;
+        } else if (S.lyr_line > 0) {
+            S.lyr_line--;
+            S.lyr_skip = 1 << 20;                                   /* (one taller than the page: its last rows) */
         }
         lyrics_draw_as(LYR_TURN_MS);
         return 1;
@@ -618,6 +765,22 @@ int ui_test_lyrics_heading(void)
     lv_obj_update_layout(S.lyr_ov);
     int a = lv_obj_get_height(S.lyr_title), b = lv_obj_has_flag(S.lyr_artist, LV_OBJ_FLAG_HIDDEN) ? 0 : lv_obj_get_height(S.lyr_artist);
     return a > b ? a : b;
+}
+
+/* The cover behind the words: the bytes its picture holds (0: none) */
+size_t ui_test_lyrics_backdrop(void) { return S.lyr_bg_px ? UI_W * UI_H * sizeof *S.lyr_bg_px : 0; }
+
+int ui_test_lyrics_page(int *hint_y, int *skip)
+{
+    if (!S.lyr_ov || lv_obj_has_flag(S.lyr_page, LV_OBJ_FLAG_HIDDEN)) return -1;
+    lv_obj_update_layout(S.lyr_ov);
+    lv_area_t w, p, h;
+    lv_obj_get_coords(S.lyr_pagewin, &w);
+    lv_obj_get_coords(S.lyr_page, &p);
+    lv_obj_get_coords(S.lyr_hint, &h);
+    if (hint_y) *hint_y = h.y1;
+    if (skip) *skip = S.lyr_skip;
+    return (p.y2 < w.y2 ? p.y2 : w.y2) + 1;
 }
 
 /* Timed lyrics as they are drawn this instant, a slide under way included:

@@ -58,14 +58,26 @@ static int jack_hp, jack_lo;
  * never dropped (headphones out pause playback). An unplug is always told,
  * even if they're back in since. */
 static int jack_late, jack_late_out;
+static int putting_remote;                /* a volume step from the headphones' buttons going in (push_remote_volume) */
 
 static int put(input_kind_t kind, int key, int hp, int lo)
 {
     int next = (q_tail + 1) % QUEUE;
     if (next == q_head) return -1;
-    queue[q_tail] = (input_event_t){kind, key, hp, lo};
+    queue[q_tail] = (input_event_t){kind, key, hp, lo, kind == IN_VOLUME && putting_remote};
     q_tail = next;
     return 0;
+}
+
+int input_dark_locked(const input_event_t *ev, unsigned on)
+{
+    if (ev->kind == IN_VOLUME) return !ev->remote && !(on & UI_DARK_VOLUME);
+    if (ev->kind != IN_UI) return 0;
+    switch (ev->ui_key) {
+    case UI_KEY_OK: case UI_KEY_PLAY: return !(on & UI_DARK_PLAY);
+    case UI_KEY_PREV: case UI_KEY_NEXT: case UI_KEY_SEEK_BACK: case UI_KEY_SEEK_FWD: return !(on & UI_DARK_TRACK);
+    default: return 0;                        /* (the wheel, Menu, Back: nothing with the screen off anyway) */
+    }
 }
 
 /* The jack change that waits, if there's room for it now. */
@@ -81,8 +93,37 @@ static int put_late_jacks(void)
     return 0;
 }
 
+/* A step of the wheel (it alone sends these) */
+static int is_step(input_kind_t kind, int key)
+{
+    return kind == IN_UI && (key == UI_KEY_UP || key == UI_KEY_DOWN || key == UI_KEY_DIMMER || key == UI_KEY_BRIGHTER);
+}
+
+/* The newest step of the wheel still waiting, taken out; -1 if there's none */
+static int drop_newest_step(void)
+{
+    if (q_head == q_tail) return -1;
+    for (int i = (q_tail + QUEUE - 1) % QUEUE; ; i = (i + QUEUE - 1) % QUEUE) {
+        if (is_step(queue[i].kind, queue[i].ui_key)) {
+            for (int j = i; (j + 1) % QUEUE != q_tail; j = (j + 1) % QUEUE) queue[j] = queue[(j + 1) % QUEUE];
+            q_tail = (q_tail + QUEUE - 1) % QUEUE;
+            return 0;
+        }
+        if (i == q_head) return -1;
+    }
+}
+
+/* A key finds the queue full of the wheel's steps (a fast spin keeps it full
+ * while each step is drawn): the newest steps make room for it and for a
+ * jack change waiting, one step fewer in the spin, never seen. A key was
+ * dropped there: Back pressed as a fast spin ended did nothing. A step that
+ * finds it full is dropped, as before. */
 static void push(input_kind_t kind, int key)
 {
+    if (!is_step(kind, key)) {
+        int need = 1 + (jack_late ? 1 + (jack_late_out && jack_hp) : 0);
+        while ((q_tail - q_head + QUEUE) % QUEUE > QUEUE - 1 - need && !drop_newest_step()) {}
+    }
     if (put_late_jacks()) return;             /* full: a key (or the wheel) is dropped */
     put(kind, key, jack_hp, jack_lo);
 }
@@ -242,6 +283,15 @@ static void on_key(int code, int value, uint32_t now)
     }
 }
 
+/* A volume step from the headphones' buttons, marked as theirs: the keys that
+ * work with the screen off (input_dark_locked) are the player's own. */
+static void push_remote_volume(int d)
+{
+    putting_remote = 1;
+    push(IN_VOLUME, d);
+    putting_remote = 0;
+}
+
 /* The headphones' buttons (AVRCP), on the press: from BlueZ's uinput device
  * (KEY_PLAYCD toggles: headphones that can't see the player's state send only
  * Play) or from fathom-avrcp, which tells them the state (KEY_PLAY only plays).
@@ -255,8 +305,8 @@ static void on_remote_key(int code, int value)
     case KEY_PAUSECD: case KEY_PAUSE: case KEY_STOPCD: push(IN_MEDIA, IN_MEDIA_PAUSE); break;
     case KEY_NEXTSONG: push(IN_MEDIA, IN_MEDIA_NEXT); break;
     case KEY_PREVIOUSSONG: push(IN_MEDIA, IN_MEDIA_PREV); break;
-    case KEY_VOLUMEUP: push(IN_VOLUME, 1); break;
-    case KEY_VOLUMEDOWN: push(IN_VOLUME, -1); break;
+    case KEY_VOLUMEUP: push_remote_volume(1); break;
+    case KEY_VOLUMEDOWN: push_remote_volume(-1); break;
     default: break;
     }
 }

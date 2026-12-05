@@ -16,8 +16,9 @@
 #   version.txt  the model the updater checks: erosq_2024, hardware revision 4
 #                (older revisions have other names, so they refuse it)
 # Nothing from the stock firmware is in it. One difference from Rockbox's: the
-# version date is the build's, not a fixed 2024 one, in case an updater refuses
-# a version older than what it runs.
+# version date is the release commit's (the time it's made, run by itself),
+# not a fixed 2024 one, in case an updater refuses a version older than what
+# it runs.
 #
 # The stock bootloader hands over to the updater; Fathom's (like Rockbox's)
 # doesn't, so on an H2 that already runs Fathom this file does nothing:
@@ -58,10 +59,15 @@ bootloader={
 }
 
 EOF
+# Its times: the release commit's when make-release.sh gives it
+# (SOURCE_DATE_EPOCH), so that the image made twice is the same file; else
+# now. (GNU date, then the BSD date of macOS)
+epoch=${SOURCE_DATE_EPOCH:-$(date +%s)}
+ver=$(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%S 2>/dev/null || date -u -r "$epoch" +%Y-%m-%dT%H:%M:%S)
 cat > "$work/iso/version.txt" <<EOF
 version={
         name=erosq_2024
-        ver=$(date -u +%Y-%m-%dT%H:%M:%S)+00:00
+        ver=$ver+00:00
 }
 EOF
 
@@ -77,4 +83,7 @@ else
     fail "needs hdiutil (macOS), genisoimage or xorriso to make the image"
 fi
 [ -s "$out" ] || fail "no image made"
+# Every time in it set to that one: the tools write the clock's and the
+# files' own (iso-times.py: the volume's, each file's and folder's)
+python3 "$(dirname "$0")/iso-times.py" "$out" "$epoch" || { rm -f "$out"; fail "its times couldn't be set"; }
 echo "$out: bootloader $(cat "$work/bl/bootloader-info.txt"), $total bytes, md5 $md5"

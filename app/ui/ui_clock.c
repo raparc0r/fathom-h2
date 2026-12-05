@@ -27,18 +27,44 @@ const char *ui_month(int mon)
     return tr(MON[(mon + 11) % 12]);
 }
 
+/* A day's name (local: seconds since 1970 in the time zone), translated */
+const char *ui_weekday(int64_t local)
+{
+    static const char *const DAYS[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+    int64_t d = local >= 0 ? local / 86400 : -((-local + 86399) / 86400);
+    return tr(DAYS[((d + 4) % 7 + 7) % 7]);       /* (1970-01-01 was a Thursday) */
+}
+
+/* Settings > Interface > Clock: the time of day on a 12-hour clock (clock.hours = 12) or
+ * a 24-hour one (24, the default) */
+int ui_clock_12h(void) { return settings_get_int("clock.hours", 24) == 12; }
+
+void ui_time_text(int hour, int min, int h12, char *out, size_t cap)
+{
+    hour = (hour % 24 + 24) % 24;
+    min = (min % 60 + 60) % 60;
+    if (h12) snprintf(out, cap, "%d:%02d %s", hour % 12 ? hour % 12 : 12, min, tr(hour < 12 ? "AM" : "PM"));
+    else snprintf(out, cap, "%d:%02d", hour, min);
+}
+
 void ui_clock_text(int64_t now, char *out, size_t cap)
 {
     int z = ui_zone();
     dt_t t;
     dt_split(tz_to_local(z, now), &t);
-    char d[8], date[48];
+    char d[8], date[48], hm[24];
     snprintf(d, sizeof d, "%d", t.day);
     snprintf(date, sizeof date, "%s %s", d, ui_month(t.mon));     /* (as the battery's days) */
-    snprintf(out, cap, "%s %d, %02d:%02d%s", date, t.year, t.hour, t.min, z ? "" : " UTC");
+    if (ui_clock_12h()) ui_time_text(t.hour, t.min, 1, hm, sizeof hm);
+    else snprintf(hm, sizeof hm, "%02d:%02d", t.hour % 100, t.min % 100);
+    snprintf(out, cap, "%s %d, %s%s", date, t.year, hm, z ? "" : " UTC");
 }
 
-void clock_close(void) { overlay_close(&S.clk_ov); }
+void clock_close(void)
+{
+    overlay_close(&S.clk_ov);
+    CK.ampm = NULL;                                   /* (gone with it) */
+}
 
 /* The clock now, as it reads in the zone shown (or 2026-01-01 while it isn't set) */
 static void clock_now(void)
@@ -57,10 +83,12 @@ static void clock_update_values(void)
     lv_label_set_text(CK.val[DT_MONTH], ui_month(d->mon));
     snprintf(v, sizeof v, "%d", d->day);
     lv_label_set_text(CK.val[DT_DAY], v);
-    snprintf(v, sizeof v, "%02d", d->hour);
+    if (CK.ampm) snprintf(v, sizeof v, "%d", d->hour % 12 ? d->hour % 12 : 12);   /* (a 12-hour clock: 1 to 12, then AM or PM) */
+    else snprintf(v, sizeof v, "%02d", d->hour);
     lv_label_set_text(CK.val[DT_HOUR], v);
     snprintf(v, sizeof v, "%02d", d->min);
     lv_label_set_text(CK.val[DT_MIN], v);
+    if (CK.ampm) lv_label_set_text(CK.ampm, tr(d->hour < 12 ? "AM" : "PM"));
 }
 
 /* ...the zone, which one is chosen, and whether it's being changed */
@@ -101,6 +129,7 @@ void clock_open(void)
     const theme_t *t = T();
     int radius = t->corner == THEME_CORNER_ROUND ? (t->radius < 8 ? t->radius : 8) : 0;
     S.clk_ov = overlay_new();
+    ui_cover_changed();                    /* (what is under it stops) */
     lv_obj_t *title = CK.title = lv_label_create(S.clk_ov);
     style_label(title, S.f->title, t->text);
     lv_label_set_text(title, tr("Date and time"));
@@ -130,6 +159,11 @@ void clock_open(void)
         style_label(CK.val[i], S.f->title, t->text);
         lv_obj_center(CK.val[i]);
     }
+    CK.ampm = NULL;                                   /* a 12-hour clock: AM or PM after the minutes (they change with the hours) */
+    if (ui_clock_12h()) {
+        CK.ampm = lv_label_create(row);
+        style_label(CK.ampm, S.f->body, t->text);
+    }
     /* a wide font (Pixel's): closer together, then smaller, to fit the screen */
     for (int pass = 0; pass < 2; pass++) {
         clock_update_values();
@@ -143,6 +177,7 @@ void clock_open(void)
             lv_obj_set_style_pad_hor(CK.field[i], 4, 0);
             if (pass) style_label(CK.val[i], S.f->body, t->text);
         }
+        if (pass && CK.ampm) style_label(CK.ampm, S.f->meta, t->text);
     }
     /* the time zone */
     CK.zfield = box(S.clk_ov, 0, 0, LV_SIZE_CONTENT, 38);
@@ -222,6 +257,9 @@ int clock_key(ui_key_t k)
             CK.editing = 0;                            /* (kept, as Play) */
             break;
         }
+        /* the time zone asked: <Back> is "not now", whatever zone the wheel
+         * is on (that one was kept, as with <Play>) */
+        if (CK.asking) CK.zone = CK.zone0;
         clock_leave();
         return 1;
     default: break;

@@ -5,7 +5,7 @@
 ; ink on its lines; through the window two reel hubs turn while it plays;
 ; the tape's progress runs along the shell's lower edge. Under it the tape
 ; counter (the time played, in a counter's digits) and the keys: PLAY down
-; while playing, PLAY and PAUSE down while paused, none when stopped; REW or
+; while playing, PAUSE alone down while paused, none when stopped; REW or
 ; FF down too while Prev or Next is held (and a moment after a skip).
 [layout]
 format = 1

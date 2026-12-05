@@ -13,7 +13,7 @@
 #                                 (SECURED: 0 open, 1 a password, 2 WPA3 only)
 #   fathom-wifi saved             the saved networks' names
 #   fathom-wifi connect SSID [PASSWORD]   join a network (no password: open, or as
-#                                 saved) and save it once joined; exit 3: the
+#                                 saved; 64 hex digits: the key itself) and save it once joined; exit 3: the
 #                                 password isn't valid, 4: it's wrong, 5: refused
 #   fathom-wifi forget SSID
 #   fathom-wifi ssid              the network joined now (for udhcpc's hook)
@@ -36,6 +36,7 @@ DEV=13460000.mmc
 FW=/mnt/sd/fathom/firmware/brcm/brcmfmac43430-sdio.bin
 SETTINGS=/mnt/sd/fathom/settings.ini      # the player's: its time zone (clock.tz) gives the Wi-Fi country
 JOIN=40                                 # connect waits up to this many half seconds
+REFUSED=90                              # ...and, once a router has said no, up to this many
 UPTIME=/proc/uptime
 LOCK=/var/run/fathom-wifi.lock          # one of on, off, connect, forget at a time: its pid in $LOCK/pid
 LOCKWAIT=300                            # another run is waited for this many fifths of a second
@@ -65,12 +66,15 @@ hex() { printf '%s' "$1" | od -An -tx1 | tr -d ' \n'; }
 val() { v="$nl$2"; case "$v" in *"$nl$1="*) v=${v#*"$nl$1="}; v=${v%%"$nl"*} ;; *) v= ;; esac; }
 up() { read -r up _ < $UPTIME; up=${up%.*}; }
 # pid $1 is running, and is $2 (a pid kept in a file is only believed when the
-# process is what it should be: numbers get used again)
+# process is what it should be: numbers get used again). The command line of
+# a script (fathom-wifi, fathom-ntp) is "/bin/sh", NUL, its path, NUL, its
+# arguments: read through tr, as a shell's read may stop at the first NUL
+# (bash's does), and see only "/bin/sh", never the script's name: a lock
+# held by a run still going would then be taken for ownerless and cleared.
 is_proc() {
     [ -n "$1" ] && kill -0 "$1" 2>/dev/null || return 1
     [ -r /proc/$1/cmdline ] || return 0
-    c=; IFS= read -r c 2>/dev/null < /proc/$1/cmdline
-    case "$c" in *"$2"*) return 0 ;; esac
+    case "$(tr '\0' ' ' < /proc/$1/cmdline 2>/dev/null)" in *"$2"*) return 0 ;; esac
     return 1
 }
 
@@ -612,7 +616,12 @@ connect)
         cli set_network "$id" scan_ssid 1 > /dev/null       # hidden networks too
         if [ -n "$3" ]; then
             cli set_network "$id" key_mgmt WPA-PSK > /dev/null
-            cli set_network "$id" psk "\"$3\"" | grep -q OK ||
+            # The words typed, in quotes (8 to 63 characters); a router's key
+            # itself, exactly 64 hexadecimal digits, as it is: wpa_supplicant
+            # takes the key unquoted (and saves it so: psk=...)
+            psk="\"$3\""
+            case "$3" in *[!0-9A-Fa-f]*) ;; *) [ ${#3} -eq 64 ] && psk=$3 ;; esac
+            cli set_network "$id" psk "$psk" | grep -q OK ||
                 { cli remove_network "$id" > /dev/null; say "the password isn't valid (8 to 63 characters)"; exit 3; }
         else
             cli set_network "$id" key_mgmt NONE > /dev/null
@@ -631,8 +640,16 @@ connect)
     # on for now [TEMP-DISABLED]; when that comes after the network let us in
     # (associated: the key exchange had started), the password is wrong (its
     # WRONG_KEY); before, the network said no (or isn't there).
-    r= got= i=0
-    while [ $i -lt $JOIN ]; do
+    # A no is tried again until REFUSED is up (45 s): a router whose 2.4 and 5 GHz
+    # share a name turns devices away on 2.4 for a while to push them to 5 GHz,
+    # and wpa_supplicant gives up after four refusals in a row, a few seconds in
+    # all (a user's, 0.25.1: "the network said no (code 1)" each time). Each try
+    # again: the access points it set aside cleared, the network selected again
+    # (which lifts its TEMP-DISABLED and looks for it at once). Not when the
+    # player heard a no that another try can't change (RUN/join-final: its
+    # security isn't the H2's, too many devices on it): told at once, as before.
+    r= got= i=0 nos=
+    while [ $i -lt $JOIN ] || { [ -n "$nos" ] && [ $i -lt $REFUSED ]; }; do
         st=$(cli status)
         val wpa_state "$st"
         case "$v" in
@@ -642,10 +659,15 @@ connect)
         if cli list_networks | awk -F'\t' -v id="$id" '$1 == id && $4 ~ /TEMP-DISABLED/ { f = 1 } END { exit !f }'; then
             r=refused
             [ -n "$got" ] && case "$(cli get_network "$id" key_mgmt)" in *PSK*|*SAE*) r=wrong ;; esac
-            break
+            [ $r = refused ] && [ $i -lt $((REFUSED - 1)) ] && [ ! -e $RUN/join-final ] || break
+            r= got= nos=$((nos + 1))                      # (each try judged on its own: how far it got)
+            cli bssid_ignore clear | grep -q OK || cli blacklist clear > /dev/null
+            cli select_network "$id" > /dev/null
         fi
         sleep 0.5; i=$((i + 1))
     done
+    # (said no, and the time was up while it tried again: refused, not left trying)
+    [ -z "$r" ] && [ -n "$nos" ] && r=refused
     # Joined: DHCP woken now, as status does when it sees a network joined (an
     # address that was another network's let go, a resting udhcpc set asking),
     # before the networks are saved to the card below. Left to the player's

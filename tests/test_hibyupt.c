@@ -826,6 +826,92 @@ static void test_card(void)
     rmdir(card);
 }
 
+/* An update over Wi-Fi about to put Fathom's installer at the card's top as
+ * update.upt (sys/uninstall.c, uninstall_keep_update; the updater refuses to
+ * install at all while uninstall_pending): an update.upt there that isn't
+ * Fathom's is set aside, never over a file, and Uninstall still finds it */
+static void test_keep_update(void)
+{
+    char card[600], p[700], q[700], incoming[700], kept[64], name[256], before[33], after[33];
+    path_of(card, sizeof card, "keepcard");
+    mkdir(card, 0755);
+    card_file(p, sizeof p, card, "fathom");
+    mkdir(p, 0755);
+    card_file(incoming, sizeof incoming, card, "fathom/incoming.upt");
+    upt_err_t why;
+    upt_kind_t kind = UPT_HIBY;
+
+    /* nothing coming, or nothing there: nothing done */
+    hiby_at(card, "update.upt", "erosq_2024");
+    CHECK(uninstall_keep_update(card, incoming, kept, sizeof kept) == 0 && !kept[0]);
+    CHECK(kind_of(card, "update.upt", &kind) == UPT_OK && kind == UPT_HIBY);
+    fathom_at(card, "fathom/incoming.upt");
+    card_file(p, sizeof p, card, "update.upt");
+    unlink(p);
+    CHECK(uninstall_keep_update(card, incoming, kept, sizeof kept) == 0);
+
+    /* Fathom's installer (an earlier release's): left to be replaced */
+    fathom_at(card, "update.upt");
+    CHECK(uninstall_keep_update(card, incoming, kept, sizeof kept) == 0);
+    CHECK(kind_of(card, "update.upt", &kind) == UPT_OK && kind == UPT_FATHOM);
+
+    /* HiBy's: set aside whole, and found by Uninstall under its new name */
+    hiby_at(card, "update.upt", "erosq_2024");
+    md5_file(p, before);
+    CHECK(uninstall_keep_update(card, incoming, kept, sizeof kept) == 1 && !strcmp(kept, "update-hiby.upt"));
+    CHECK(!t_exists(p));
+    card_file(q, sizeof q, card, "update-hiby.upt");
+    md5_file(q, after);
+    CHECK(!strcmp(before, after));
+    CHECK(uninstall_find(card, name, sizeof name, &why) == UNI_OK && !strcmp(name, "update-hiby.upt"));
+
+    /* another, with the first still there: a name of its own */
+    hiby_at(card, "update.upt", "erosq_2024");
+    CHECK(uninstall_keep_update(card, incoming, kept, sizeof kept) == 1 && !strcmp(kept, "update-hiby-2.upt"));
+    md5_file(q, after);
+    CHECK(!strcmp(before, after));                       /* (the first untouched) */
+    card_file(q, sizeof q, card, "update-hiby-2.upt");
+    CHECK(t_exists(q) && !t_exists(p));
+
+    /* a file that isn't an update at all: someone's, set aside too */
+    FILE *f = fopen(p, "wb");
+    fputs("not an update", f);
+    fclose(f);
+    CHECK(uninstall_keep_update(card, incoming, kept, sizeof kept) == 1 && !strcmp(kept, "update-hiby-3.upt"));
+    card_file(q, sizeof q, card, "update-hiby-3.upt");
+    CHECK(t_exists(q) && !t_exists(p));
+
+    /* made ready by Uninstall: the updater refuses (uninstall_pending); were
+     * it set aside all the same (an install cut short and finished at the
+     * next start), the file goes whole, and the record is forgotten at the
+     * start after, as for any update.upt that isn't the file made ready */
+    hiby_at(card, "update.upt", "erosq_2024");
+    upt_t u;
+    CHECK(upt_open(&u, p, 1) == UPT_OK && upt_check(&u, NULL, NULL) == UPT_OK);
+    CHECK(uninstall_apply(card, "update.upt", &u, &why) == UNI_OK);
+    upt_close(&u);
+    CHECK(uninstall_pending(card));
+    md5_file(p, before);
+    CHECK(uninstall_keep_update(card, incoming, kept, sizeof kept) == 1 && !strcmp(kept, "update-hiby-4.upt"));
+    card_file(q, sizeof q, card, "update-hiby-4.upt");
+    md5_file(q, after);
+    CHECK(!strcmp(before, after));
+    CHECK(kind_of(card, "update-hiby-4.upt", &kind) == UPT_OK && kind == UPT_HIBY_PATCHED);
+    fathom_at(card, "update.upt");                       /* (the update's own, moved in) */
+    CHECK(uninstall_forget_stale(card) == 1 && !uninstall_pending(card));
+    CHECK(kind_of(card, "update.upt", &kind) == UPT_OK && kind == UPT_FATHOM);
+
+    static const char *const names[] = {"update.upt", "update-hiby.upt", "update-hiby-2.upt", "update-hiby-3.upt",
+                                        "update-hiby-4.upt", "fathom/incoming.upt"};
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        card_file(p, sizeof p, card, names[i]);
+        unlink(p);
+    }
+    card_file(p, sizeof p, card, "fathom");
+    rmdir(p);
+    rmdir(card);
+}
+
 /* ---------- a real one ---------- */
 
 static void test_real(const char *real, const char *patched)
@@ -872,6 +958,7 @@ int main(void)
     test_fathom();
     test_progress();
     test_card();
+    test_keep_update();
     const char *real = getenv("FATHOM_TEST_UPT");
     if (real && *real) test_real(real, getenv("FATHOM_TEST_UPT_PATCHED"));
 

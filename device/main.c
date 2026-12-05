@@ -84,7 +84,7 @@ static int hook_theme_save(const theme_t *t, const char *file, char *saved, size
     sync();
     return r;
 }
-static int hook_themes_reload(void) { return ui_load_themes(g_assets_dir, g_user_themes, g_themes, UI_MAX_THEMES); }
+static int hook_themes_reload(void) { return ui_reload_user_themes(g_user_themes, g_themes, UI_MAX_THEMES); }
 static int hook_theme_remove(const char *file)
 {
     int r = ui_theme_delete(g_user_themes, file);
@@ -366,8 +366,9 @@ static void net_poll(lv_timer_t *t)
  * Brightness is one of UI_BRIGHTNESS_LEVELS steps onto the PWM (level_pwm),
  * never fully dark while the screen is on. With a timeout set, the screen
  * dims to 30 % five seconds before it turns off; any key undims it. While the
- * screen is off, play/pause, Prev/Next and volume still work, and only Power
- * turns it back on (no hold switch on the H2: nothing happens in a pocket).
+ * screen is off, play/pause, Prev/Next and volume still work unless Settings >
+ * Display > Keys with screen off turned them off (the H2 has no hold switch:
+ * that is one, for presses in a pocket or a bag), and only Power turns it back on.
  */
 
 static int g_dimmed;
@@ -597,7 +598,7 @@ void clock_mark_restore(void)
     FILE *f = g_clock_mark[0] ? fopen(g_clock_mark, "re") : NULL;
     if (f && fscanf(f, "%lld", &t) != 1) t = 0;
     if (f) fclose(f);
-    if (t > 0 && t < INT32_MAX && time(NULL) < (time_t)t) {   /* (clock.last is an int too) */
+    if (t > 0 && t < DT_END && time(NULL) < (time_t)t) {   /* (past 2038 too; not a damaged one) */
         struct timeval tv = {(time_t)t + 1, 0};
         if (settimeofday(&tv, NULL)) perror("settimeofday");
     }
@@ -622,8 +623,8 @@ static void queue_timer(lv_timer_t *t)
 {
     (void)t;
     static int ticks;
-    static int clock_seen;
-    int clock_last = settings_get_int("clock.last", 0);
+    static long long clock_seen;
+    long long clock_last = settings_get_i64("clock.last", 0);
     if (++ticks % 30 == 0 || clock_last != clock_seen) TIMED("the clock's mark", clock_mark(0));   /* every 5 min, and when the clock was set */
     clock_seen = clock_last;
     if (ticks % 6 == 3) TIMED("the card's check: writable", card_writable_check());   /* (a minute apart, from 30 s in) */
@@ -943,9 +944,12 @@ static void startup_scan(library_t *lib, const start_t *s)
 
 /* What one event from the keys does: a jack, the volume, Power, charging
  * mode, the headphones' buttons, USB DAC mode's keys, the interface's (with
- * the screen off, only the media keys). */
+ * the screen off, only the media keys, and of the player's own only those
+ * Settings > Display > Keys with screen off leaves on). */
 static void handle_event(const input_event_t *ev)
 {
+    if (!g_screen_on && !g_charge_mode && input_dark_locked(ev, ui_dark_keys()))
+        return;                              /* (a press in a pocket: nothing, not even use; USB DAC mode's keys too) */
     fast_tick_now();                         /* a key may start something to follow */
     if (ev->kind == IN_JACKS) {
         jacks_changed(ev->hp, ev->lo);
@@ -1101,8 +1105,20 @@ int main(int argc, char **argv)
     /* An update's install cut short (power lost): finished before Wi-Fi and
      * Bluetooth start from the card, then a restart into its kernel, so the kernel and
      * its Wi-Fi modules are never from two releases. An unfinished download
-     * is removed. (Nothing here goes near the network.) */
-    int resumed_update = update_resume(CARD_DIR, UPDATE_STAGE);
+     * is removed. (Nothing here goes near the network.) An update.upt at the
+     * card's top that isn't Fathom's is set aside first, as at the install.
+     * Not while Uninstall Fathom waits for its restart: its update.upt (HiBy's
+     * file, made ready) would be set aside, Fathom's installer put in its
+     * place, and the uninstall's record of it forgotten. The install waits
+     * (begun, as it is) for a start with no uninstall pending: cancelled, it's
+     * finished then; done, Fathom is gone. */
+    int resumed_update = -1;
+    if (update_install_begun(UPDATE_STAGE) && uninstall_pending(CARD_DIR)) {
+        fprintf(stderr, "update: an install cut short waits: an uninstall is pending\n");
+    } else {
+        if (update_install_begun(UPDATE_STAGE)) updater_keep_update(CARD_DIR, UPDATE_STAGE);
+        resumed_update = update_resume(CARD_DIR, UPDATE_STAGE);
+    }
     if (resumed_update == 1) {
         sync();
         if (system("/sbin/reboot") == 0) {
@@ -1232,6 +1248,13 @@ int main(int argc, char **argv)
     ui_set_new_install(have <= 0);       /* (no library before this start: a fresh install) */
     ui_init(main_scr, themes, n_themes, base_fonts, 1, lib, player);
     LAT("main: ui_init");
+    /* Settings > Playback > Shuffle by (0.25) is gone: with it on Albums, the queue it
+     * left shuffles whole albums at its next cycle still, and Home shows Shuffle all
+     * albums (home_load). Once: the key is set to 0 after. */
+    if (settings_get_int("shuffle.albums", 0) == 1) {
+        if (resumed) player_restore_albums(player);
+        settings_set_int("shuffle.albums", 0);
+    }
     g_level = settings_get_int("display.brightness", UI_BRIGHTNESS_DEFAULT);
     if (g_level < 1 || g_level > UI_BRIGHTNESS_LEVELS) g_level = UI_BRIGHTNESS_DEFAULT;
     g_timeout = settings_get_int("display.timeout", UI_TIMEOUT_DEFAULT);
@@ -1239,7 +1262,7 @@ int main(int argc, char **argv)
         .brightness = hook_brightness, .screen_timeout = hook_timeout, .fonts = ui_theme_fonts,
         .icon = ui_theme_icon,
         .font_px = ui_theme_font_px,
-        .picture = ui_theme_picture,
+        .picture = ui_theme_picture, .preview = ui_theme_preview,
         .theme_applied = ui_theme_applied,
         .dac_filter_name = dac_filter_name, .dac_filter_next = dac_filter_next,
         .sound_value = hook_sound_value, .sound_adjust = hook_sound_adjust,

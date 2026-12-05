@@ -183,10 +183,10 @@ int scan_with_progress(library_t *lib, const char *music, const theme_t *t, cons
     lv_obj_t *title = ui_scan_label(col, f->title, t->text, 1);
     lv_label_set_text(title, tr("Reading your library"));
     scan_ui_t s = {.step = ui_scan_label(col, f->body, t->text, 0), .count = ui_scan_label(col, f->body, t->signal, 0),
-                   .left = ui_scan_label(col, f->meta, t->text_muted, 0), .path = ui_scan_label(col, f->meta, t->text_muted, 0),
+                   .left = ui_scan_label(col, f->sub, t->text_muted, 0), .path = ui_scan_label(col, f->sub, t->text_muted, 0),
                    .t0 = clock_ms32(), .covers = -1};
     lv_label_set_text(s.step, tr("Looking for music"));   /* (the folders first: a few seconds) */
-    lv_obj_t *note = ui_scan_note(scr, f->meta, t->text_muted);
+    lv_obj_t *note = ui_scan_note(scr, f->sub, t->text_muted);
     lv_label_set_text(note, tr("Only the initial scan takes this long"));
     ui_scan_fit(col, note);
     lv_obj_t *prev = lv_screen_active();
@@ -275,8 +275,8 @@ void upgrade_screen_open(upgrade_ui_t *u, int64_t songs, const theme_t *t, const
     lv_label_set_text(ui_scan_label(col, f->title, t->text, 1), tr("Updating your library"));
     u->step = ui_scan_label(col, f->body, t->text, 0);
     lv_label_set_text(u->step, tr("Making your lists quicker"));
-    u->left = ui_scan_label(col, f->meta, t->text_muted, 0);
-    lv_obj_t *note = ui_scan_note(u->scr, f->meta, t->text_muted);
+    u->left = ui_scan_label(col, f->sub, t->text_muted, 0);
+    lv_obj_t *note = ui_scan_note(u->scr, f->sub, t->text_muted);
     lv_label_set_text(note, tr("Only this once, after the update"));
     ui_scan_fit(col, note);
     u->prev = lv_screen_active();
@@ -331,7 +331,7 @@ void card_unusable_screen(const theme_t *t, const ui_fonts_t *f)
     lv_label_set_text(ui_scan_label(col, f->title, t->text, 1), tr("The card can't be used"));
     lv_obj_t *why = ui_scan_label(col, f->body, t->text, 1);
     lv_label_set_text(why, tr("Fathom can't open or make its library on it. Check the card on a computer."));
-    lv_obj_t *note = ui_scan_note(scr, f->meta, t->text_muted);
+    lv_obj_t *note = ui_scan_note(scr, f->sub, t->text_muted);
     lv_label_set_text(note, tr("Hold <Power> to turn off"));
     lv_screen_load(scr);
     lv_refr_now(NULL);

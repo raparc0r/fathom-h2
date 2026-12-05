@@ -2,9 +2,16 @@
 
 # Fathom
 
-Latest version: [0.25.4](https://github.com/raparc0r/fathom-h2/releases/tag/v0.25.4) released December 4th 2026
+Latest version: [0.26.0](https://github.com/raparc0r/fathom-h2/releases/tag/v0.26.0) released December 5th 2026
 
-[Features](#features) · [Compatibility](#compatibility) · [Installing](#installing) · [Navigation](#navigation) · [Licence](#licence) · [How it was made](#how-it-was-made)
+[Features](#features) · [Themes](#themes) · [Compatibility](#compatibility) · [Installing](#installing) · [Navigation](#navigation) · [Licence](#licence) · [How it was made](#how-it-was-made)
+
+**New in 0.26.0: the theme engine.** Themes can now change the whole interface, not just its
+colors. Fathom now includes four additional [themes](#themes) that use the new theme engine.
+The real power of the theme engine is in designing your own themes: give the theme kit
+(`fathom-theme-kit-VERSION.zip`, included in each release page) to any AI agent and create
+your theme together. Be as specific or general as you want. Give it a palette, an image for
+inspiration, describe the feel you want... your imagination is the only limit.
 
 Fathom is a new firmware for the HiFi Walker H2. I started it as a side project with
 Claude, just for myself, but it grew into a pretty full-featured firmware, so I'm sharing
@@ -48,8 +55,11 @@ I recommend you check it out: [rockbox.org](https://www.rockbox.org).
   H2. Each output remembers its own.
 - **Stereo width**, from mono to twice as wide.
 - **A better shuffle.** It spreads songs across artists and albums, and plays what you
-  haven't heard in a while first.
-- **Themes**: use one of the four built-in themes, or make your own on the H2 itself.
+  haven't heard in a while first. Shuffle songs, or whole albums, each played in order.
+- **Themes**: use one of the eight built-in themes (one of them an old cassette player, one a
+  1990s hi-fi receiver, one in words alone, one a terminal), or make your own
+  on the H2 itself, or with an AI assistant: give it the theme kit
+  (`fathom-theme-kit-VERSION.zip`, beside each release's download).
 - **Customizable home screen.** Show/hide and reorder entries such as Composers, Genres...
 - **Missing album covers**, found online and saved on the card, never in your music
   folder.
@@ -59,6 +69,42 @@ I recommend you check it out: [rockbox.org](https://www.rockbox.org).
 - **Battery history**, a sleep timer and automatic power-off.
 - **Updates over Wi-Fi.** It tells you when a new version is out.
 - **SSH and SFTP**, if you like to poke around (off by default).
+
+## Themes
+
+The eight themes that come with Fathom: Now Playing, Home and Albums in each.
+
+**Side B**: an old portable cassette player.
+
+![Side B: Now Playing, Home and Albums](screenshots/theme-side-b.png)
+
+**Hifi system**: a 1990s hi-fi receiver.
+
+![Hifi system: Now Playing, Home and Albums](screenshots/theme-hifi-system.png)
+
+**Shell**: Fathom as a program in a terminal.
+
+![Shell: Now Playing, Home and Albums](screenshots/theme-shell.png)
+
+**Nocturne**: words alone, no covers or icons.
+
+![Nocturne: Now Playing, Home and Albums](screenshots/theme-nocturne.png)
+
+**Studio Mint**: Fathom's own look.
+
+![Studio Mint: Now Playing, Home and Albums](screenshots/theme-studio-mint.png)
+
+**Studio Ember**: Fathom's own look in ember orange.
+
+![Studio Ember: Now Playing, Home and Albums](screenshots/theme-studio-ember.png)
+
+**Studio Pastel**: Fathom's own look in pastels.
+
+![Studio Pastel: Now Playing, Home and Albums](screenshots/theme-studio-pastel.png)
+
+**Pixel Pastel**: pastels in a pixel font.
+
+![Pixel Pastel: Now Playing, Home and Albums](screenshots/theme-pixel-pastel.png)
 
 ## Compatibility
 

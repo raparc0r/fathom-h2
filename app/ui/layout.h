@@ -36,6 +36,11 @@
 #define LAYOUT_SCREEN_H   240
 #define LAYOUT_FOOTER_H   40       /* a footer's height when its layout doesn't say ([screen] height, 12 to 80) */
 #define LAYOUT_HEADER_H   28       /* the standard header: Now Playing is the 320 x 212 under it (all 320 x 240 with header = hide) */
+#define LAYOUT_HEADER_H_MIN 16     /* ...a theme's header.layout may make it this high ([screen] height) */
+#define LAYOUT_HEADER_H_MAX 40     /* ...up to this */
+#define LAYOUT_MARKER_LINE 1        /* a progress bar's seek marker: a line across it... */
+#define LAYOUT_MARKER_SQUARE 2      /* ...or a square as thick as the bar */
+#define LAYOUT_TEXT_LEFT_STD 255   /* [list] text_left not said: Fathom's (10, or 24 with the cursor arrow) */
 
 /* The screens a theme may lay out, a file each. From LAYOUT_LIST on they are
  * lists: list.layout is every list's, and the others are a kind of list's own
@@ -47,7 +52,7 @@ extern const char *const LAYOUT_FILES[LAYOUT_N];   /* "nowplaying.layout", "head
 static inline int layout_is_list(layout_screen_t s) { return s >= LAYOUT_LIST; }
 #define LAYOUT_ROWS_MIN 3          /* a list's rows a screen */
 #define LAYOUT_PX_SIZES_MAX 6      /* text sizes of its own (font = a number) a layout may use */
-#define LAYOUT_THEME_PX_SIZES_MAX 24   /* ...and a theme's layouts together (the player keeps a font for each) */
+#define LAYOUT_THEME_PX_SIZES_MAX 24   /* ...and a theme's layouts together, each in its face (the player keeps a font for each) */
 #define LAYOUT_ROWS_MAX 16
 #define LAYOUT_ROW_H_MIN 9         /* ...each at least this high */
 #define LAYOUT_MAX_DECOR 8         /* a list's boxes and pictures in each row */
@@ -97,8 +102,19 @@ _Static_assert(LAYOUT_MAX_ELEMS <= 127, "an element's number fits an int8_t");
 _Static_assert(LAYOUT_POOL <= 65535, "a place in the pool fits a uint16_t");
 extern const char *const LAYOUT_CALLS[LC_N];
 extern const char *const LAYOUT_FLAGS[LF_N];
+/* Fathom's icons in Home's items and a list's rows, which a list's [icon_images] may give a picture
+ * of the theme's ("albums = disc.png"), numbered in layout_names.def's order */
+enum {
+#define LAYOUT_ICON_IMAGE(name, what) LII_##name,
+#include "ui/layout_names.def"
+#undef LAYOUT_ICON_IMAGE
+    LII_N
+};
+extern const char *const LAYOUT_ICON_IMAGES[LII_N];
+#define LAYOUT_ICON_IMAGE_W_MAX 48 /* a row's icons' column: as wide as the layout's widest such picture, up to this */
+#define LAYOUT_ICON_UNKNOWN_MAX 4  /* names in [icon_images] that aren't icons, kept to be warned of */
 
-typedef enum { LK_BOX, LK_TEXT, LK_IMAGE, LK_COVER, LK_PROGRESS, LK_ICONS, LK_METER, LK_DIAL, LK_N } layout_kind_t;
+typedef enum { LK_BOX, LK_TEXT, LK_IMAGE, LK_COVER, LK_PROGRESS, LK_ICONS, LK_METER, LK_DIAL, LK_BACKDROP, LK_N } layout_kind_t;
 #define LAYOUT_ICONS_W 132         /* the header's status icons: room for six, drawn from its right end */
 extern const char *const LAYOUT_KINDS[LK_N];
 
@@ -110,7 +126,7 @@ enum { LCOL_BG, LCOL_SURFACE, LCOL_TEXT, LCOL_TEXT_MUTED, LCOL_SELECT_BG, LCOL_S
 #define LCOL_IS_ART(r) ((r) == LCOL_ART || (r) == LCOL_ART_DIM || (r) == LCOL_ART_TEXT)
 extern const char *const LAYOUT_COLORS[LCOL_N];
 enum { LFONT_META, LFONT_BODY, LFONT_SUB, LFONT_TITLE, LFONT_HEAD, LFONT_VALUE, LFONT_N, LFONT_PX = 0xFF };
-enum { LFACE_MAIN, LFACE_EXTRA };
+enum { LFACE_MAIN, LFACE_EXTRA, LFACE_BOLD };   /* (BOLD: the font's heavier weight, [font] file_title's; for a selected row) */
 extern const char *const LAYOUT_FONTS[LFONT_N];
 
 /* A colour: one of the theme's (role) or the layout's own (#RRGGBB) */
@@ -149,9 +165,10 @@ enum { LVALIGN_TOP, LVALIGN_MIDDLE, LVALIGN_BOTTOM, LVALIGN_CAPS };
 enum { LOVER_DOTS, LOVER_SCROLL, LOVER_CLIP };
 enum { LSTYLE_THEME, LSTYLE_BAR, LSTYLE_SEGMENTS, LSTYLE_TEXT };   /* a progress bar's (TEXT: characters, "#."); the cover's shadow: THEME, NONE, HARD */
 enum { LSHADOW_THEME, LSHADOW_NONE, LSHADOW_HARD };
-enum { LSEL_THEME, LSEL_PILL, LSEL_BAR, LSEL_OUTLINE, LSEL_UNDERLINE };   /* a list's selection (outline, underline: a line, no fill) */
+enum { LSEL_THEME, LSEL_PILL, LSEL_BAR, LSEL_OUTLINE, LSEL_UNDERLINE, LSEL_LINES, LSEL_NONE };   /* a list's selection (outline, underline, lines: lines, no fill; none: nothing behind it) */
 enum { LEDGE_NONE, LEDGE_LEFT, LEDGE_RIGHT };              /* a line at a row's left or right edge */
-enum { LSRC_POSITION, LSRC_BATTERY, LSRC_VOLUME, LSRC_N };
+enum { LDIR_RIGHT, LDIR_LEFT, LDIR_UP, LDIR_DOWN };        /* the way a bar fills: towards its right end (from its left), ... */
+enum { LSRC_POSITION, LSRC_BATTERY, LSRC_VOLUME, LSRC_LEVEL, LSRC_LEVEL_LEFT, LSRC_LEVEL_RIGHT, LSRC_N };   /* (LEVEL...: the music's, Now Playing's alone) */
 extern const char *const LAYOUT_SOURCES[LSRC_N];
 
 typedef struct {
@@ -195,6 +212,8 @@ typedef struct {
     int8_t   right_of;                 /* a picture placed right_of_gap px after this text's box (a pill's too), centred
                                         * on it, following it as the text changes; -1: by x or right */
     int8_t   right_of_gap;
+    int8_t   level_with;               /* a picture level with this text's first line (centred on its capitals),
+                                        * following it as the text moves; -1: by y or bottom */
     int16_t  space;
     /* image; a progress bar's knob */
     uint16_t file;                     /* (a cover's: its pause_image) */
@@ -207,16 +226,49 @@ typedef struct {
     uint8_t  shadow_off;               /* ...its hard shadow's px down and right (4) */
     layout_color_t shadow_color;       /* ...and colour (a near-black, #0B0918) */
     /* progress */
-    uint8_t  source, style, segments, gap, marker;
+    uint8_t  source, style, segments, gap, marker;   /* (marker: LAYOUT_MARKER_*) */
     uint16_t chars;                    /* style = text: the two characters it is written in, done and not (pool; 0: "#.") */
     layout_state_t state[LAYOUT_MAX_STATES];
     uint8_t  n_state;
+    /* a fill that runs from one colour to another: bg to bg_to, a bar's done part color to color_to
+     * (not set: one colour); top to bottom, or left to right (grad_h) */
+    layout_color_t bg_to, color_to;
+    uint8_t  grad_h;
+    /* a bar drawn from pictures: its part done cut from bar_image where it has got to, its track bar_bg
+     * whole behind it (pool; 0: in colours); and the way a bar fills (LDIR_*: towards its right end
+     * by default), its segments' and its pictures' too */
+    uint16_t bar_image, bar_bg;
+    uint8_t  direction;
+    /* a backdrop: the cover blurred (blur, 1 to 10: how much) and darkened (dim, 0 to 90 %) to fill its box */
+    uint8_t  blur, dim;
 } layout_elem_t;
+
+/* The header's place and size, as a theme's header.layout says ([screen] height, place, show): every
+ * other screen's area (Now Playing's, the lists', Home's ...) is what it leaves of the screen, under it
+ * or above it. With off there is no header on any screen, and each has the whole 320 x 240. */
+typedef struct {
+    uint8_t h;                         /* px high, LAYOUT_HEADER_H_MIN to _MAX (LAYOUT_HEADER_H) */
+    uint8_t bottom;                    /* place = bottom: at the screen's foot, the screens' areas above it */
+    uint8_t off;                       /* show = no: no header, on any screen */
+} layout_header_t;
+#define LAYOUT_HEADER_STD ((layout_header_t){LAYOUT_HEADER_H, 0, 0})
+/* The header the screens are laid out for: what layout_area, layout_cell and the checks of a layout
+ * (its rows' height, its tiles', what reaches outside) go by. The theme's in use, or the one being
+ * checked (layout_check_theme says it while it checks a theme's folder, then puts back what was);
+ * LAYOUT_HEADER_STD until said. */
+void layout_use_header(layout_header_t h);
+layout_header_t layout_header(void);
+/* ...and the area every screen has beside it (a list's, Home's; Now Playing's with the header): where
+ * it starts, px from the screen's top, and how high it is */
+int layout_area_y(void);
+int layout_area_h(void);
 
 typedef struct {
     int      format;
     layout_screen_t screen;
     layout_color_t bg;                 /* [screen] bg; not set: none (the header's: what is behind shows) */
+    layout_color_t bg_to;              /* [screen] bg_to: it runs from bg to this (not set: one colour) */
+    uint8_t  grad_h;                   /* [screen] gradient = horizontal: left to right (else top to bottom) */
     uint16_t image;                    /* [screen] image: a picture behind everything (pool; 0: none) */
     /* a list's (list.layout, home.layout, albums.layout ...): its rows, and what its own parts
      * look like. Its elements are boxes and pictures drawn in every row's cell
@@ -230,26 +282,35 @@ typedef struct {
         int16_t  font_px, value_font_px;
         uint8_t  face;                 /* LFACE_*: the sizes in px in the theme's font, or its [font] extra */
         layout_color_t color, value_color, icon_color, mark_color, selected_color;
+        layout_color_t artist_color;   /* the artist after an album's or a song's name: the theme's artist unless said, */
+        uint8_t  value_said, artist_said;   /* ...or value_color when the layout says that and not this */
         /* ...and in a row's states ("color.current = signal"): which (LLC_*), when, what */
         struct { uint8_t which; layout_cond_t on; layout_color_t color; } state[LAYOUT_MAX_STATES];
         uint8_t  n_state;
         uint8_t  sel_style;            /* [selection]: LSEL_* */
         layout_color_t sel_bg;
+        layout_color_t sel_bg_to;      /* [selection] bg_to: its fill runs from sel_bg to this; sel_grad_h: left to right */
+        uint8_t  sel_grad_h;
         int16_t  sel_radius;
         uint16_t sel_image;            /* a picture in its place (pool; 0: none) */
         uint8_t  sel_slice;            /* ...stretched to the selection's size, this many px at its sides kept (0: as it is) */
         uint8_t  sel_line;             /* style = outline, underline: the line's px (2), in sel_bg */
         uint8_t  sel_edge, sel_edge_w; /* a line at the selection's left or right edge (LEDGE_*), px wide (3) */
         layout_color_t sel_edge_color; /* ...its colour (signal) */
+        uint8_t  sel_bold;             /* [selection] bold: the selected row's name in the font's heavier weight */
+        uint8_t  sel_indent;           /* [selection] indent: the selected row's words moved right, px (0-40) */
+        uint8_t  sel_size;             /* [selection] size: the selected row's name in px (8-120; 0: as the others) */
         uint16_t mark_image, mark_paused;   /* [list] the playing mark as a picture, and paused (pool; 0: the dot or bars) */
         uint8_t  mark_edge, mark_edge_w;    /* ...or a line at the playing row's edge (LEDGE_*), px wide (3), in mark_color */
         uint8_t  text_right;           /* [list] px kept free at a row's right: its words and value end before (a lamp drawn there) */
+        uint8_t  text_left;            /* [list] px from a row's left edge to what it holds first, its words or icon (LAYOUT_TEXT_LEFT_STD: 10,
+                                        * or 24 with the theme's cursor arrow) */
         uint8_t  tile_icon;            /* [list] Home's tiles: their icons' largest size, px (0: as large as the tile allows) */
         uint8_t  tile_top;             /* [list] ...px kept free at each tile's top: what it shows centred in the rest */
         uint8_t  tile_pad;             /* [list] ...px at the sides of a tile's words (LAYOUT_TILE_PAD) */
         uint8_t  tile_wrap;            /* [list] ...a name too long for a line on two (1), not cut */
         int8_t   tile_line_space;      /* [list] ...px added between a tile's lines of words (its name's, the song's): -8 to 12 */
-        uint8_t  tiles;                /* Home's alone: a grid this many tiles across (2, 3), rows of them a screen; 0: rows */
+        uint8_t  tiles;                /* Home's and albums.layout's: a grid this many tiles across (2, 3; the albums' 4 too), rows of them a screen; 0: rows */
         uint8_t  cover;                /* [list] cover: px of the covers in rows (0: not said, LAYOUT_COVER) */
         uint8_t  number;               /* [list] number = yes: each row's number before it */
         uint8_t  no_covers;            /* [list] cover = no: no covers nor pictures in rows */
@@ -261,6 +322,10 @@ typedef struct {
         uint8_t  sb_w, sb_right;       /* ...px wide (3), px from the screen's right side (1) */
         uint8_t  sb_hide;              /* ...show = no: none */
         int16_t  sb_radius;            /* ...px or LAYOUT_RADIUS_PILL (2; square unless the theme's corners are round) */
+        uint8_t  sb_across;            /* ...direction = horizontal: a bar across the list's area, its thumb moving from left to right */
+        uint8_t  sb_said;              /* ...(the keys given: SB_SAID_*, for the checks) */
+        int16_t  sb_x, sb_y, sb_len;   /* ...(across) its track's left (px from the screen's), top (from the area's), length */
+        int16_t  sb_thumb;             /* ...(across) the thumb's length, px (0: as long as the part of the list that shows) */
     } list;
     layout_elem_t *el;                 /* n of them (on the heap, as many as the layout has:
                                         * layout_parse makes them, layout_release gives them back) */
@@ -271,16 +336,60 @@ typedef struct {
     uint8_t  own_volume;               /* [screen] volume = layout (Now Playing's): it shows the volume itself, so Fathom's
                                         * volume pop-up doesn't come over it */
     uint8_t  footer_h;                 /* [screen] height (the footer's): px at the foot of every list it takes */
+    layout_header_t header;            /* [screen] height, place and show (the header's; LAYOUT_HEADER_STD in the others) */
+    /* [icon_images] (a list's): pictures of the theme's in place of Fathom's icons */
+    uint16_t icon_image[LII_N];        /* ...each icon's (pool; 0: Fathom's own) */
+    uint8_t  icon_tint;                /* ...tint = yes: coloured as the icons are (icon_color, selected_color, the states) */
+    uint8_t  n_icon_unknown;           /* ...names that aren't icons (warned of), the first few kept (pool) */
+    uint16_t icon_unknown[LAYOUT_ICON_UNKNOWN_MAX];
+    /* [pane] (home.layout's): a picture beside Home's rows, as an iPod classic's: the cover of what plays, or
+     * the selected item's icon, in a box of its own */
+    struct {
+        uint8_t  on;                   /* a [pane] was given */
+        uint8_t  show;                 /* LPANE_PLAYING: the cover of what plays, else the selected item's icon; LPANE_SELECTED */
+        int16_t  x, y, w, h;           /* px in Home's area: 320 x 212 under the standard header (LAYOUT_UNSET: not said, a mistake) */
+        uint8_t  size;                 /* the picture's px (0: as large as the pane holds, up to LAYOUT_PANE_SIZE_MAX) */
+        uint8_t  border;               /* px, 0 to 8 */
+        int16_t  radius;               /* its corners: px or LAYOUT_RADIUS_* (0) */
+        layout_color_t bg, border_color;   /* none (what is behind shows) and surface unless said */
+        uint8_t  name;                 /* name = yes: a line under the picture (the item's name, or the song's) */
+        uint8_t  font;                 /* ...in this size, LFONT_* or LFONT_PX (body) */
+        int16_t  font_px;
+        layout_color_t color;          /* ...and colour (text) */
+        int      line;                 /* [pane]'s line in the file */
+    } pane;
+    /* albums.layout's grid ([list] tiles = 2, 3 or 4: each album's cover, its name under it) */
+    uint8_t  grid_no_name;             /* [list] tile_name = no: the covers alone, larger (no name shows, the selected one's neither) */
 } layout_t;
+enum { LPANE_PLAYING, LPANE_SELECTED };
+#define LAYOUT_PANE_SIZE_MIN 34    /* [pane] size: px of its picture */
+#define LAYOUT_PANE_SIZE_MAX 200
+#define LAYOUT_PANE_INSET 4        /* ...kept free inside its edges (and its border) */
+#define LAYOUT_MARGIN_MAX 240      /* a list's margin_left, margin_right (a pane's room beside the rows) */
+#define LAYOUT_ROWS_W_MIN 40       /* ...the rows between them at least this wide */
+#define LAYOUT_ROWS_W_READ 100     /* ...and warned of under this */
+/* A pane's picture, px: [pane] size, or as large as it holds, less name_h (its name's line and the space over it) */
+int layout_pane_size(const layout_t *l, int name_h);
+/* albums.layout's grid: up to 4 covers across (Home's tiles: 3), each as large as its tile holds less its name's
+ * line, never larger than the library's large cover; under LAYOUT_TILE_ICON_MIN: none, the name alone */
+#define LAYOUT_GRID_ACROSS_MAX 4
+#define LAYOUT_GRID_COVER_MAX 136
+/* A grid's cover, px (0: none): the tile less LAYOUT_TILE_PAD round it, tile_top, and name_h (its name's lines, which
+ * the player measures; 0 with tile_name = no) and LAYOUT_TILE_SPACE over them */
+int layout_grid_cover(const layout_t *l, int name_h);
 
-/* The size of a screen's area, which its elements are placed in. A list's is
- * one row's cell, which depends on its rows, and a Now Playing without the
- * header is the whole screen: layout_cell says it for a layout. */
+/* The size of a screen's area, which its elements are placed in: what the header in use
+ * (layout_header) leaves of the screen. A list's is one row's cell, which depends on its rows, a
+ * Now Playing without the header is the whole screen, and the header's is its own height:
+ * layout_cell says it for a layout. */
 void layout_area(layout_screen_t screen, int *w, int *h);
 void layout_cell(const layout_t *l, int *w, int *h);
 /* A tiled Home's tile (its cell): as wide as the room between the margins and
  * gaps allows its columns, as high as a tile row's pitch less the gap */
 void layout_tile(const layout_t *l, int *w, int *h);
+/* A tile's icon at most, px: LAYOUT_TILE_ICON_MAX, [list] tile_icon, the tile less its padding across, and less
+ * tile_top, its padding and the space above the name down (the name's own line is the player's to measure) */
+int layout_tile_icon_room(const layout_t *l);
 /* A list's covers in rows of row_h px: cover px (0: LAYOUT_COVER) in rows as high; in lower
  * rows the row's height less 2, down to LAYOUT_COVER_MIN; 0 in rows lower still (none) */
 int layout_cover_px(int cover, int row_h);
@@ -294,7 +403,8 @@ int layout_parse(const char *text, layout_screen_t screen, layout_t *l, char *er
 void layout_release(layout_t *l);
 int layout_load_file(const char *path, layout_screen_t screen, layout_t *l, char *err, size_t errcap);
 
-/* Fathom's own layout of a screen: its text (assets/layouts, compiled in). */
+/* Fathom's own layout of a screen: its text (assets/layouts, compiled in). Now Playing's under the
+ * header in use (layout_use_header): nowplaying-short.layout's under one taller than 28 px. */
 const char *layout_builtin(layout_screen_t screen);
 
 /* ---------- a theme's layouts: its folder's files, with their pictures ---------- */
@@ -306,7 +416,7 @@ const char *layout_builtin(layout_screen_t screen);
 #define LAYOUT_PICTURE_FILE_MAX (512 * 1024)
 #define LAYOUT_PICTURES_MAX     48         /* different pictures a theme names, all its layouts together */
 #define LAYOUT_PICTURE_NAME_MAX 95         /* characters in a picture's name (with its folders) */
-#define LAYOUT_PICTURE_REFS     (2 + LAYOUT_MAX_ELEMS * (1 + LAYOUT_MAX_STATES))   /* the most one layout can name */
+#define LAYOUT_PICTURE_REFS     (4 + LAYOUT_MAX_ELEMS * (1 + LAYOUT_MAX_STATES) + LII_N)   /* the most one layout can name */
 
 /* A PNG's size and whether it has transparency, from the start of its file.
  * 0, or -1 (not there, not a PNG). */
@@ -318,12 +428,20 @@ typedef struct {
     int  status[LAYOUT_N];        /* no file; usable; usable, with a warning; refused (Fathom's own is used) */
     char note[LAYOUT_N][240];     /* the first warning, or why it is refused */
     long picture_bytes;           /* what the theme's pictures take in memory, all its layouts' together */
+    layout_header_t header;       /* the header its screens have: its header.layout's if that is used, else the standard */
 } layout_report_t;
-/* The layouts in a theme's folder, each read and checked with its pictures.
+/* The layouts in a theme's folder, each read and checked with its pictures, for the theme t
+ * (not NULL: its layouts are checked against it; with none, the report says no layouts).
+ * Their pictures count towards LAYOUT_PICTURE_BUDGET once their layout passes; and with
+ * Now Playing Fathom's own, the heart it shows (heart.png in dir, if the player can use it).
  * all (may be NULL) gets every message, a line each, its file's name first. */
 void layout_check_theme(const char *dir, const theme_t *t, layout_report_t *r, char *all, size_t allcap);
+/* 1 if the theme has layouts of its own (any of LAYOUT_FILES, in its folder): its designer's
+ * look, which the theme editor and some settings leave as it is */
+int layout_theme_has_layouts(const theme_t *t);
 /* A theme's layout for a screen, if its folder has one that is usable: 0, and
- * l is it; else -1 (none, or refused: Fathom's own is the one to use). */
+ * l is it; else -1 (none, or refused: Fathom's own is the one to use). Read for the
+ * header in use (layout_use_header): the theme's, the report's header, for its screens. */
 int layout_load_theme(const char *dir, layout_screen_t screen, const theme_t *t, layout_t *l);
 /* The same with the theme's folder checked already (r: layout_check_theme's
  * report of it): the file alone is read. For a theme's screens made one after
@@ -342,12 +460,23 @@ int layout_pictures(const layout_t *l, const char **out, int max);
 /* The text sizes it asks for beside the theme's own ("font = 40"), each once.
  * Returns how many (at most max are written). */
 int layout_font_sizes(const layout_t *l, int *out, int max);
+/* ...and the fonts the player makes for them, for the theme t (NULL: every face its own): each a size in
+ * a face (LAYOUT_FONT_KEY), once. A face the theme has no file for (face = extra without [font] extra,
+ * [selection] bold in a font of one weight) is its main font, the same font. Returns how many. */
+#define LAYOUT_FONT_KEY(face, px) ((face) << 8 | (px))
+#define LAYOUT_FONT_KEYS_MAX 32                  /* (one layout's at most: 6 sizes, in up to 3 faces) */
+int layout_font_keys(const layout_t *l, const theme_t *t, int *out, int max);
 /* An element written in a font: a text, or a bar written in characters (style = text) */
 #define LAYOUT_HAS_FONT(e) ((e)->kind == LK_TEXT || ((e)->kind == LK_PROGRESS && (e)->style == LSTYLE_TEXT))
 
 /* A text with its calls filled in: "{position} / {length}" with values[LC_*]
  * (NULL: empty). "{{" is a brace. Returns the length written (cut at cap). */
 size_t layout_expand(const char *tmpl, const char *const *values, char *out, size_t cap);
+/* Whether it names one of Now Playing's calls or states (not those every screen has): a
+ * header's is then told what plays, at each change; one that doesn't is cheaper to keep */
+int layout_names_np(const layout_t *l);
+/* It shows a line of the lyrics: {lyric} or {lyric_next} in a text (or a state's), or the lyric state */
+int layout_names_lyric(const layout_t *l);
 /* A text in capitals, in place ("case = upper"): Latin (Latin-1 and Extended-A), Greek and
  * Cyrillic letters; others (ß, digits, signs) as they are. The length doesn't change. */
 void layout_upper(char *s);

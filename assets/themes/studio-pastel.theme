@@ -1,14 +1,14 @@
 ; SPDX-License-Identifier: GPL-3.0-or-later
 ; Additional terms under GPLv3 section 7: see LICENSE.
-; Pixel Pastel's colours with the Studio look: Atkinson, round corners, line icons.
+; Pixel Pastel's colours on Studio Mint's greys, with the Studio look: Atkinson, round corners, line icons.
 [theme]
 name    = Studio Pastel
 author  = Fathom
 base    = dark
 
 [color]
-bg          = #17142A
-surface     = #2A2545
+bg          = #0F1413        ; Studio Mint's greys (the owner's ask)
+surface     = #1F2A27
 text        = #F1EDFF
 text_muted  = #B4ACD6
 select_bg   = #A9B6F5
@@ -19,7 +19,7 @@ mode        = #CBB8FF
 battery     = #FFD1A8
 warning     = #FFF0A3
 danger      = #FF8FA3
-artist      = #CBB8FF        ; lavender
+artist      = #A8F0D1        ; pastel green, on Now Playing and after an album's or a song's name in lists
 album       = #A8D8FF        ; sky
 chip_bg     = #FFD1A8        ; peach, with dark text
 chip_fg     = #3A2212

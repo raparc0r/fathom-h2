@@ -47,10 +47,11 @@ int update_is_newer(const char *latest, const char *running);
  * release is seen the day it's out, where once a day could take until the
  * next; the check is one small request, with the H2 idle on Wi-Fi) and the
  * last try an hour old (a failed one isn't retried sooner). Seconds, as time() gives them; 0 for
- * never. A clock set back since (NTP after a start without it) makes it due. */
+ * never. A clock set back since (NTP after a start without it) makes it due.
+ * 64 bits: a long is 32 on the H2, and the seconds pass what it holds in 2038. */
 #define UPDATE_AUTO_EVERY (8 * 3600)
 #define UPDATE_AUTO_RETRY 3600
-int update_auto_due(long now, long last_ok, long last_try);
+int update_auto_due(int64_t now, int64_t last_ok, int64_t last_try);
 
 typedef struct {
     char tag[32];           /* "v0.8.0" */
@@ -76,6 +77,7 @@ enum {
     UPDATE_OK, UPDATE_ERR_NET, UPDATE_ERR_ANSWER, UPDATE_ERR_SPACE, UPDATE_ERR_DOWNLOAD,
     UPDATE_ERR_DAMAGED, UPDATE_ERR_ZIP, UPDATE_ERR_WRITE, UPDATE_ERR_INSTALL, UPDATE_ERR_CANCELLED,
     UPDATE_ERR_TOO_LONG,
+    UPDATE_ERR_UNINSTALL,   /* Install refused: Uninstall Fathom has HiBy's update.upt ready */
 };
 const char *update_error_text(int err);
 /* What the check's fetch of the latest release gave (http_get's result: the

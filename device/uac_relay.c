@@ -341,13 +341,15 @@ static void *relay_main(void *arg)
         if (poll(&pf, 1, 100) <= 0) continue;
         struct snd_xferi x = {.buf = s.buf, .frames = s.period};
         if (ioctl(s.cap, SNDRV_PCM_IOCTL_READI_FRAMES, &x)) {
-            if (errno == EPIPE) {                /* fell behind: start again */
-                ioctl(s.cap, SNDRV_PCM_IOCTL_PREPARE);
-                ioctl(s.cap, SNDRV_PCM_IOCTL_START);
+            if (errno == EPIPE && !ioctl(s.cap, SNDRV_PCM_IOCTL_PREPARE) &&
+                !ioctl(s.cap, SNDRV_PCM_IOCTL_START)) {   /* fell behind: start again */
                 pthread_mutex_lock(&r->mu);
                 r->st.overruns++;
                 pthread_mutex_unlock(&r->mu);
-            } else if (errno != EAGAIN && errno != EINTR) {
+            } else if (errno == EPIPE || (errno != EAGAIN && errno != EINTR)) {
+                /* (a capture that can't be started again is closed as a failed
+                 * read is: left as it was, poll said "ready" at once each time
+                 * and this real-time thread spun on it) */
                 fprintf(stderr, "usb dac: capture read: %s\n", strerror(errno));
                 stream_close(&s);
                 s.rate = UINT_MAX;               /* reopen at the next rate check */
@@ -384,6 +386,7 @@ static void *relay_main(void *arg)
         pthread_mutex_unlock(&r->mu);
     }
     stream_close(&s);
+    if (s.out_ok) out_alsa_destroy(s.out.ctx);   /* (made for this run: kept, each run of the mode lost it) */
     if (s.ctl >= 0) {
         if (s.have_pitch) ctl_set(s.ctl, PITCH, PITCH_NOMINAL);
         close(s.ctl);

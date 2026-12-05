@@ -10,15 +10,38 @@
 # Over HTTPS only, with the H2's own certificate (fathom/keys/drive.crt and
 # drive.key, made by the player: device/tlscert.c), so the password and the
 # files never cross the network in the clear.
+#   echo PASSWORD | fathom-share on DIR full
+#                                     the same, with what takes room on the
+#                                     card refused (403): uploads (PUT),
+#                                     copies (COPY) and new folders (MKCOL);
+#                                     reading, renaming and deleting go on.
+#                                     The player's choice, when the card has
+#                                     under 64 MB free (device/share.c)
 #   fathom-share off
 #   fathom-share status               on or off
 #
 # lighttpd and mdnsd and their libraries are in fathom/share (post-build.sh),
 # started only while the drive is on. Everything they write goes to RAM
 # (/var/run/fathom-share) except the files themselves: an upload is received
-# into fathom/share/upload on the card and then renamed into place, so a big
-# file never sits in memory. The player reads the access log (methods and
-# status codes only) to notice new music, and empties it as it goes.
+# into a hidden file beside where it goes and then renamed into place
+# (lighttpd's patch 0002), so a big file never sits in memory. The player
+# reads the access log (methods and status codes only) to notice new music,
+# and empties it as it goes.
+#
+# lighttpd doesn't run as root: started as root (port 443), it shuts itself
+# in /var/run/fathom-share (chroot) and becomes www-data before it reads a
+# request, so a flaw in it reaches the music folder and nothing else on the
+# H2. In there (RAM): the music folder, mounted a second time (music/), the
+# upload folder (upload/), /dev/null and /dev/random (dev/: a server going
+# into the background opens the one, and mbedTLS reads the other for every
+# TLS handshake; /run takes no device files of its own), the password file,
+# the logs and WebDAV's database (db/). The certificate and its key it reads
+# from the card before, as root (its TLS module loads them at its start; it
+# doesn't look at them again). The card is mounted
+# writable for www-data's group (card.sh: on FAT every file has the same
+# owner), which nothing else runs as. NOTHING MAY EVER rm -r THIS FOLDER
+# while the drive is on: music/ IS the music folder. "off" unmounts them
+# before anything else, and "on" unmounts any left by a lighttpd that died.
 #
 # Music playing comes first: both run at nice 19, what lighttpd reads from
 # the card leaves the page cache once sent (fathom-nocache.so: a 65 MB
@@ -32,20 +55,38 @@ W=/mnt/sd/fathom/wifi
 BT=/mnt/sd/fathom/bt
 RUN=/var/run/fathom-share
 MUSIC=${2:-/mnt/sd/Music}
+FULL=${3:-}
 UP=$S/upload
 CRT=/mnt/sd/fathom/keys/drive.crt
 KEY=/mnt/sd/fathom/keys/drive.key
 USER=fathom
 REALM="Fathom"
+DRIVE=www-data                                    # (uid and gid 33: card.sh's gid=33)
 export LD_LIBRARY_PATH=$S/usr/lib:$S/lib:$W/usr/lib:$W/lib:$BT/usr/lib:$BT/lib
 
 say() { echo "share: $1" >&2; }
-alive() { [ -f "$RUN/$1.pid" ] && kill -0 "$(cat "$RUN/$1.pid")" 2>/dev/null; }
+# Running: the process its pid file names, and that process is it. (lighttpd,
+# shut in its folder, can't remove its pid file: a lighttpd that died other than
+# by "off" leaves it, and the number may be another process's by then, which
+# "off" would kill)
+alive() { p=$(cat "$RUN/$1.pid" 2>/dev/null) && [ -n "$p" ] && kill -0 "$p" 2>/dev/null && [ "$(cat /proc/$p/comm 2>/dev/null)" = "$1" ]; }
 
 # Every mdnsd, not only the one in mdnsd.pid: one that outlived an "off" (slow to
 # go, or its lighttpd gone first so that "on" started another) answered beside
 # the new one and kept its memory for good (two were found on the H2). Only the
 # drive's mdnsd is on the H2 (post-build.sh leaves Buildroot's out).
+# What's mounted into lighttpd's folder (the music folder!), let go of
+unbind() {
+    # (/proc/mounts names them by the real path: /var/run is a link to /run on the H2)
+    real=$(readlink -f $RUN 2>/dev/null) || real=$RUN
+    for m in music upload dev/null dev/random; do
+        # (/proc/mounts, not mountpoint: that compares devices, and sees no bind within one)
+        grep -q " $real/$m " /proc/mounts 2>/dev/null || continue
+        m=$RUN/$m
+        umount $m 2>/dev/null || umount -l $m 2>/dev/null || say "couldn't unmount $m"
+    done
+}
+
 mdnsd_stop() {
     p=$(pidof mdnsd) || return 0
     kill $p 2>/dev/null
@@ -62,14 +103,31 @@ on)
     [ -s $CRT ] && [ -s $KEY ] || { say "no certificate ($CRT)"; exit 1; }
     read -r pass
     [ -n "$pass" ] || { say "no password"; exit 2; }
-    mkdir -p $RUN/mdns.d
+    unbind                                           # (from a lighttpd that died)
+    mkdir -p $RUN/mdns.d $RUN/music $RUN/upload $RUN/db $RUN/dev
+    : > $RUN/dev/null; : > $RUN/dev/random
+    chmod 755 $RUN
     rm -rf $UP && mkdir -p $UP                       # (pieces of an upload cut short)
     umask 077
-    printf '%s:%s\n' "$USER" "$pass" > $RUN/users          # (RAM, root's only; TLS keeps it off the network)
+    # lighttpd reads this once it is www-data, in its folder: root's, readable by its group
+    printf '%s:%s\n' "$USER" "$pass" > $RUN/users          # (RAM; TLS keeps it off the network)
+    chown root:$DRIVE $RUN/users && chmod 640 $RUN/users
+    # ...and writes these
     : > $RUN/access.log
+    : > $RUN/error.log
+    rm -f $RUN/db/*
+    chown $DRIVE:$DRIVE $RUN/access.log $RUN/error.log $RUN/db
+    mount --bind $MUSIC $RUN/music && mount --bind $UP $RUN/upload && mount --bind /dev/null $RUN/dev/null &&
+        mount --bind /dev/random $RUN/dev/random ||
+        { unbind; say "couldn't mount $MUSIC for the drive"; exit 1; }
     cat > $RUN/lighttpd.conf <<CONF
 server.modules = ("mod_mbedtls", "mod_auth", "mod_authn_file", "mod_webdav", "mod_accesslog")
-server.document-root = "$MUSIC"
+# (root only to start, when it reads the certificate and its key: the paths after those
+# are in the folder it shuts itself in, as www-data)
+server.username = "$DRIVE"
+server.groupname = "$DRIVE"
+server.chroot = "$RUN"
+server.document-root = "/music"
 server.port = 443
 ssl.engine = "enable"
 ssl.pemfile = "$CRT"
@@ -79,8 +137,8 @@ ssl.privkey = "$KEY"
 ssl.openssl.ssl-conf-cmd = ("MinProtocol" => "TLSv1.2")
 server.tag = "Fathom"
 server.pid-file = "$RUN/lighttpd.pid"
-server.errorlog = "$RUN/error.log"
-server.upload-dirs = ("$UP")
+server.errorlog = "/error.log"
+server.upload-dirs = ("/upload")
 # (each TLS connection holds about 40 KB of buffers; Finder opens a few)
 server.max-connections = 8
 server.max-fds = 64
@@ -88,18 +146,26 @@ server.max-request-size = 4194303
 server.feature-flags = ("server.graceful-shutdown-timeout" => 2)
 mimetype.assign = ("" => "application/octet-stream")
 auth.backend = "plain"
-auth.backend.plain.userfile = "$RUN/users"
+auth.backend.plain.userfile = "/users"
 auth.require = ("/" => ("method" => "basic", "realm" => "$REALM", "require" => "valid-user"))
 webdav.activate = "enable"
 webdav.is-readonly = "disable"
-webdav.sqlite-db-name = "$RUN/webdav.db"
-accesslog.filename = "$RUN/access.log"
+webdav.sqlite-db-name = "/db/webdav.db"
+accesslog.filename = "/access.log"
 accesslog.format = "%m %s"
 CONF
+    # The card nearly full: mod_webdav's own read-only switch, for the methods
+    # that write to it only (lighttpd has no free-space check; the player
+    # watches and starts the drive again this way: device/share.c)
+    if [ "$FULL" = full ]; then
+        for m in PUT COPY MKCOL; do
+            printf '$HTTP["request-method"] == "%s" { webdav.is-readonly = "enable" }\n' $m
+        done >> $RUN/lighttpd.conf
+    fi
     nc=; [ -f $S/usr/lib/fathom-nocache.so ] && nc=$S/usr/lib/fathom-nocache.so
-    LD_PRELOAD=$nc nice -n 19 $S/usr/sbin/lighttpd -f $RUN/lighttpd.conf -m $S/usr/lib/lighttpd || { say "lighttpd didn't start ($(tail -1 $RUN/error.log 2>/dev/null))"; exit 1; }
+    LD_PRELOAD=$nc nice -n 19 $S/usr/sbin/lighttpd -f $RUN/lighttpd.conf -m $S/usr/lib/lighttpd || { unbind; rm -f $RUN/lighttpd.pid; say "lighttpd didn't start ($(tail -1 $RUN/error.log 2>/dev/null))"; exit 1; }
     for i in $(seq 1 20); do alive lighttpd && break; sleep 0.1; done
-    alive lighttpd || { say "lighttpd didn't start ($(tail -1 $RUN/error.log 2>/dev/null))"; exit 1; }
+    alive lighttpd || { unbind; rm -f $RUN/lighttpd.pid; say "lighttpd didn't start ($(tail -1 $RUN/error.log 2>/dev/null))"; exit 1; }
     # (mdnsd answers for the service's name as the host: fathom-h2.local)
     printf 'name fathom-h2\ntype _webdavs._tcp\nport 443\ntxt path=/\n' > $RUN/mdns.d/webdav.service
     if [ -x $S/usr/sbin/mdnsd ]; then
@@ -114,7 +180,9 @@ off)
     mdnsd_stop
     for i in $(seq 1 30); do alive lighttpd || break; sleep 0.1; done
     alive lighttpd && kill -9 "$(cat $RUN/lighttpd.pid 2>/dev/null)" 2>/dev/null   # (it may just have gone)
-    rm -f $RUN/*.pid
+    for i in $(seq 1 10); do alive lighttpd || break; sleep 0.1; done
+    unbind                                           # (the card free again: USB drive mode, power off)
+    rm -f $RUN/*.pid $RUN/users
     rm -rf $UP
     sync
     echo off
@@ -123,7 +191,7 @@ status)
     alive lighttpd && echo on || echo off
     ;;
 *)
-    echo "usage: echo PASSWORD | fathom-share on | fathom-share off|status" >&2
+    echo "usage: echo PASSWORD | fathom-share on [DIR [full]] | fathom-share off|status" >&2
     exit 2
     ;;
 esac

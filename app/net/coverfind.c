@@ -328,13 +328,13 @@ static struct {
 } C = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER, .done_cv = PTHREAD_COND_INITIALIZER,
      .find_state = -1, .load_req = -1};
 
-static http_get_fn g_fetch_once = http_get;
-static http_download_fn g_download_once = http_download;
+static http_get_fn g_fetch_once = http_get_public;      /* (meant to stay public: http.h) */
+static http_download_fn g_download_once = http_download_public;
 static int g_mb_gap_ms = 1100;
 static int g_retry_ms[3] = {2000, 3000, 5000};   /* between tries (a picture's: the first two) */
 
-void cf_set_fetch(http_get_fn fn) { g_fetch_once = fn ? fn : http_get; }
-void cf_set_download(http_download_fn fn) { g_download_once = fn ? fn : http_download; }
+void cf_set_fetch(http_get_fn fn) { g_fetch_once = fn ? fn : http_get_public; }
+void cf_set_download(http_download_fn fn) { g_download_once = fn ? fn : http_download_public; }
 void cf_set_mb_gap_ms(int ms) { g_mb_gap_ms = ms; }
 void cf_set_retry_ms(int ms) { g_retry_ms[0] = g_retry_ms[1] = g_retry_ms[2] = ms; }
 

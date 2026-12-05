@@ -9,13 +9,13 @@ format = 1
 bg = bg
 
 [list]
-rows = 8
+rows = 7
 gap = 0
 margin = 0
-top = 4
-bottom = 40
-font = 20
-value_font = 20
+top = 0
+bottom = 44
+font = 24
+value_font = 24
 color = text
 value_color = text_muted
 color.current = signal

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 ################################################################################
 #
 # fathom-system: small helpers from the repository's device/ folder, outside

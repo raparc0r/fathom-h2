@@ -10,6 +10,7 @@
 #include "ui/sound_text.h"
 #include "core/clock.h"
 #include "core/pods.h"
+#include "hp_level.h"
 
 /* ---- volume and output routing ----
  *
@@ -44,7 +45,7 @@ static void volume_show(int raw)
     if (raw <= g_mix.min) snprintf(t, sizeof t, "%s", tr("muted"));
     else snprintf(t, sizeof t, "%s%d.%d dB%s", tenths < 0 ? "-" : "", abs(tenths) / 10, abs(tenths) % 10,
                   vol_limit() && raw >= hp_cap() ? tr(" (limit)") : "");
-    ui_volume(raw - g_mix.min, g_mix.max - g_mix.min, t, 1);
+    ui_volume(raw - g_mix.min, g_mix.max - g_mix.min, (raw - g_mix.max) * 50, t, 1);   /* (0.5 dB a step) */
 }
 
 /* Route by the jacks and set the level for that route; pop-free order. */
@@ -68,19 +69,22 @@ void route_apply(int announce)
     else mixer_set(&g_mix, g_jack_lo ? g_mix.max : g_mix.min);
     ui_set_output(g_route == ROUTE_HEADPHONES ? "Headphones" : "Line out");
     volume_report();
-    if (announce)
-        ui_toast(g_route == ROUTE_HEADPHONES ? "Headphones" : "Line out", 1200);
+    if (announce) {                                     /* (Line out: a warning, its level) */
+        int ms;
+        const char *say = sound_text_route(g_route == ROUTE_LINE_OUT, &ms);
+        ui_toast(say, ms);
+    }
 }
 
 void volume_init(const char *data)
 {
     snprintf(g_vol_path, sizeof g_vol_path, "%s/volume", data);
     if (mixer_open(&g_mix, NULL, "Master Playback Volume")) { fprintf(stderr, "volume: no mixer control\n"); return; }
-    g_user_vol = mixer_get(&g_mix);                     /* the driver's safe default */
+    /* the level saved; with none, the driver's safe one (hp_level.h) */
     FILE *f = fopen(g_vol_path, "re");
-    int v;
-    if (f && fscanf(f, "%d", &v) == 1 && v >= g_mix.min && v <= g_mix.max) g_user_vol = v;
+    int v = 0, saved = f && fscanf(f, "%d", &v) == 1;
     if (f) fclose(f);
+    g_user_vol = hp_start_level(saved, v, mixer_get(&g_mix), g_mix.min, g_mix.max, mixer_value_for_db(&g_mix, -4000));
     input_jacks(&g_jack_hp, &g_jack_lo);
     g_have_route = audio_route_open(g_jack_hp ? ROUTE_HEADPHONES : ROUTE_LINE_OUT) == 0;
     if (!g_have_route) fprintf(stderr, "audio route: no PB5, headphones only\n");
@@ -111,7 +115,7 @@ void volume_step(int dir)
         int v = bt_volume_step(dir);
         char t[48];
         snprintf(t, sizeof t, "%d%%%s", (v * 100 + 63) / 127, bt_limit_pct() < 100 && v >= bt_cap() ? tr(" (limit)") : "");
-        ui_volume(v, 127, t, 1);
+        ui_volume(v, 127, UI_VOLUME_NO_DB, t, 1);
         return;
     }
     if (g_usb_card >= 0) { usb_volume_step(dir); return; }
@@ -202,12 +206,12 @@ static long usb_cap(void)
  * layout's {volume}, a knob): at the start, and when the output changes */
 static void volume_report(void)
 {
-    if (g_usb_card >= 0) ui_volume((int)(g_usb_cdb - g_usb_lo), (int)(g_usb_hi - g_usb_lo), NULL, 0);
-    else if (out_router_on_bt()) ui_volume(bt_volume_now(), 127, NULL, 0);
+    if (g_usb_card >= 0) ui_volume((int)(g_usb_cdb - g_usb_lo), (int)(g_usb_hi - g_usb_lo), (int)g_usb_cdb, NULL, 0);
+    else if (out_router_on_bt()) ui_volume(bt_volume_now(), 127, UI_VOLUME_NO_DB, NULL, 0);
     else if (g_mix.fd >= 0) {
         int raw = g_route == ROUTE_LINE_OUT ? g_mix.max : hp_level();
-        ui_volume(raw - g_mix.min, g_mix.max - g_mix.min, NULL, 0);
-    } else ui_volume(-1, 0, NULL, 0);
+        ui_volume(raw - g_mix.min, g_mix.max - g_mix.min, (raw - g_mix.max) * 50, NULL, 0);
+    } else ui_volume(-1, 0, UI_VOLUME_NO_DB, NULL, 0);
 }
 
 static void usb_volume_step(int dir)
@@ -219,7 +223,7 @@ static void usb_volume_step(int dir)
     long a = labs(g_usb_cdb);
     snprintf(t, sizeof t, "%s%ld.%ld dB%s", g_usb_cdb < 0 ? "-" : "", a / 100, (a % 100) / 10,
              vol_limit() && g_usb_cdb >= cap ? tr(" (limit)") : "");
-    ui_volume((int)(g_usb_cdb - g_usb_lo), (int)(g_usb_hi - g_usb_lo), t, 1);
+    ui_volume((int)(g_usb_cdb - g_usb_lo), (int)(g_usb_hi - g_usb_lo), (int)g_usb_cdb, t, 1);
     char rec[24];
     snprintf(rec, sizeof rec, "%ld", g_usb_cdb);
     file_put_small(g_usb_vol_path, rec, 0);
@@ -335,9 +339,9 @@ void usb_dac_poll(lv_timer_t *t)
     }
     char path[64];
     snprintf(path, sizeof path, HW_USBID_N, g_usb_card);
+    /* (the engine busy, its status not waited for: looked at again in 500 ms) */
     eng_status_t st;
-    engine_status(g_eng, &st);
-    if (access(path, F_OK) || st.output_lost) usb_dac_detach();
+    if (access(path, F_OK) || (engine_status_try(g_eng, &st) == 0 && st.output_lost)) usb_dac_detach();
 }
 
 /* ---- Bluetooth ----
@@ -658,15 +662,16 @@ static int path_bitperfect(const eng_status_t *st)
            wire_bits(st) >= st->fmt.bits;
 }
 
+/* (every 250 ms with Pure mode on, eq_poll: while the engine's thread holds
+ * its status, starting a track in another format, the verdict last made is
+ * shown again rather than the UI waiting for it, as the player's tick does) */
 static void pure_report(void)
 {
-    int pure = pure_on(), bp = 0;
-    if (pure && g_eng) {
-        eng_status_t st;
-        engine_status(g_eng, &st);
-        bp = path_bitperfect(&st);
-    }
-    ui_set_pure(pure, bp);
+    static int bp;
+    int pure = pure_on();
+    eng_status_t st;
+    if (pure && g_eng && engine_status_try(g_eng, &st) == 0) bp = path_bitperfect(&st);
+    ui_set_pure(pure, pure && g_eng && bp);
 }
 
 void hook_pure_toggle(void)
@@ -1007,10 +1012,11 @@ void bt_poll(lv_timer_t *t)
     if (!g_eng) return;
     pods_poll();
     if (out_router_on_bt()) {                          /* the link stopped taking audio: say why it paused */
-        eng_status_t st;
-        engine_status(g_eng, &st);
-        if (st.output_lost && !lost_shown) ui_toast("Headphones stopped: paused", 3000);
-        lost_shown = st.output_lost;
+        eng_status_t st;                               /* (busy: at the next poll) */
+        if (engine_status_try(g_eng, &st) == 0) {
+            if (st.output_lost && !lost_shown) ui_toast("Headphones stopped: paused", 3000);
+            lost_shown = st.output_lost;
+        }
     }
     unsigned s = bt_seq();
     if (s == seen) return;

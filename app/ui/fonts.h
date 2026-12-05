@@ -16,6 +16,7 @@
 #include <stdint.h>
 
 #include "lvgl.h"
+#include "ui/fontcov.h"
 
 /* `ttf` must stay valid for the font's lifetime. `fallback` may be NULL.
  * cache: how many glyphs (metrics and pictures) the font keeps drawn, at
@@ -51,10 +52,6 @@ void             ui_packs_counts(unsigned *empty, unsigned *drawn, unsigned *red
  * again only after the next such character. */
 int              ui_packs_wanted(int clear);
 
-/* Code-point coverage of a TrueType/OpenType file (exposed for tests and tools). */
-typedef struct font_cov font_cov_t;
-font_cov_t *font_cov_new(const void *ttf, size_t len);   /* NULL if no usable cmap */
-int         font_cov_has(const font_cov_t *c, uint32_t cp);
-void        font_cov_free(font_cov_t *c);
+/* (code-point coverage of a TrueType/OpenType file: ui/fontcov.h) */
 
 #endif

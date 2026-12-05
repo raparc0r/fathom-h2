@@ -49,7 +49,7 @@ void hook_update_do(int what)
 /* What a check found (tag: newer, or "" for up to date), and whether its owner has seen it. */
 static void update_found(const char *tag, int seen)
 {
-    settings_set_int("update.checked", (int)time(NULL));
+    settings_set_i64("update.checked", (long long)time(NULL));   /* (64 bits: past 2038) */
     settings_set("update.found", tag);
     if (seen && tag[0]) settings_set("update.told", tag);
     settings_save();
@@ -281,7 +281,7 @@ void uninstall_poll(void)
 
 void auto_update_poll(void)
 {
-    static long tried;               /* (since this start: a restart tries again at once) */
+    static int64_t tried;            /* (since this start: a restart tries again at once) */
     char tag[32];
     int r = updater_quiet_result(tag, sizeof tag);
     if (r) {
@@ -293,7 +293,7 @@ void auto_update_poll(void)
     player_now_t n = {0};
     if (g_player) player_now(g_player, &n);
     if (n.playing && !usb_powered()) return;
-    long now = (long)time(NULL);
-    if (!update_auto_due(now, settings_get_int("update.checked", 0), tried)) return;
+    int64_t now = (int64_t)time(NULL);
+    if (!update_auto_due(now, settings_get_i64("update.checked", 0), tried)) return;
     if (updater_check_quiet()) tried = now;
 }

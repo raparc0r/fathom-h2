@@ -86,7 +86,12 @@ static const char *lrc_about(const char *p, long *offset)
     for (int i = 0; NAME[i]; i++) {
         size_t n = strlen(NAME[i]);
         if (strncasecmp(p + 1, NAME[i], n) || p[1 + n] != ':') continue;
-        if (!strcmp(NAME[i], "offset")) *offset = strtol(p + 1 + n + 1, NULL, 10);
+        if (!strcmp(NAME[i], "offset")) {
+            /* (held to what a time can be: a broken file's "-99999999999"
+             * went past what the sum below holds) */
+            long o = strtol(p + 1 + n + 1, NULL, 10);
+            *offset = o > INT32_MAX ? INT32_MAX : o < -INT32_MAX ? -INT32_MAX : o;
+        }
         return end + 1;
     }
     return NULL;
@@ -188,8 +193,8 @@ int lyrics_parse(const char *in, size_t len, lyrics_t *out)
                 raw = last;
             }
             last = raw;
-            long ms = (long)raw - offset;           /* (an offset over 0: the words come sooner) */
-            e[i].ms = ms < 0 ? 0 : (int32_t)ms;
+            int64_t ms = (int64_t)raw - offset;     /* (an offset over 0: the words come sooner) */
+            e[i].ms = ms < 0 ? 0 : ms > INT32_MAX ? INT32_MAX : (int32_t)ms;
             e[k++] = e[i];
         }
         ne = k;
@@ -295,29 +300,37 @@ int lyrics_store_save(const char *store, const lyrics_song_t *s, const char *tex
     if (file_write_whole(path, text, len, NULL, 0)) return -1;
     lyrics_store_path(store, s, "none", none, sizeof none);
     remove(none);
+    lyrics_store_path(store, s, "plain", none, sizeof none);
+    remove(none);
     return 0;
 }
 
-int lyrics_store_none(const char *store, const lyrics_song_t *s)
+/* STORE/KEY.ext: a note that something was done for the song, and when (its time) */
+static int note(const char *store, const lyrics_song_t *s, const char *ext)
 {
-    char none[1100];
+    char path[1100];
     if (!store || !store[0]) return -1;
     mkdir(store, 0755);
-    lyrics_store_path(store, s, "none", none, sizeof none);
-    return file_write_whole(none, "\n", 1, NULL, 0);
+    lyrics_store_path(store, s, ext, path, sizeof path);
+    return file_write_whole(path, "\n", 1, NULL, 0);
 }
 
-int lyrics_store_tried(const char *store, const lyrics_song_t *s, int days)
+static int noted(const char *store, const lyrics_song_t *s, const char *ext, int days)
 {
-    char none[1100];
+    char path[1100];
     struct stat st;
     if (!store || !store[0]) return 0;
-    lyrics_store_path(store, s, "none", none, sizeof none);
-    if (stat(none, &st)) return 0;
+    lyrics_store_path(store, s, ext, path, sizeof path);
+    if (stat(path, &st)) return 0;
     time_t now = time(NULL);
     /* (a clock not set yet, or set back: the note is from "later", and stands) */
     return now < st.st_mtime || now - st.st_mtime < (time_t)days * 86400;
 }
+
+int lyrics_store_none(const char *store, const lyrics_song_t *s) { return note(store, s, "none"); }
+int lyrics_store_tried(const char *store, const lyrics_song_t *s, int days) { return noted(store, s, "none", days); }
+int lyrics_store_plain(const char *store, const lyrics_song_t *s) { return note(store, s, "plain"); }
+int lyrics_store_plain_asked(const char *store, const lyrics_song_t *s, int days) { return noted(store, s, "plain", days); }
 
 int lyrics_local(const char *store, const lyrics_song_t *s, lyrics_t *out, int *from)
 {

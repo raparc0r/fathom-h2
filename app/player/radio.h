@@ -58,7 +58,8 @@ int radio_remove(const char *path, const char *example, const char *url);
 void radio_line(const radio_station_t *st, char *out, size_t cap);
 
 /* Splits what a stream says is playing ("Artist - Title") into its parts;
- * without " - ", it all goes to title. */
+ * without " - ", it all goes to title. Each on one line: control characters
+ * (line breaks, tabs) as a space. */
 void radio_split_meta(const char *meta, char *artist, size_t an, char *title, size_t tn);
 
 #endif

@@ -60,8 +60,16 @@ static void test_sh_run(void)
     CHECK(sh_run_for("cat; echo end", out, sizeof out, 10) == 0 && !strcmp(out, "end\n"));
     /* a name as one word, whatever is in it */
     const char *name = "it's a \"net\" $HOME `id` \\ ; & | * end";
-    sh_quote(name, q, sizeof q);
+    CHECK(sh_quote(name, q, sizeof q) == 0);
     snprintf(cmd, sizeof cmd, "printf %%s %s", q);
+    /* and says when it had to cut (a password cut is another password) */
+    {
+        char small[12];
+        CHECK(sh_quote("abcdefgh", small, sizeof small) == -1);    /* (cut by the room it keeps for a quote) */
+        CHECK(sh_quote("abcd", small, sizeof small) == 0 && !strcmp(small, "'abcd'"));
+        CHECK(sh_quote("a'b", small, sizeof small) == 0 && !strcmp(small, "'a'\\''b'"));
+        CHECK(sh_quote("''''", small, sizeof small) == -1);
+    }
     CHECK(sh_run(cmd, out, sizeof out) == 0 && !strcmp(out, name));
 
     /* More than a pipe holds (64 KB), and more than there's room for: all of

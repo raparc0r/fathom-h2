@@ -168,7 +168,8 @@ int main(int argc, char **argv)
         printf("(album mode: artist and variety figures count albums, not tracks)\n");
     printf("Same artist back-to-back      %9.1f %9.1f    ~%.0f (forced minimum)\n", f.adj, nv.adj, f.forced);
     printf("Same album within 8 tracks    %9.1f %9.1f    ~0 where achievable\n", f.album8, nv.album8);
-    printf("Artist variety, first 50      %8.0f%% %8.0f%%    >= 95%% of proportional ideal\n", 100 * f.div50, 100 * nv.div50);
+    printf("Artist variety, first 50      %8.0f%% %8.0f%%    >= 95%% of proportional ideal%s\n", 100 * f.div50, 100 * nv.div50,
+           f.div50 > 1.05 ? "\n  (!) above 105%: the head of a cycle favours small artists over big ones" : "");
     printf("Tail of last cycle in first %d %8.1f %9.1f    0\n", HEAD, f.seam, nv.seam);
     printf("Day-to-day overlap, library   %8.1f%% %8.1f%%    <= 5%%\n", 100 * f.overlap_lib, 100 * nv.overlap_lib);
     printf("Day-to-day overlap, 100 songs %8.1f%% %8.1f%%    <= 5%% (expected random: 30%%)\n",

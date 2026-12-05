@@ -13,7 +13,7 @@ import os
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-SCREENS = ["nowplaying", "header", "list"]
+SCREENS = ["nowplaying", "header", "list", "nowplaying-short"]
 OUT = os.path.join(ROOT, "app", "ui", "layout_builtin.inc")
 
 
@@ -32,7 +32,7 @@ def make():
     for name in SCREENS:
         with open(os.path.join(ROOT, "assets", "layouts", name + ".layout"), encoding="utf-8") as f:
             text = f.read().rstrip("\n")
-        out.append("static const char LAYOUT_BUILTIN_%s[] =\n%s;" % (name.upper(), c_string(text)))
+        out.append("static const char LAYOUT_BUILTIN_%s[] =\n%s;" % (name.upper().replace("-", "_"), c_string(text)))
     return "\n".join(out) + "\n"
 
 

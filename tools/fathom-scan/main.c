@@ -31,12 +31,16 @@ int main(int argc, char **argv)
     }
     const char *db = argc > 2 ? argv[2] : "build/sim-data/library.db";
     const char *art = argc > 3 ? argv[3] : "build/sim-data/art";
-    mkdir("build/sim-data", 0755);
-    /* SQLite's temporary files beside the library (on the H2 /tmp is RAM) */
+    /* The library's folder made (one level, as build/sim-data always was), and only
+     * that one: not build/sim-data under whatever folder this runs in when DB_PATH is
+     * elsewhere. SQLite's temporary files go there too (on the H2 /tmp is RAM) */
     char dir[1024];
     snprintf(dir, sizeof dir, "%s", db);
     char *slash = strrchr(dir, '/');
-    if (slash) *slash = '\0';
+    if (slash) {
+        *slash = '\0';
+        if (dir[0]) mkdir(dir, 0755);
+    }
     setenv("SQLITE_TMPDIR", slash ? dir : ".", 0);
 
     library_t *lib = library_open(db, art);

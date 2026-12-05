@@ -143,9 +143,36 @@ static void test_tries(void)
     }
 }
 
+/* ---- fetches meant to stay public (http_get_public, http_download_public):
+ * where their redirects ended, after an https address ---- */
+static void test_downgraded(void)
+{
+    /* sent on from https to plain http: refused */
+    CHECK(http_downgraded("https://coverartarchive.org/release/x/front", "http://ia800.us.archive.org/x.jpg"));
+    CHECK(http_downgraded("HTTPS://example.com/a.png", "HTTP://example.com/a.png"));
+    CHECK(http_downgraded("https://radio.example/favicon.ico", "http://192.168.1.20/favicon.ico"));
+    CHECK(http_downgraded("https://example.com/a", "ftp://example.com/a"));   /* (anything not https) */
+    /* https to https, a home-network one included: as before */
+    CHECK(!http_downgraded("https://coverartarchive.org/release/x/front", "https://ia800.us.archive.org/x.jpg"));
+    CHECK(!http_downgraded("https://example.com/a.png", "HTTPS://cdn.example.com/a.png"));
+    CHECK(!http_downgraded("https://example.com/a.png", "https://192.168.1.20/a.png"));
+    /* asked over plain http to begin with: wherever it goes */
+    CHECK(!http_downgraded("http://example.com/a.png", "http://other.example/a.png"));
+    CHECK(!http_downgraded("http://example.com/a.png", "https://example.com/a.png"));
+    CHECK(!http_downgraded("http://192.168.1.20/icon.png", "http://192.168.1.21/icon.png"));
+    /* where it ended not known: nothing to refuse */
+    CHECK(!http_downgraded("https://example.com/a.png", NULL));
+    CHECK(!http_downgraded("https://example.com/a.png", ""));
+    CHECK(!http_downgraded(NULL, "http://example.com/a.png"));
+    /* not a prefix that only looks like it */
+    CHECK(http_downgraded("https://example.com/a", "http://https.example.com/a"));
+    CHECK(!http_downgraded("httpsx://example.com/a", "http://example.com/a"));
+}
+
 #ifndef FATHOM_HAVE_FFMPEG
 int main(void)
 {
+    test_downgraded();
     test_tries();
     printf("http: downloads skipped (no FFmpeg in this build)\n");
     return t_result();
@@ -178,6 +205,12 @@ static void *serve(void *arg)
         if (strstr(req, "\r\n\r\n")) break;
     }
     req[n] = '\0';
+    if (strstr(req, "GET /r ")) {                    /* sent on to /0 (http to http) */
+        static const char moved[] = "HTTP/1.1 302 Found\r\nLocation: /0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        if (write(c, moved, sizeof moved - 1) < 0) {}
+        close(c);
+        return NULL;
+    }
     int which = strstr(req, "GET /1") ? 1 : 0;
     char head[160];
     int hl = snprintf(head, sizeof head, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", SIZE);
@@ -274,6 +307,30 @@ static void *radio_server(void *arg)
     }
 }
 
+/* A server that answers every request with ps_reply (an expired episode's web page, a 404) */
+static const char *volatile ps_reply;
+
+static void *page_server(void *arg)
+{
+    int s = (int)(long)arg;
+    for (;;) {
+        int c = accept(s, NULL, NULL);
+        if (c < 0) return NULL;
+        char req[2048];
+        size_t n = 0;
+        while (n < sizeof req - 1) {
+            ssize_t k = read(c, req + n, sizeof req - 1 - n);
+            if (k <= 0) break;
+            n += (size_t)k;
+            req[n] = '\0';
+            if (strstr(req, "\r\n\r\n")) break;
+        }
+        const char *r = ps_reply;
+        if (write(c, r, strlen(r)) < 0) { /* (the test sees it) */ }
+        close(c);
+    }
+}
+
 static int local_listener(int *port)
 {
     int s = socket(AF_INET, SOCK_STREAM, 0);
@@ -303,6 +360,27 @@ static void test_stream(void)
     double took = clock_fsec() - t0;
     CHECKF(!d && took < 3, "a refused stream: %s after %.1f s", d ? "opened" : "failed", took);
     if (d) decoder_close(d);
+    CHECKF(decoder_open_why() == DECODER_WHY_NET, "a refused stream: why %d", decoder_open_why());
+
+    /* a server reached, that answers with a web page (an expired link) or an error: not "can't reach the server"
+     * (the page's "invalid data" was taken for a connection that failed) */
+    s = local_listener(&port);
+    CHECKF(s >= 0, "a listener");
+    pthread_t ps;
+    ps_reply = "HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n<!DOCTYPE html><html><body><p>This link has expired.</p>"
+               "<p>Find the episode on our site.</p></body></html>\n";
+    pthread_create(&ps, NULL, page_server, (void *)(long)s);
+    snprintf(url, sizeof url, "http://127.0.0.1:%d/episode?id=12", port);   /* (no .mp3: probing it fails, as the H2's FFmpeg does) */
+    d = decoder_open_ex(url, &f, &stop);
+    CHECKF(!d && decoder_open_why() == 0, "a web page for an episode: %s, why %d", d ? "opened" : "failed", decoder_open_why());
+    if (d) decoder_close(d);
+    ps_reply = "HTTP/1.0 404 Not Found\r\nContent-Type: text/html\r\n\r\nNot here\n";
+    d = decoder_open_ex(url, &f, &stop);
+    CHECKF(!d && decoder_open_why() == DECODER_WHY_REFUSED, "a 404: %s, why %d", d ? "opened" : "failed", decoder_open_why());
+    if (d) decoder_close(d);
+    shutdown(s, SHUT_RDWR);
+    close(s);
+    pthread_join(ps, NULL);
 
     /* a stream whose connection is closed after a second: gone on with, on a
      * new connection */
@@ -390,6 +468,16 @@ int main(void)
     got = http_download_cap(url, out, SIZE, NULL, NULL, NULL);
     CHECKF(got == SIZE, "within its cap: %lld", (long long)got);
     remove(out);
+    /* a redirect from plain http (to plain http) followed, for what's meant
+     * to stay public as for the rest (only https to http is refused) */
+    snprintf(url, sizeof url, "http://127.0.0.1:%d/r", ntohs(a.sin_port));
+    got = http_download_public(url, out, NULL, NULL, NULL);
+    CHECKF(got == SIZE, "public, sent on from http to http: %lld", (long long)got);
+    remove(out);
+    got = http_download(url, out, NULL, NULL, NULL);
+    CHECKF(got == SIZE, "sent on from http to http: %lld", (long long)got);
+    remove(out);
+    test_downgraded();
     close(ls);
     rmdir(dir);
     test_stream();

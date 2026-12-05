@@ -413,6 +413,14 @@ static void a_pause(void *ctx, int on)
     a->paused = 0;
 }
 
+/* (output.h: pause_fades) Not DoP, whose silence is a pattern the engine
+ * doesn't fade to (engine_pause checks). */
+static int a_pause_fades(void *ctx)
+{
+    alsa_out_t *a = ctx;
+    return a->fd >= 0;
+}
+
 /* A long pause (output.h: idle): the copy of what was queued and the
  * conversion buffer given back, the queue having been dropped; made again
  * before the next write. A skip right after the resume fades over what has
@@ -472,8 +480,17 @@ int out_alsa_create(audio_output_t *out, const char *device)
     *out = (audio_output_t){.open = a_open, .write = a_write, .delay = a_delay, .drain = a_drain, .flush = a_flush,
                             .pause = a_pause, .close = a_close, .describe = a_describe, .ctx = a,
                             .flush_soft = a_flush_soft, .join_depth = a_join_depth,
-                            .wire_bits = a_wire_bits, .idle = a_idle};
+                            .wire_bits = a_wire_bits, .idle = a_idle, .pause_fades = a_pause_fades};
     return 0;
+}
+
+void out_alsa_destroy(void *ctx)
+{
+    alsa_out_t *a = ctx;
+    if (!a) return;
+    a_close(a);
+    free(a->conv);
+    free(a);
 }
 
 void out_alsa_set_history(void *ctx, int on)

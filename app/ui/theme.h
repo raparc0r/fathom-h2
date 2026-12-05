@@ -17,6 +17,7 @@ extern const char *const THEME_COLOR_NAMES[16];   /* [color]'s, in theme_t's ord
 /* Pixel sizes of the five text roles. */
 enum { THEME_PX_META, THEME_PX_BODY, THEME_PX_SUB, THEME_PX_TITLE, THEME_PX_HEAD, THEME_PX_N };
 #define THEME_MIN_PX 15
+#define THEME_FORMAT 1        /* the format this Fathom reads ([theme] format) */
 
 /* Header icons a theme may replace with its own 16x16 PNGs ([icons] section). */
 enum { THEME_ICON_PLAY, THEME_ICON_PAUSE, THEME_ICON_SHUFFLE, THEME_ICON_REPEAT, THEME_ICON_REPEAT_ONE,
@@ -24,11 +25,18 @@ enum { THEME_ICON_PLAY, THEME_ICON_PAUSE, THEME_ICON_SHUFFLE, THEME_ICON_REPEAT,
 #define THEME_ICON_PX 16
 extern const char *const THEME_ICON_KEYS[THEME_ICON_N];
 
+/* The most a theme's files may be: its own font (read whole at every start to check its letters,
+ * and kept once the theme is shown; Fathom's are 50 to 160 KB), and an icon (16 x 16 pixels: any
+ * real one is far under this) */
+#define THEME_FONT_FILE_MAX (2 * 1024 * 1024)
+#define THEME_ICON_FILE_MAX (64 * 1024)
+
 typedef struct {
     char name[48];
     char author[48];
     char licence[48];
-    int  format;            /* [theme] format (1); unknown keys warn, so newer themes still load */
+    int  format;            /* [theme] format (THEME_FORMAT; another is refused); unknown keys warn, so a
+                             * newer key still loads */
     int  dark;
 
     /* colours as 0xRRGGBB */
@@ -36,7 +44,7 @@ typedef struct {
     uint32_t signal, info, mode, battery, warning, danger;
     uint32_t artist, album, chip_bg, chip_fg;   /* Now Playing (optional; defaults from the others) */
 
-    char font[24];          /* built-in family: "atkinson" | "arkpixel" | "vt323" */
+    char font[24];          /* built-in family: "atkinson" | "arkpixel" | "galmuri" | "vt323" */
     char font_file[96];     /* or the theme's own font, relative to `dir` ([font] file) */
     char font_file_title[96];   /* optional heavier cut for titles and the header ([font] file_title) */
     char font_file_extra[96];   /* optional other font for layouts' texts that ask for it ([font] extra; face = extra) */
@@ -80,18 +88,45 @@ typedef struct {
     theme_status_t status;  /* loads fine / loads with a legibility warning / can't be used */
     char note[160];         /* the first warning or the error, for the theme list */
     int  unknown_keys;      /* keys this firmware doesn't know (ignored) */
+    char preview[96];       /* [theme] preview: a picture of the theme (PNG, relative to `dir`) the theme list shows
+                             * while its row is selected; "" = none */
 } theme_t;
 
 /* A theme that is a folder of its own (NAME/theme.ini, on the card or one of
  * Fathom's own): the folder, where its layouts and pictures are; NULL for a
  * NAME.theme file. */
 const char *theme_folder(const theme_t *t);
+/* A built-in pixel family (Ark Pixel, Galmuri): one weight, crisp at whole steps, Home's icons
+ * on the pixel grid by default */
+int theme_pixel_family(const char *family);
 
 /* Parse theme text. Returns 0 on success; on error writes a message to err. */
 int theme_parse(const char *text, theme_t *t, char *err, size_t errcap);
 /* A [color] by its place in THEME_COLOR_NAMES (0: none such) */
 uint32_t theme_color(const theme_t *t, int role);
 int theme_load_file(const char *path, theme_t *t, char *err, size_t errcap);
+
+/* A file a theme names (a font, an icon, a layout's picture), as it names it: 0 if it may be one;
+ * THEME_PATH_OUTSIDE if it isn't inside the theme's folder (from the top, or a ".." in it);
+ * THEME_PATH_SEPARATOR if it has a "\" or ":" ("img\wood.png", "C:a.png": "/" between folders) */
+enum { THEME_PATH_OK, THEME_PATH_OUTSIDE, THEME_PATH_SEPARATOR };
+int theme_path_check(const char *name);
+
+/* A font file of a theme's (path: where it is; name: as theme.ini names it), checked as the
+ * player uses it: a file of 1 byte to THEME_FONT_FILE_MAX with a table of characters it can read
+ * (TrueType or OpenType). 0 if it can be used, its characters in *cov unless cov is NULL (to
+ * font_cov_free); else -1, and in msg why. */
+struct font_cov;
+int theme_font_file(const char *path, const char *name, struct font_cov **cov, char *msg, size_t cap);
+/* An icon's file: a PNG of 1 byte to THEME_ICON_FILE_MAX. 0 and its size in *w, *h (from its
+ * header); else -1, and in msg why. */
+int theme_icon_file(const char *path, const char *name, int *w, int *h, char *msg, size_t cap);
+/* [theme] preview's file: a PNG of 1 byte to THEME_PREVIEW_FILE_MAX, THEME_PREVIEW_W x THEME_PREVIEW_H at most.
+ * 0 and its size in *w, *h; else -1, and in msg why (a warning: the theme list shows no preview of it). */
+#define THEME_PREVIEW_W 160
+#define THEME_PREVIEW_H 120
+#define THEME_PREVIEW_FILE_MAX (128 * 1024)
+int theme_preview_file(const char *path, const char *name, int *w, int *h, char *msg, size_t cap);
 
 /* Legibility rules: contrast measured after RGB565 quantization, text sizes, and
  * (for themes without their own font file) a vetted built-in family.

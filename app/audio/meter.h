@@ -29,4 +29,16 @@ int meter_bands(meter_t *m, uint64_t heard, uint8_t out[METER_BANDS]);
  * with the formula it comes from). */
 int meter_level(const meter_t *m, uint64_t power);
 
+/* The music's level too: each channel's loudness over each snapshot's span (its RMS), 0 (-40 dB or
+ * less, against a full-scale sine's) to 100 (0 dB), even in dB. What is measured: the bands, the
+ * level or both (METER_WANT_*; both until said): with the level alone, no FFT is made. Set by the
+ * thread that turns it on; the feeding thread reads it as it goes. */
+enum { METER_WANT_BANDS = 1, METER_WANT_LEVEL = 2 };
+#define METER_LEVEL_DB 40
+void meter_want(meter_t *m, int want);
+/* The level as it was at the output's frame `heard`: out[0] both channels' together, out[1] the
+ * left's, out[2] the right's (a mono song's: all three the same). 1, or 0 (nothing written) as
+ * meter_bands. */
+int meter_levels(meter_t *m, uint64_t heard, uint8_t out[3]);
+
 #endif

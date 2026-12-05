@@ -185,11 +185,11 @@ void show_initial(const level_t *l)
         S.letter = box(lv_layer_top(), 0, 0, 72, 72);
         S.letter_lbl = lv_label_create(S.letter);
         lv_obj_center(S.letter_lbl);
-        lv_obj_align(S.letter, LV_ALIGN_CENTER, 0, 10);
         styled = 0;
     }
     int restyle = styled != S.theme_gen + 1;
     if (restyle) {
+        lv_obj_align(S.letter, LV_ALIGN_CENTER, 0, AREA_DY - 4);   /* (the list's middle, a little higher: 10 px under the screen's) */
         popup_style(S.letter, S.letter_lbl, S.f->title);
         styled = S.theme_gen + 1;
     }
@@ -234,6 +234,7 @@ void marquee_calm(lv_obj_t *l)
 
 void marquee_set(int on)
 {
+    if (ui_covered()) on = 0;              /* (a screen over everything: what is under it rests) */
     for (int r = 0; r < SLOTS; r++)
         if (lv_label_get_long_mode(S.row_lbl[r]) != LV_LABEL_LONG_DOT) lv_label_set_long_mode(S.row_lbl[r], LV_LABEL_LONG_DOT);
     lay_marquee(&S.hdr_view, on && !S.hdr_off);   /* (hidden: Now Playing has the whole screen) */
@@ -242,8 +243,9 @@ void marquee_set(int on)
     lay_marquee(&S.foot_view, on && S.foot_on && !S.now_playing_view);   /* (the footer's, under a list) */
     /* (no row under a cover flow: they are another list's, covered: one scrolled on there unseen) */
     const level_t *top = &S.stack[S.depth - 1];
-    int slot = on && !S.now_playing_view && !flow_on(top) && !g_tiles.on && list_count(top) > 0 ? slot_under_pill() : -1;
+    int slot = on && !S.now_playing_view && !flow_on(top) && !g_tiles.on && !grid_shown() && list_count(top) > 0 ? slot_under_pill() : -1;
     tiles_marquee(on && !S.now_playing_view);   /* (Home's tiles: the selected one's name) */
+    grid_marquee(on && !S.now_playing_view);    /* (the albums' grid: the selected album's) */
     if (slot >= 0 && slot < SLOTS && !S.line_on[slot]) lv_label_set_long_mode(S.row_lbl[slot], LV_LABEL_LONG_SCROLL);
     for (int r = 0; r < SLOTS; r++)   /* album rows: title and artist as one line */
         if (S.line_on[r]) line_scroll(r, r == slot);

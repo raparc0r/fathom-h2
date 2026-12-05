@@ -232,7 +232,20 @@ void library_set_album_artists(library_t *lib, int on);
  * duration, count). */
 int  library_row(library_t *lib, lib_view_t view, int64_t id,
                  char *main, size_t main_cap, char *meta, size_t meta_cap);
+/* ...and where its title ends in main (*title_len), when the row's artist follows it
+ * there ("Title · Artist": a list of songs by several artists); 0 when none does */
+int  library_row_split(library_t *lib, lib_view_t view, int64_t id,
+                       char *main, size_t main_cap, char *meta, size_t meta_cap, size_t *title_len);
 int  library_track(library_t *lib, int64_t id, lib_track_t *t);
+/* What Now Playing may show of a song beyond lib_track_t: its album's artist, its
+ * genre and composer, as the lists name them ("" when it has none), and its
+ * file's size in bytes (0: not known). Asked once per song played, not per
+ * frame. 0, or -1 (no such song; out is then empty). */
+typedef struct {
+    char album_artist[256], genre[128], composer[256];
+    int64_t size;
+} lib_track_more_t;
+int  library_track_more(library_t *lib, int64_t id, lib_track_more_t *out);
 /* A path track `id` had before a scan found it moved or renamed (it keeps its
  * id): the k-th (from 0) into path; 0, or -1 when there is no k-th. */
 int  library_track_old_path(library_t *lib, int64_t id, int k, char *path, size_t cap);
@@ -416,11 +429,27 @@ int library_logo_rgb(const unsigned char *rgb, int w, int h, uint16_t *large, ui
  * encoded bytes held in memory (a podcast's cover). 0 if decoded. */
 int library_art_decode_file(const char *path, uint16_t *large, uint16_t *small);
 
-/* All tracks in shuffle form (ids in shuf_track_t.id). Caller frees *out. */
+/* All tracks in shuffle form (ids in shuf_track_t.id). Caller frees *out.
+ * An album's songs come in the album view's order (LIB_ALBUM_TRACKS: disc,
+ * track, path), each one's place there as its track (from 1), disc 0. */
 int library_shuffle_tracks(library_t *lib, shuf_track_t **out);
+/* The same in an array with room for *room songs at least, and for every
+ * song, made that size from the start (no copies of it as it grows); *room
+ * set to the room it has: for library_shuffle_in_order, which needs room for
+ * every song named. */
+int library_shuffle_tracks_room(library_t *lib, shuf_track_t **out, int *room);
+/* rows[0..na) (from library_shuffle_tracks; room for `room` >= n, na) put
+ * in the order of ids[0..n), in place: rows[i] the row of ids[i], a song
+ * named twice the same row twice, one not among them its id and an album
+ * and an artist of its own. No second copy of every song's row (1.6 MB more
+ * with 50,000 songs at Shuffle all's peak). n, or -1 (no memory: the rows
+ * as they were). */
+int library_shuffle_in_order(shuf_track_t *rows, int na, int room, const int64_t *ids, int n);
 /* The n tracks ids[] in shuffle form, out[i] for ids[i] (one that's gone: its
  * id and nothing else): for shuffling an album or a playlist without reading
- * every song of the library. Works are found among these songs. n, or -1. */
+ * every song of the library. Works are found among these songs; a song's
+ * track is its place among these songs of its album, in the album view's
+ * order (disc 0). n, or -1. */
 int library_shuffle_tracks_for(library_t *lib, const int64_t *ids, int n, shuf_track_t *out);
 /* The highest track id (about how many songs there are, at no cost: no count). 0: none. */
 int64_t library_top_track(library_t *lib);

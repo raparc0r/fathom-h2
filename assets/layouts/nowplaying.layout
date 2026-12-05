@@ -5,8 +5,9 @@
 ; this one, in its colours and with its [shape] switches. Copy it into your
 ; theme's folder to start from it (THEMES.md, "Layouts").
 ;
-; Now Playing is the 320 x 212 px under the header; x and y count from its
-; top left corner.
+; Now Playing is the area the header leaves: 320 x 212 px under Fathom's own
+; header; x and y count from its top left corner. Under a header taller than
+; 28 px (header.layout's [screen] height) Fathom uses nowplaying-short.layout.
 
 [layout]
 format = 1

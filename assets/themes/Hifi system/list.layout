@@ -1,8 +1,8 @@
 ; SPDX-License-Identifier: GPL-3.0-or-later
 ; Additional terms under GPLv3 section 7: see LICENSE.
 ; Hifi system's lists: on the receiver's black brushed aluminium, as Home is,
-; in the display's pale cyan; the selection the display lit inverse; what
-; plays in amber.
+; in the display's pale cyan; the selection a dim lit line with an amber light
+; at its left, its name bright and bold; what plays in amber.
 [layout]
 format = 1
 
@@ -22,12 +22,16 @@ value_color = text_muted
 value_color.current = signal
 icon_color = text_muted
 mark_color = signal
-selected_color = select_fg
+selected_color = select_bg
 
 [selection]
-style = pill
-bg = select_bg
+style = bar                 ; a line of the display lit dim, an amber light at its left (the owner's pick)
+bg = #1E2A33
 radius = 0
+edge = left
+edge_w = 3
+edge_color = signal
+bold = yes
 
 [box rule]
 x = 14

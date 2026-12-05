@@ -246,11 +246,10 @@ int batlog_load(const char *path, const batlog_t *live, int64_t mono_now, batrec
     int nf = read_file(path, &f);
     if (nf < 0) nf = 0;
     int extra = live ? live->n + 1 : 0;
-    batrec_t *r = malloc((size_t)(nf + extra + 1) * sizeof *r);
+    /* (the file's own list made longer, not copied: a full log is 512 KB) */
+    batrec_t *r = realloc(f, (size_t)(nf + extra + 1) * sizeof *r);
     if (!r) { free(f); *out = NULL; return -1; }
-    int n = 0;
-    for (int i = 0; i < nf; i++) r[n++] = f[i];
-    free(f);
+    int n = nf;
     if (live) {
         for (int i = 0; i < live->n; i++) r[n++] = live->buf[i];
         if (live->pct >= 0) {                         /* now */
@@ -402,10 +401,12 @@ void batlog_report(const batrec_t *r, int n, int days, batrep_t *rep)
             rep->gap[rep->ngaps++] = c >= BATREP_COLS ? BATREP_COLS - 1 : c;
         }
 
-    /* spans on battery, oldest first, into a list */
-    batspan_t *all = calloc((size_t)n + 1, sizeof *all);
+    /* spans on battery, oldest first, into a list (as long as there are spans,
+     * a few a day: one for each record, as it was, was some 6 MB for a full
+     * log, in the H2's few free while it plays) */
+    int ns = 0, cap = 16, open = 0, prev = r[0].pct;
+    batspan_t *all = malloc((size_t)cap * sizeof *all);
     if (!all) return;
-    int ns = 0, open = 0, prev = r[0].pct;
     batspan_t cur;
     double seg[BL_ACTS] = {0};
     if (!(r[0].flags & BL_CHARGING)) {
@@ -435,6 +436,11 @@ void batlog_report(const batrec_t *r, int n, int days, batrep_t *rep)
         if (gap) memset(seg, 0, sizeof seg);
         if (open && b_chg) {                          /* plugged in */
             cur.end = gap ? a->t : b->t, cur.pct_end = gap ? a->pct : b->pct;
+            if (ns + 1 == cap) {                      /* (room for the one going on now, below, too) */
+                batspan_t *more = realloc(all, (size_t)cap * 2 * sizeof *all);
+                if (!more) { free(all); return; }
+                all = more, cap *= 2;
+            }
             all[ns++] = cur;
             open = 0;
         } else if (!open && !b_chg) {                 /* unplugged */
@@ -483,7 +489,18 @@ void batlog_report(const batrec_t *r, int n, int days, batrep_t *rep)
     free(all);
 }
 
-/* ---------- an empty battery, before the player is up ---------- */
+/* ---------- an empty battery ---------- */
+
+int batlog_used_step(int *low, int pct, int on_power)
+{
+    if (on_power) {
+        *low = -1;
+        return 0;
+    }
+    int used = *low >= 0 && pct < *low ? *low - pct : 0;
+    if (*low < 0 || pct < *low) *low = pct;
+    return used;
+}
 
 int batlog_low_step(int *run, const char *status, const char *volt, long low_uv)
 {

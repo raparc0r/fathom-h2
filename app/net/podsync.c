@@ -70,6 +70,7 @@ static struct {
 
 static http_get_fn g_fetch_once = http_get;
 static http_download_fn g_download_once = http_download;
+static http_download_fn g_image_once = http_download_public;   /* (a show's picture: meant to stay public, http.h) */
 
 /* A name lookup or a connection fails now and then (a home router slow to
  * answer for a name it hasn't cached: "Try again"), and a download goes
@@ -156,7 +157,11 @@ static int bad_wait(const char *id, const char *key, int64_t now)
     return now >= g_bad[i].at && now - g_bad[i].at < wait;   /* (a clock set back: tried) */
 }
 void podsync_set_fetch(http_get_fn fn) { g_fetch_once = fn ? fn : http_get; }
-void podsync_set_download(http_download_fn fn) { g_download_once = fn ? fn : http_download; }
+void podsync_set_download(http_download_fn fn)
+{
+    g_download_once = fn ? fn : http_download;
+    g_image_once = fn ? fn : http_download_public;
+}
 const char *podsync_dir(void) { return P.dir; }
 
 static void failed(const char *what)
@@ -255,7 +260,7 @@ static int64_t cover_download(const char *url, const char *img, int *over)
     P.img_abort = P.stop || P.abort;                 /* (podsync_stop sets it too: a stalled download ends at once) */
     pthread_mutex_unlock(&P.mu);
     for (int i = 0; i < 3; i++) {
-        n = g_download_once(url, img, cover_progress, over, &P.img_abort);
+        n = g_image_once(url, img, cover_progress, over, &P.img_abort);
         if (n >= 0 || n == -3 || *over || i == 2 || wait_abortable(WAIT[i])) break;
     }
     return n;

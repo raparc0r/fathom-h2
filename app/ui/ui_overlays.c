@@ -7,11 +7,28 @@
 
 void toast_hide(lv_timer_t *t)
 {
-    (void)t;
+    /* put away by hand (t NULL): its timer goes too (left, it put away the next toast when it came:
+     * "Setting theme..." left one of a minute). From a timer not the toast's own: nothing. */
+    if (t && t != S.toast_timer) return;
+    if (!t && S.toast_timer) lv_timer_delete(S.toast_timer);
     if (S.toast) lv_obj_add_flag(S.toast, LV_OBJ_FLAG_HIDDEN);
     S.toast_timer = NULL;
     S.toast_held = 0;
     S.help_shown = 0;       /* (a help gone by itself: the next <Menu> shows one, it doesn't put this one away) */
+}
+
+/* The pop-ups up when a theme changes, in its fonts: the one before's own sizes ([popup] font) are
+ * freed next (ui_theme_applied), and "Setting theme..." is drawn again over the new theme. A toast
+ * keeps its size of text (a help's is sub) and is measured again for the new font: wrapped in the
+ * old one's room, its lines were cut or ran past the pop-up */
+static const lv_font_t *popup_font(const lv_font_t *own);
+static void toast_lay(const char *text, const lv_font_t *font);
+/* (the toast's size of text: the theme's body, or sub, a help's: between the rows and the meta) */
+static int g_toast_sub;
+void popups_restyle(void)
+{
+    if (S.toast) toast_lay(lv_label_get_text(S.toast_lbl), g_toast_sub ? S.f->sub : S.f->body);
+    if (S.lvl) popup_style(S.lvl, S.lvl_lbl, popup_font(S.f->meta));
 }
 
 const char *ui_test_toast(void)
@@ -35,8 +52,10 @@ lv_obj_t *overlay_new(void)
 
 void overlay_close(lv_obj_t **ov)
 {
-    if (*ov) lv_obj_delete(*ov);
+    if (!*ov) return;
+    lv_obj_delete(*ov);
     *ov = NULL;
+    ui_cover_changed();                    /* (what is under it moves again) */
 }
 
 static lv_obj_t *overlay_column(lv_obj_t *ov)
@@ -104,13 +123,13 @@ static const lv_font_t *popup_font(const lv_font_t *own)
     return f ? f : own;
 }
 
-/* ...and where it goes: [popup] place */
+/* ...and where it goes: [popup] place, in the area beside the header (the lists') */
 static void popup_place(lv_obj_t *o)
 {
     int pl = T()->popup.place;
-    if (pl == THEME_POPUP_MIDDLE) lv_obj_align(o, LV_ALIGN_CENTER, 0, HEADER_H / 2);
-    else if (pl == THEME_POPUP_TOP) lv_obj_align(o, LV_ALIGN_TOP_MID, 0, HEADER_H + 8);
-    else lv_obj_align(o, LV_ALIGN_BOTTOM_MID, 0, -16);
+    if (pl == THEME_POPUP_MIDDLE) lv_obj_align(o, LV_ALIGN_CENTER, 0, AREA_DY);
+    else if (pl == THEME_POPUP_TOP) lv_obj_align(o, LV_ALIGN_TOP_MID, 0, AREA_Y + 8);
+    else lv_obj_align(o, LV_ALIGN_BOTTOM_MID, 0, AREA_Y + AREA_H - UI_H - 16);
 }
 
 void popup_arm(lv_timer_t **timer, lv_timer_cb_t hide, uint32_t ms)
@@ -179,6 +198,7 @@ static void update_overlay(void)
         /* a centred column (a title or text that wraps, translated or in a
          * wide font, pushes the rest down), the hint at the foot */
         S.upd_ov = overlay_new();
+        ui_cover_changed();                    /* (what is under it stops) */
         lv_obj_t *col = overlay_column(S.upd_ov);
         S.upd_title = text_block(col, S.f->title, t->text, UI_W - 32);
         S.upd_bar = lv_bar_create(col);
@@ -335,8 +355,8 @@ static void scan_overlay_update(void)
         S.scan_t0 = now;
         S.scan_left_at = 0;
         static const char *const SCAN_STEP[] = {"Looking for music", "Reading songs", "Sorting albums and artists", "Finding covers"};
-        lv_label_set_text(S.scan_step, tr(SCAN_STEP[p.step >= 0 && p.step <= UI_SCAN_COVERS ? p.step : 0]));
-        lv_label_set_text(S.scan_left, "");
+        set_text(S.scan_step, tr(SCAN_STEP[p.step >= 0 && p.step <= UI_SCAN_COVERS ? p.step : 0]));
+        set_text(S.scan_left, "");
     }
     char a[16], b[16], t[64] = "";
     snprintf(a, sizeof a, "%d", p.done);
@@ -348,16 +368,16 @@ static void scan_overlay_update(void)
     else if (p.step == UI_SCAN_ALBUMS && p.total < 0) snprintf(t, sizeof t, "%s%s", tr("Working"), &"..."[2 - p.done % 3]);
     /* the folder being listed: how many so far (then, for files it looks up one by one, how many of those) */
     else if (p.step == UI_SCAN_LOOKING && p.done > 0) tr_fill(t, sizeof t, p.total < 0 ? "%s songs checked" : "%s songs found", a, NULL);
-    lv_label_set_text(S.scan_count, t);
+    set_text(S.scan_count, t);
     /* about how long this step has left, once it can tell (10 s in, 2 % done) */
     uint32_t el = now - S.scan_t0;
-    if (!counted || p.done <= 0 || el < 10000 || p.done * 50 < p.total) lv_label_set_text(S.scan_left, "");
+    if (!counted || p.done <= 0 || el < 10000 || p.done * 50 < p.total) set_text(S.scan_left, "");
     else if (!S.scan_left_at || now - S.scan_left_at >= 2000) {   /* (steadier: every 2 s) */
         S.scan_left_at = now;
         ui_left_words((uint32_t)((uint64_t)el * (uint32_t)(p.total - p.done) / (uint32_t)p.done / 1000), t, sizeof t);
-        lv_label_set_text(S.scan_left, t);
+        set_text(S.scan_left, t);
     }
-    lv_label_set_text(S.scan_file, p.step == UI_SCAN_SONGS ? p.file : "");
+    set_text(S.scan_file, p.step == UI_SCAN_SONGS ? p.file : "");
 }
 
 static void scan_overlay_tick(lv_timer_t *t)
@@ -373,14 +393,15 @@ void ui_show_scan(void)
     if (S.scan_ov) { scan_overlay_update(); return; }
     const theme_t *t = T();
     S.scan_ov = overlay_new();
+    ui_cover_changed();                    /* (what is under it stops) */
     /* as the first scan's screen */
     lv_obj_t *col = ui_scan_column(S.scan_ov);
     lv_label_set_text(ui_scan_label(col, S.f->title, t->text, 1), tr("Reading your library"));
     S.scan_step = ui_scan_label(col, S.f->body, t->text, 0);
     S.scan_count = ui_scan_label(col, S.f->body, t->signal, 0);
-    S.scan_left = ui_scan_label(col, S.f->meta, t->text_muted, 0);
-    S.scan_file = ui_scan_label(col, S.f->meta, t->text_muted, 0);
-    lv_obj_t *hint = ui_scan_note(S.scan_ov, S.f->meta, t->text_muted);
+    S.scan_left = ui_scan_label(col, S.f->sub, t->text_muted, 0);
+    S.scan_file = ui_scan_label(col, S.f->sub, t->text_muted, 0);
+    lv_obj_t *hint = ui_scan_note(S.scan_ov, S.f->sub, t->text_muted);
     lv_label_set_text(hint, tr("<Back> hides this"));   /* (and says the scan carries on) */
     ui_scan_fit(col, hint);
     lv_obj_move_background(S.scan_ov);             /* toasts and the volume bar stay over it */
@@ -453,6 +474,7 @@ void points_open(int welcome)
     whats_new_close();
     const theme_t *t = T();
     S.wn_ov = overlay_new();
+    ui_cover_changed();                    /* (what is under it stops) */
     lv_obj_t *col = box(S.wn_ov, 0, 0, UI_W, UI_H);
     lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_hor(col, 16, 0);
@@ -596,6 +618,7 @@ static void uninstall_overlay(void)
     uni_ov_pending = pending;
     const theme_t *t = T();
     S.uni_ov = overlay_new();
+    ui_cover_changed();                    /* (what is under it stops) */
     lv_obj_t *col = overlay_column(S.uni_ov);
     lv_obj_t *title = text_block(col, S.f->title, t->text, UI_W - 32);
     lv_label_set_text(title, tr(pending ? "Ready to uninstall" : "No update file"));
@@ -837,13 +860,10 @@ void ui_set_radio_art(const uint16_t *px)
     if (S.now_playing_view && S.now.radio) render(R_CONTENT);
 }
 
-void toast_show(const char *text, int ms, const lv_font_t *font)
+/* The toast with its text (translated already) in font, in the theme's look and place: its room
+ * measured for that font */
+static void toast_lay(const char *text, const lv_font_t *font)
 {
-    text = tr(text);
-    if (!S.toast) {
-        S.toast = box(lv_layer_top(), 0, 0, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-        S.toast_lbl = lv_label_create(S.toast);
-    }
     int pad = T()->popup.pad;                     /* (at the sides; above and below, 4/7 of it: 14 and 8) */
     lv_obj_set_style_pad_hor(S.toast, pad, 0);
     lv_obj_set_style_pad_ver(S.toast, pad * 4 / 7, 0);
@@ -858,12 +878,23 @@ void toast_show(const char *text, int ms, const lv_font_t *font)
     lv_label_set_long_mode(S.toast_lbl, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_align(S.toast_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_width(S.toast_lbl, sz.x > maxw ? maxw : LV_SIZE_CONTENT);
-    lv_label_set_text(S.toast_lbl, text);
+    if (text != lv_label_get_text(S.toast_lbl)) lv_label_set_text(S.toast_lbl, text);
+    popup_place(S.toast);
+}
+
+void toast_show(const char *text, int ms, const lv_font_t *font)
+{
+    text = tr(text);
+    if (!S.toast) {
+        S.toast = box(lv_layer_top(), 0, 0, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+        S.toast_lbl = lv_label_create(S.toast);
+    }
+    g_toast_sub = font == S.f->sub;
+    toast_lay(text, font);
     lv_obj_remove_flag(S.toast, LV_OBJ_FLAG_HIDDEN);
     /* (over the update's screen, which is on the same layer and made after it:
      * "Charge the player to 15 %" at Install was drawn underneath) */
     if (S.upd_ov) lv_obj_move_foreground(S.toast);
-    popup_place(S.toast);
     /* ms 0: held until <Back> (key_do), for what takes a while to read */
     S.toast_held = ms <= 0;
     if (S.toast_held) {
@@ -906,19 +937,24 @@ void ui_level(const char *text, int value, int max, const char *value_text)
     else lv_label_set_text_fmt(S.lvl_lbl, "%s  %d / %d", tr(text), value, max);
     lv_obj_remove_flag(S.lvl, LV_OBJ_FLAG_HIDDEN);
     popup_place(S.lvl);
-    if (S.toast) lv_obj_add_flag(S.toast, LV_OBJ_FLAG_HIDDEN);   /* one overlay at a time */
-    S.help_shown = 0;   /* (a help it hid: the next Menu isn't "put it away") */
+    /* one overlay at a time: the toast put away, with its timer and its hold (only hidden, one
+     * held until <Back> took the next <Back> for itself, with nothing on the screen to put away;
+     * a help it hid: the next Menu isn't "put it away") */
+    if (S.toast && !lv_obj_has_flag(S.toast, LV_OBJ_FLAG_HIDDEN)) toast_hide(NULL);
+    S.help_shown = 0;
     popup_arm(&S.lvl_timer, level_hide, 1200);
 }
 
-void ui_volume(int value, int max, const char *text, int shown)
+void ui_volume(int value, int max, int cdb, const char *text, int shown)
 {
-    int same = value == S.vol_value && max == S.vol_max;
+    int same = value == S.vol_value && max == S.vol_max && cdb == S.vol_cdb;
+    S.vol_cdb = value < 0 ? UI_VOLUME_NO_DB : cdb;
     S.vol_value = value < 0 || max <= 0 ? -1 : value > max ? max : value;
     S.vol_max = max;
     if (!same) {                              /* (a {volume}, a knob turned, a bar) */
         if (S.header) render_header_status();
         if (S.now_playing_view) render_np();
+        else foot_refresh();                  /* (under a list: it lagged until the next second) */
     }
     /* turned by the user: Fathom's pop-up says so, but not over a Now Playing that
      * shows the volume itself ([screen] volume = layout) */

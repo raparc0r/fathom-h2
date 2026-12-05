@@ -29,7 +29,9 @@
 #include "net/podcast.h"
 
 /* Fetching and downloading: http_get and http_download unless replaced (the
- * simulator and the tests read saved files). Same contracts as those. */
+ * simulator and the tests read saved files). Same contracts as those. (A
+ * show's picture: http_download_public, no https sent on to plain http; a
+ * download set here is used for it too.) */
 void podsync_set_fetch(http_get_fn fn);
 void podsync_set_download(http_download_fn fn);
 /* The waits before a second and a third try (2 s and 5 s; the tests': 0). */

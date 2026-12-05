@@ -132,6 +132,23 @@ int main(void)
     /* peak of a full-scale sine */
     measure(48000, 1000, 0, 2, 1, &peak);
     CHECK(fabs(peak - 1.0) < 0.001);
+    /* the loudest there can be, at every rate up to 384 kHz: a full-scale
+     * square wave (the K-weighting lifts its treble) reads the same at each,
+     * where at 352.8 and 384 kHz its sums overflowed and it read as silence */
+    static const unsigned hi[] = {44100, 192000, 352800, 384000};
+    double sq[4];
+    for (int i = 0; i < 4; i++) {
+        loudness_t *s = loudness_new(hi[i], 2);
+        int32_t b[2 * 1000];
+        for (unsigned k = 0; k < hi[i] * 2 / 1000; k++) {
+            for (int j = 0; j < 1000; j++) b[2 * j] = b[2 * j + 1] = j & 1 ? INT32_MIN : INT32_MAX;
+            loudness_add(s, b, 1000);
+        }
+        sq[i] = loudness_lufs(s);
+        printf("%6u Hz: a full-scale square wave: %.2f LUFS\n", hi[i], sq[i]);
+        CHECKF(isfinite(sq[i]) && fabs(sq[i] - sq[0]) < 0.1, "%u Hz: %.2f LUFS, %.2f at 44.1 kHz", hi[i], sq[i], sq[0]);
+        loudness_free(s);
+    }
     /* silence: no loudness */
     CHECK(isinf(measure(48000, 1000, -200, 5, 1, NULL)));
     /* the relative gate: 10 s at -23 then 10 s at -60 (gated away) reads about -23 */

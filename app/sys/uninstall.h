@@ -58,6 +58,16 @@ int uninstall_pending(const char *card);
  * cancelled instead: the file and the names put back. 1 if either. */
 int uninstall_forget_stale(const char *card);
 
+/* Before an update puts Fathom's installer at the card's top as update.upt
+ * (incoming: the update's own, about to replace it; nothing is done if it
+ * isn't there): an update.upt there that isn't Fathom's installer (HiBy's,
+ * put there by hand or made ready by Uninstall, or any other file) is set
+ * aside as update-hiby.upt, or update-hiby-2.upt ... update-hiby-99.upt if
+ * that's taken, never over a file. Still a .upt at the card's top: Uninstall
+ * finds it there again. 0 nothing to set aside, 1 set aside (kept: its new
+ * name), -1 it couldn't be (left as it was). */
+int uninstall_keep_update(const char *card, const char *incoming, char *kept, size_t cap);
+
 /* The space it needs on the card, in MB (the file's size and the spare), and
  * 0 if there's that much, else UNI_NO_SPACE. */
 uni_err_t uninstall_space(const char *card, uint64_t file_size, int *need_mb);

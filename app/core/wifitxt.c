@@ -14,6 +14,15 @@ static const char *trim(const char *s, size_t *n)
     return s;
 }
 
+int wifitxt_pass_ok(const char *p, size_t n)
+{
+    if (n >= 8 && n <= 63) return 1;
+    if (n != 64) return 0;
+    for (size_t i = 0; i < n; i++)
+        if (!isxdigit((unsigned char)p[i])) return 0;
+    return 2;
+}
+
 int wifitxt_parse(const char *text, size_t n, wifitxt_net_t *out, int max, int *bad)
 {
     int k = 0, have = 0, b = 0;   /* have: out[k] has its name, waiting for a password */
@@ -41,7 +50,7 @@ int wifitxt_parse(const char *text, size_t n, wifitxt_net_t *out, int max, int *
             have = 1;
         } else if (kl == 8 && !strncasecmp(key, "password", 8)) {
             if (!have) { b++; continue; }
-            if (vl && (vl < 8 || vl > 63)) { b++; have = 0; continue; }   /* (that network dropped, not open) */
+            if (vl && !wifitxt_pass_ok(val, vl)) { b++; have = 0; continue; }   /* (that network dropped, not open) */
             memcpy(out[k].pass, val, vl);
             out[k].pass[vl] = '\0';
             k++;

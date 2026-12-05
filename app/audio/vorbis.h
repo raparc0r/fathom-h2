@@ -20,6 +20,24 @@ int vorbis_sniff(const unsigned char *head, size_t n);
 /* The same, for a file. */
 int vorbis_file_is_vorbis(const char *path);
 
+/* A file whose comment header (its tags, and any pictures in them: a 3 MB
+ * cover is a 4 MB comment) is very big takes about four times that to open,
+ * all of it read and kept: a 4 MB one took the H2 from 10 MB free to the
+ * edge of being stopped for memory. Always built.
+ * vorbis_comment_bytes: the size of a file's comment header, from its Ogg
+ * pages' sizes alone (nothing of it read), counted no further than `enough`
+ * (it's at least that, then); -1 if the pages don't say.
+ * vorbis_too_big: whether one of that size is better not opened with
+ * avail_kb of memory available (0 or less: not known, never). Under 1 MB
+ * never (ordinary covers, whatever the memory).
+ * vorbis_too_big_now: the same for a file, with the memory there is now
+ * (/proc/meminfo's MemAvailable; vorbis_test_mem_kb for the tests: -1 is
+ * that again). */
+int64_t vorbis_comment_bytes(const char *path, int64_t enough);
+int vorbis_too_big(int64_t comment_bytes, long avail_kb);
+int vorbis_too_big_now(const char *path);
+void vorbis_test_mem_kb(long kb);
+
 typedef struct vorbis_file vorbis_file_t;
 
 /* NULL if it can't be opened, isn't Vorbis, isn't mono or stereo, or no

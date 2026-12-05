@@ -13,6 +13,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <mpg123.h>
+
 #include "audio/decoder.h"
 #include "test_util.h"
 
@@ -99,6 +101,93 @@ static long decode(const char *path, uint64_t from, audio_format_t *fmt, uint64_
     return n < 0 ? -1 : total;
 }
 
+/* Frames with no Info frame: `pattern` says each one's channels ('s' stereo,
+ * 'm' mono); their side info and data are `noise`'s (bytes from a seed, so
+ * that they decode to something other than silence), or zeros. */
+static int write_frames(const char *path, const char *pattern, unsigned noise)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    uint32_t r = noise;
+    for (const char *p = pattern; *p; p++) {
+        unsigned char fr[FRAME_BYTES] = {0xFF, 0xFB, 0x90, *p == 'm' ? 0xC0 : 0x00};
+        for (int i = 4; i < FRAME_BYTES && noise; i++) {
+            r ^= r << 13; r ^= r >> 17; r ^= r << 5;
+            fr[i] = (unsigned char)(r >> 24);
+        }
+        fwrite(fr, 1, sizeof fr, f);
+    }
+    return fclose(f);
+}
+
+/* What mpg123 itself makes of a mono file, at the encoding the decoder takes
+ * (32 bits if this mpg123 has it): left-justified, into out; frames, or -1 */
+static long mpg123_mono(const char *path, int32_t *out, long cap)
+{
+    mpg123_handle *mh = mpg123_new(NULL, NULL);
+    if (!mh) return -1;
+    mpg123_param(mh, MPG123_ADD_FLAGS, MPG123_QUIET | MPG123_GAPLESS, 0);
+    mpg123_param(mh, MPG123_RESYNC_LIMIT, -1, 0);
+    mpg123_format_none(mh);
+    int enc = mpg123_format(mh, 44100, MPG123_MONO, MPG123_ENC_SIGNED_32) == MPG123_OK ? MPG123_ENC_SIGNED_32
+            : (mpg123_format(mh, 44100, MPG123_MONO, MPG123_ENC_SIGNED_16), MPG123_ENC_SIGNED_16);
+    long got = 0;
+    if (mpg123_open(mh, path) == MPG123_OK) {
+        unsigned char b[4096 * 4];
+        size_t done;
+        int r;
+        while ((r = mpg123_read(mh, b, sizeof b, &done)) == MPG123_OK || r == MPG123_NEW_FORMAT || done) {
+            for (size_t i = 0; enc == MPG123_ENC_SIGNED_32 && i + 4 <= done && got < cap; i += 4) memcpy(&out[got++], b + i, 4);
+            for (size_t i = 0; enc == MPG123_ENC_SIGNED_16 && i + 2 <= done && got < cap; i += 2) {
+                int16_t s;
+                memcpy(&s, b + i, 2);
+                out[got++] = (int32_t)((uint32_t)(uint16_t)s << 16);
+            }
+            if (r == MPG123_DONE) break;
+        }
+        mpg123_close(mh);
+    } else {
+        got = -1;
+    }
+    mpg123_delete(mh);
+    return got;
+}
+
+/* A file that changes between stereo and mono on the way (stitched together:
+ * a podcast's ads, a show's music and talk) plays to its end; a mono file
+ * gives both sides the same samples mpg123 decodes */
+static void mono_and_stereo(const char *dir)
+{
+    char path[300];
+    snprintf(path, sizeof path, "%s/mixed.mp3", dir);
+    static const char *const kinds[] = {"ssssssssssmmmmmmmmmm", "mmmmmmmmmmssssssssss", "sssssmmmmmsssssmmmmm"};
+    for (int k = 0; k < 3; k++) {
+        CHECK(write_frames(path, kinds[k], 0) == 0);
+        audio_format_t f;
+        long n = decode(path, 0, &f, NULL);
+        CHECKF(n == (long)strlen(kinds[k]) * SPF && f.channels == 2, "%s: %ld frames of %ld, %u channels", kinds[k], n,
+               (long)strlen(kinds[k]) * SPF, f.channels);
+    }
+
+    CHECK(write_frames(path, "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmm", 12345) == 0);
+    static int32_t want[30 * SPF], got[30 * SPF * 2];
+    long nw = mpg123_mono(path, want, 30 * SPF);
+    audio_format_t f;
+    decoder_t *d = decoder_open(path, &f);
+    CHECK(d && f.channels == 2);
+    long ng = 0, r;
+    while (d && ng < 30 * SPF && (r = decoder_read(d, got + ng * 2, 30 * SPF - ng)) > 0) ng += r;
+    decoder_close(d);
+    long same = 0, loud = 0;
+    for (long i = 0; i < ng && i < nw; i++) {
+        same += got[2 * i] == want[i] && got[2 * i + 1] == want[i];
+        loud += want[i] != 0;
+    }
+    CHECKF(nw > 0 && ng == nw && same == nw && loud > nw / 4, "mono: %ld frames (mpg123 %ld), %ld the same, %ld not silent",
+           ng, nw, same, loud);
+    unlink(path);
+}
+
 int main(void)
 {
     char dir[200], bare[300], tagged[300];
@@ -133,6 +222,8 @@ int main(void)
     CHECK(write_mp3(tagged, 3 * 1024 * 1024, frames, delay, padding) == 0);
     nt = decode(tagged, 0, &ft, &st);
     CHECK(nt == want && (long)ft.total_frames == want);
+
+    mono_and_stereo(dir);
 
     unlink(bare);
     unlink(tagged);

@@ -29,8 +29,8 @@ int streamlist_first(const char *text, size_t n, const char *base, char *out, si
 /* An HLS playlist (STREAMLIST_HLS above), for FFmpeg's hls demuxer. A master
  * playlist (#EXT-X-STREAM-INF) gives the one media playlist to play in out
  * (STREAMLIST_FOUND), so FFmpeg fetches only that one: of the audio-only
- * variants, the lowest bandwidth that's still good (about 96 kb/s and up),
- * else the highest; failing those an audio rendition (#EXT-X-MEDIA,
+ * variants, the highest bandwidth (the best sound); failing those an audio
+ * rendition (#EXT-X-MEDIA,
  * TYPE=AUDIO, the default one), then the cheapest variant with video. Codecs
  * the H2 doesn't decode (AC-3, E-AC-3) are passed over. A media playlist
  * (segments) gives STREAMLIST_HLS: it's played as it is. */

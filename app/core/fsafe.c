@@ -59,10 +59,16 @@ int file_commit(FILE *f, int ok, const char *tmp, const char *path)
     return 0;
 }
 
+int file_tmp_name(char *out, size_t cap, const char *path)
+{
+    int n = snprintf(out, cap, "%s.tmp", path);
+    return n < 0 || (size_t)n >= cap ? -1 : 0;
+}
+
 int file_write_whole(const char *path, const void *a, size_t an, const void *b, size_t bn)
 {
     char tmp[1100];
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    if (file_tmp_name(tmp, sizeof tmp, path)) return -1;
     FILE *f = fopen(tmp, "wbe");
     if (!f) return -1;
     int ok = (!an || fwrite(a, 1, an, f) == an) && (!b || !bn || fwrite(b, 1, bn, f) == bn);

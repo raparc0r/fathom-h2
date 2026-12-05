@@ -58,6 +58,10 @@ void flow_free(void)
     g_flow = NULL;
 }
 
+static int g_flow_paints;                     /* (tests: how many times the picture was drawn) */
+int ui_test_flow_paints(void) { return g_flow_paints; }
+void ui_test_cover_changed(int64_t album) { cover_changed(album); }
+
 int ui_test_flow_cover(int64_t album)
 {
     for (int k = 0; g_flow && k < FLOW_HELD; k++)
@@ -137,6 +141,7 @@ static void flow_paint(const level_t *l, int budget)
     int shift = S.flow_shift;
     if (t->motion_stepped) shift = shift / 64 * 64;         /* (a pixel theme's moves are steps) */
     flow_draw(g_flow->px, cov, shift, rgb565_of(t->bg), rgb565_of(t->surface), t->corner == THEME_CORNER_ROUND);
+    g_flow_paints++;
     lv_image_cache_drop(&S.flow_dsc);
     lv_obj_invalidate(S.flow_img);
     if (g_flow->timed) {

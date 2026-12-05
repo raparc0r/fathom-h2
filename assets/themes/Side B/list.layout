@@ -15,6 +15,9 @@ image = paper.png
 rows = 7
 gap = 0
 margin = 38
+margin_right = 6            ; (the right side needs no margin: names run on to it; the owner's pick)
+text_right = 10             ; (a selected row's value or arrow ends inside the highlighter's stroke, which stops
+                            ;   ~20 px short of the edge: on Side B's dark paper it was lost past it)
 top = 4
 font = body
 value_font = value
@@ -31,6 +34,7 @@ style = bar
 bg = select_bg
 radius = 0
 image = highlight.png
+bold = yes                  ; the highlighted name in Atkinson's heavier cut (the owner's pick)
 
 [box rule]
 x = 0

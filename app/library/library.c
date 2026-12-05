@@ -383,6 +383,24 @@ static void migrate(library_t *lib, int version)
             " (SELECT title FROM albums WHERE COALESCE(title,'')<>'' GROUP BY title COLLATE NOCASE HAVING COUNT(*)>1));"
             "DELETE FROM meta WHERE key='scan_sig'",
             NULL, NULL, NULL);
+    /* 15: MP3s read again, once: their tags are read better now (ReplayGain and the compilation
+     * flag from TXXX frames in UTF-16, Mp3tag's and Picard's; compressed or encrypted frames
+     * skipped, not read as text; long names cut at a character's start), which reached only files
+     * that changed. Each MP3 is taken as changed (its date 0: read whole, as a changed file is, its
+     * plays, favourite and measured levelling kept) and as read before composers (tags_v 0: the
+     * next start reads them in the background, library_needs_tags); an MP3 a .cue splits too (its
+     * row in cues). Not the other formats: the tags of 50,000 songs are minutes of reading.
+     * And a gain tagged past ±24 dB (RG_GAIN_MAX, tags.h), kept from before, dropped as a scan
+     * drops it now: the song's own measured instead (rg_state 0), the album's from its songs. */
+    if (version < 15)
+        sqlite3_exec(lib->db,
+            "UPDATE tracks SET mtime=0, tags_v=0 WHERE cue=0 AND path LIKE '%.mp3';"
+            "UPDATE cues SET mtime=0 WHERE kind=1 AND path LIKE '%.mp3';"
+            "DELETE FROM meta WHERE key='scan_sig';"
+            "UPDATE tracks SET rg_state=0, rg_track=NULL, rg_track_peak=NULL"
+            " WHERE rg_state=1 AND NOT rg_track BETWEEN -24 AND 24;"
+            "UPDATE tracks SET rg_album=NULL, rg_album_peak=NULL WHERE NOT rg_album BETWEEN -24 AND 24",
+            NULL, NULL, NULL);
     sqlite3_exec(lib->db, "PRAGMA user_version=" LIB_STR(LIB_SCHEMA_V), NULL, NULL, NULL);
 }
 
@@ -1686,9 +1704,7 @@ static void rebuild_composers(sqlite3 *db, int counts_only)
 /* A track's keys, as browsing groups it: its artist (the shuffle's spread),
  * its album artist (browsing) and its album (whose key starts with the album
  * artist's: every track of an album has the album's artist). */
-typedef struct { char akey[600], aakey[600], albkey[1200]; const char *aa_name; int various; } tkeys_t;
-
-static void track_keys(const char *artist, const char *aa, const char *album, tkeys_t *k)
+void track_keys(const char *artist, const char *aa, const char *album, tkeys_t *k)
 {
     if (!artist) artist = "";
     if (!aa) aa = "";

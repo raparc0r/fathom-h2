@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Additional terms under GPLv3 section 7: see LICENSE.
-"""The pictures of Fathom's two cassette themes, Side A and its dark side, Side B
-(assets/themes/Side A, assets/themes/Side B): an old portable cassette player,
+"""The pictures of Fathom's cassette theme, Side B (assets/themes/Side B): an old
+portable cassette player,
 drawn here so they are nobody else's work and can be drawn again.
 
-    python3 tools/themes/cassette_art.py            both themes
-    python3 tools/themes/cassette_art.py "Side B"   one
+    python3 tools/themes/cassette_art.py
 
 Python alone (png.py).
 """
@@ -45,25 +44,9 @@ def mix(a, b, t):
     return tuple(clamp(a[i] * (1 - t) + b[i] * t) for i in range(3))
 
 
-# The two cassettes' colours. Side A: worn putty plastic, a cream label in dark
-# ink, a yellow highlighter. Side B, its dark side: worn black plastic, a dark
-# label in light ink, an amber highlighter. Every picture is drawn from these.
+# The cassette's colours. Side B: worn black plastic, a dark label in light ink,
+# an amber highlighter. Every picture is drawn from these.
 PALETTES = {
-    "Side A": dict(
-        PUTTY=(201, 188, 158),     # the player's worn plastic
-        SMOKE=(50, 44, 40),        # the door's smoked recess
-        SHELL=(62, 55, 50),        # the cassette's shell
-        LABEL=(241, 231, 207),     # the label's paper
-        RULE=(214, 200, 174), ORANGE=(214, 128, 46), RED=(178, 70, 46),
-        WINDOW=(30, 27, 25), PACK=(86, 58, 40), HUB=(234, 228, 214),
-        PAPER=(239, 229, 204),     # the insert's paper
-        KEYFACE=(226, 220, 206), KEYEDGE=(150, 142, 128), INK=(56, 50, 44),
-        RECESS_LIT=18, SCREW=(128, 120, 110), SCREW_SLOT=(60, 55, 50),
-        COUNTER=(38, 33, 30), COUNTER_RIM=(-60, 22), SLOT=(60, 54, 48), SLOT_RIM=-70,
-        KEY_DOWN=30, KEY_DOWN_TOP=-40, KEY_LIT=(168, 52, 34),
-        HUB_SPOKE=(150, 142, 130), HUB_RIM=(190, 182, 168), BAND_LINE=-36,
-        MARGIN=(206, 96, 84), HEART=(178, 48, 34),
-        HIGHLIGHTER=(246, 222, 58), HL_INK=(0.62, 0.10, 0.05), HL_STREAK=0.12),
     "Side B": dict(
         PUTTY=(46, 43, 40),        # the player's worn black plastic
         SMOKE=(20, 18, 17),
@@ -78,9 +61,10 @@ PALETTES = {
         KEY_DOWN=22, KEY_DOWN_TOP=-28, KEY_LIT=(238, 104, 72),
         HUB_SPOKE=(122, 116, 106), HUB_RIM=(160, 153, 140), BAND_LINE=-26,
         MARGIN=(150, 64, 52), HEART=(226, 86, 64),
-        HIGHLIGHTER=(232, 178, 66), HL_INK=(0.86, 0.06, 0.03), HL_STREAK=0.07),
+        HIGHLIGHTER=(232, 178, 66), HL_INK=(0.86, 0.06, 0.03), HL_STREAK=0.07,
+        PAUSED_DOWN=("pause",)),           # paused: PAUSE alone down (the owner, 2026-12-03)
 }
-globals().update(PALETTES["Side A"])
+globals().update(PALETTES["Side B"])
 
 
 def putty(x, y):
@@ -266,7 +250,7 @@ def key_pixel(x, y, down):
 
 def make_keys():
     for fname, down in (("keys.png", ()), ("keys-play.png", ("play",)),
-                        ("keys-pause.png", ("play", "pause"))):
+                        ("keys-pause.png", PAUSED_DOWN)):
         px = [key_pixel(KX + x, KY + y, down) for y in range(KH) for x in range(KW)]
         png.write(os.path.join(OUT, fname), KW, KH, px)
     # REW and FF pressed down while Prev or Next is held: that key alone, laid over

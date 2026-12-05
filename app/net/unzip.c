@@ -124,7 +124,7 @@ int zip_extract(zip_t *z, const zip_entry_t *e, zip_sink_fn sink, void *ctx, con
         z_stream s;
         memset(&s, 0, sizeof s);
         if (inflateInit2(&s, -MAX_WBITS) != Z_OK) goto done;   /* raw deflate, as zip has it */
-        int r = Z_OK;
+        int r = Z_OK, refused = 0;
         while (r != Z_STREAM_END) {
             if (abort && *abort) break;
             if (s.avail_in == 0) {
@@ -144,11 +144,13 @@ int zip_extract(zip_t *z, const zip_entry_t *e, zip_sink_fn sink, void *ctx, con
                 produced += k;
                 if (produced > e->usize) break;                 /* more than it says */
                 crc = crc32(crc, out, (uInt)k);
-                if (sink(out, k, ctx)) break;
+                if (sink(out, k, ctx)) { refused = 1; break; }
             }
         }
         inflateEnd(&s);
-        ok = r == Z_STREAM_END;
+        /* (the sink stopping at the stream's last piece is a stop as any
+         * other: the entry wasn't all taken) */
+        ok = r == Z_STREAM_END && !refused;
     }
 done:
     /* What was read leaves the page cache: 16 MB of zip would otherwise push

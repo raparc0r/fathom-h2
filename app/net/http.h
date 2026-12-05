@@ -71,6 +71,24 @@ int64_t http_download_cap(const char *url, const char *path, uint64_t most, http
  * server gave (0 or less: none), most the cap (0: none). Apart for the tests. */
 int http_over_cap(uint64_t done, int64_t total, uint64_t most);
 
+/* http_get and http_download for what's meant to stay public: the pictures
+ * the cover finder looks for and fetches (its searches too), stations' icons
+ * (radioicon.c: the sites' pages too) and podcasts' pictures. An https
+ * address that the server sends on to a plain http one is refused, as one
+ * the server says isn't there (-3): what's asked for over https isn't taken
+ * from where anyone on the way could change it. Home-network addresses are
+ * allowed, as for the rest. (FFmpeg follows the redirects by itself: where
+ * they ended is what's looked at, before anything is read; one through plain
+ * http and back to https isn't seen.) Radio streams, feeds, episodes and
+ * updates keep http_get and http_download. */
+long http_get_public(const char *url, char *buf, size_t cap, const volatile int *abort);
+int64_t http_download_public(const char *url, const char *path, http_progress_fn progress, void *ctx,
+                             const volatile int *abort);
+/* Whether a fetch of asked that ended at got (where its redirects led; NULL
+ * or "": unknown) has gone from https to plain http (or anything not https).
+ * Apart for the tests. */
+int http_downgraded(const char *asked, const char *got);
+
 /* The same, tried up to 3 times, 2 s and then 5 s apart, while they fail for
  * want of the network (-1): a name lookup fails now and then (a home router
  * slow to answer for a name it hasn't looked up lately: "Try again"), and a

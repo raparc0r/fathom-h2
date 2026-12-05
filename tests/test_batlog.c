@@ -18,12 +18,26 @@
 /* batlog.c itself, not the library's copy of it, so that a read can be made
  * to fail here (g_read_fails): its fread is the one below */
 static size_t test_fread(void *p, size_t size, size_t n, FILE *f);
+/* (and its allocations measured: g_most, the largest asked for) */
+static void *test_malloc(size_t n) __attribute__((unused));
+static void *test_calloc(size_t k, size_t n) __attribute__((unused));
+static void *test_realloc(void *p, size_t n) __attribute__((unused));
 #define fread test_fread
+#define malloc test_malloc
+#define calloc test_calloc
+#define realloc test_realloc
 #include "../app/core/batlog.c"
 #include "test_util.h"
 #undef fread
+#undef malloc
+#undef calloc
+#undef realloc
 static int g_read_fails;
+static size_t g_most;
 static size_t test_fread(void *p, size_t size, size_t n, FILE *f) { return g_read_fails ? 0 : fread(p, size, n, f); }
+static void *test_malloc(size_t n) { g_most = n > g_most ? n : g_most; return malloc(n); }
+static void *test_calloc(size_t k, size_t n) { g_most = k * n > g_most ? k * n : g_most; return calloc(k, n); }
+static void *test_realloc(void *p, size_t n) { g_most = n > g_most ? n : g_most; return realloc(p, n); }
 
 static char g_path[600];
 
@@ -205,6 +219,46 @@ static void test_top_up_and_history(void)
     CHECK(near(rep.avg_full_h10, 250, 0.05));         /* 4 %/h: 25 h from full */
     CHECK(near(rep.since.full_h10, 250, 0.05));
     CHECK(rep.days == 7);
+}
+
+/* A full log (some 30,000 records) and the report on it: its list of spans
+ * on battery as long as there are spans, not one for each record (that was
+ * some 6 MB on the H2 when Settings > Power > Battery opened, for a few
+ * spans); and many charges, more than the list's first room, all counted. */
+static void test_report_memory(void)
+{
+    unlink(g_path);
+    h2_t h = {.wall_true = 1790000000, .level = 100};
+    start(&h, h.wall_true);
+    for (int k = 0; k < 30000; k++) {                 /* a record every 10 s, on battery: one span */
+        h.mono += 10, h.wall_true += 10;
+        batlog_note(&h.log, h.mono, 20 + k % 80, flags_of(k % 3, 0));
+    }
+    batrec_t *r;
+    int n = batlog_load(g_path, &h.log, h.mono, &r);
+    batrep_t rep;
+    g_most = 0;
+    batlog_report(r, n, 7, &rep);
+    printf("report: %d records, its largest allocation %zu bytes (one span a record: %zu)\n", n, g_most,
+           (size_t)(n + 1) * sizeof(batspan_t));
+    CHECK(n > 30000 && rep.total_spans == 1);
+    CHECK(g_most <= 64 * sizeof(batspan_t));
+    free(r);
+
+    unlink(g_path);
+    h2_t c = {.wall_true = 1795000000, .level = 100};
+    start(&c, c.wall_true);
+    for (int k = 0; k < 40; k++) {                    /* 40 charges: an hour on battery, then 10 minutes on the charger */
+        run(&c, 3600, BL_ACT_PLAYING, 0);
+        run(&c, 600, BL_ACT_PAUSED, 1);
+    }
+    run(&c, 1800, BL_ACT_PLAYING, 0);                 /* and the one going on now */
+    report(&c, 7, &rep);
+    CHECK(rep.total_spans == 41 && rep.nspans == BATREP_SPANS);
+    CHECK(secs(rep.span[0].on_s, 1800) && rep.span[0].end == c.log.base + c.mono);
+    int each = 1;
+    for (int k = 1; k < rep.nspans; k++) each &= secs(rep.span[k].on_s, 3600) && rep.span[k].end < rep.span[k - 1].start;
+    CHECK(each);
 }
 
 /* 150 days of a busy log: a record every 3 minutes. The days kept aren't a
@@ -548,9 +602,23 @@ static void test_trim_read_fails(void)
     CHECK(stat(g_path, &after) != 0);
 }
 
-/* The screens before the player (the first scan): off at the third low
- * reading in a row, not charging; a reading that couldn't be made, or that
+/* The screens before the player (the first scan), and the player: off at
+ * the third low reading in a row, not charging; a reading that couldn't be made, or that
  * says nothing, is not a low one and starts the count again. */
+/* Charge cycles: a percentage used up is counted once, at a new low since
+ * the last time on power; one that bounces (49, 50, 49) isn't counted again */
+static void test_used_step(void)
+{
+    int low = -1, used = 0;
+    static const int pct[] = {50, 49, 50, 49, 50, 49, 48, 49, 47, 47, 52, 45};
+    for (size_t i = 0; i < sizeof pct / sizeof pct[0]; i++) used += batlog_used_step(&low, pct[i], 0);
+    CHECK(used == 5 && low == 45);                /* (50 down to 45, whatever it bounced through) */
+    CHECK(batlog_used_step(&low, 80, 1) == 0 && low == -1);   /* on power: from where it is next */
+    CHECK(batlog_used_step(&low, 80, 0) == 0 && low == 80);
+    CHECK(batlog_used_step(&low, 81, 0) == 0 && batlog_used_step(&low, 78, 0) == 2);
+    CHECK(batlog_used_step(&low, 70, 1) == 0 && batlog_used_step(&low, 69, 0) == 0 && batlog_used_step(&low, 60, 0) == 9);
+}
+
 static void test_low_step(void)
 {
     const long low = 3450000;
@@ -559,6 +627,9 @@ static void test_low_step(void)
     CHECK(batlog_low_step(&run, "Discharging\n", "3430000\n", low) == 0 && run == 2);
     CHECK(batlog_low_step(&run, "Discharging\n", "3420000\n", low) == 1);
     CHECK(batlog_low_step(&run, "Discharging\n", "3410000\n", low) == 0);   /* (said once) */
+    /* ...and still counted: the player's own look (poll_battery) asks again
+     * at every low reading from the third on, should the power-off fail */
+    CHECK(run == 4 && batlog_low_step(&run, "Discharging\n", "3400000\n", low) == 0 && run == 5);
     /* a good reading between two low ones: from nothing again */
     run = 0;
     CHECK(batlog_low_step(&run, "Discharging\n", "3440000\n", low) == 0);
@@ -595,6 +666,7 @@ int main(void)
     test_off_and_clock();
     test_restart_and_backwards();
     test_top_up_and_history();
+    test_report_memory();
     test_trim();
     test_trim_heavy();
     test_trim_one_start();
@@ -604,6 +676,7 @@ int main(void)
     test_bad_header();
     test_trim_read_fails();
     test_low_step();
+    test_used_step();
     unlink(g_path);
     return t_result();
 }

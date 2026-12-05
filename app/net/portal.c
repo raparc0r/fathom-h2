@@ -54,7 +54,7 @@ static void header(const char *hay, size_t n, const char *name, char *out, size_
 static void url_host(const char *url, char *out, size_t cap)
 {
     const char *p = strstr(url, "://");
-    p = p ? p + 3 : url;
+    p = p ? p + 3 : !strncmp(url, "//", 2) ? url + 2 : url;   /* ("//host/x": the scheme the request's) */
     size_t k = 0;
     while (*p && *p != '/' && *p != ':' && *p != '?' && *p != '#' && k + 1 < cap) out[k++] = (char)tolower((unsigned char)*p++);
     out[k] = '\0';
@@ -65,7 +65,11 @@ portal_t portal_verdict(const char *resp, size_t n)
     if (!resp || n < 12 || strncmp(resp, "HTTP/1.", 7)) return PORTAL_UNKNOWN;
     const char *sp = memchr(resp, ' ', n);
     if (!sp || sp + 4 > resp + n || !isdigit((unsigned char)sp[1])) return PORTAL_UNKNOWN;
-    int status = atoi(sp + 1);
+    /* (its digits within the n bytes: atoi read on past them, into whatever
+     * followed the answer in memory, when they ran to its end) */
+    int status = 0;
+    for (const char *c = sp + 1; c < resp + n && isdigit((unsigned char)*c); c++)
+        if (status < 100000) status = status * 10 + (*c - '0');
     const char *eoh = find_nocase(resp, n, "\r\n\r\n");
     size_t hlen = eoh ? (size_t)(eoh - resp) : n;
     if (status == 511) return PORTAL_SIGNIN;            /* "network authentication required" */
@@ -75,7 +79,7 @@ portal_t portal_verdict(const char *resp, size_t n)
         char loc[256], host[128];
         header(resp, hlen, "Location", loc, sizeof loc);
         if (!loc[0]) return PORTAL_UNKNOWN;
-        if (loc[0] == '/') return PORTAL_UNKNOWN;       /* (relative: the same host) */
+        if (loc[0] == '/' && loc[1] != '/') return PORTAL_UNKNOWN;   /* (relative: the same host) */
         url_host(loc, host, sizeof host);
         return strcmp(host, PORTAL_HOST) ? PORTAL_SIGNIN : PORTAL_UNKNOWN;
     }

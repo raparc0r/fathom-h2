@@ -7,6 +7,7 @@
  * when stopped (and never drops music then), and notes a file it can't
  * read. */
 #include <dirent.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -128,7 +129,7 @@ static void test_open_and_levelling(const char *dir)
     CHECK(before_calls == 1 && before_from == 0);
     CHECK(lib && library_scan(lib, music, NULL, NULL) == 5);
     library_close(lib);
-    CHECK(t_db_int(db, "PRAGMA user_version") == 14);
+    CHECK(t_db_int(db, "PRAGMA user_version") == 15);
 
     /* a column an upgrade would fill, emptied: an open of an up-to-date
      * library leaves it (it doesn't look) */
@@ -158,7 +159,7 @@ static void test_open_and_levelling(const char *dir)
     library_set_before_upgrade(NULL);
     CHECK(library_upgrade_needed(db) == 0);
     CHECK(t_db_int(db, "SELECT COUNT(*) FROM tracks WHERE sort IS NULL") == 0);
-    CHECK(t_db_int(db, "PRAGMA user_version") == 14);
+    CHECK(t_db_int(db, "PRAGMA user_version") == 15);
     library_close(lib);
     /* ...and one from 0.16.0 (8: the search text every word in a row, no index
      * of it) gets its search keys (name|artist|album) and their index, and
@@ -1625,6 +1626,12 @@ static void test_check_and_import(const char *dir)
     CHECK(t_db_int(db5, "SELECT play_count FROM tracks WHERE path LIKE '%Check 03/001.flac'") == 5);
     CHECK(lib && library_import_owed(lib) == 0);                 /* (once) */
     CHECK(t_db_int(db5, "SELECT SUM(play_count) FROM tracks") == 19 * 4 + 5);
+    {   /* the power cut between the commit and the mark's removal: still once */
+        FILE *m = fopen(mark5, "wb");
+        if (m) fclose(m);
+        CHECK(m && library_import_owed(lib) == 0 && access(mark5, F_OK) != 0);
+        CHECK(t_db_int(db5, "SELECT SUM(play_count) FROM tracks") == 19 * 4 + 5);
+    }
     library_close(lib);
     /* set aside again while the first is still owed: the first is kept */
     library_set_aside(db5);                                      /* (not owed any more: this one becomes .bad) */
@@ -2096,7 +2103,7 @@ static void test_compilation(const char *dir)
                         "PRAGMA user_version=10") == SQLITE_OK);
     lib = library_open(db, art);
     CHECK(lib != NULL);
-    CHECK(t_db_int(db, "PRAGMA user_version") == 14);
+    CHECK(t_db_int(db, "PRAGMA user_version") == 15);
     CHECK(t_db_int(db, "SELECT COUNT(*) FROM tracks WHERE mtime=0") == 0);
     library_close(lib);
     /* ...and the same library without it (from 0.24.0): read again once */
@@ -2139,6 +2146,160 @@ static int write_song(const char *dir, const char *folder, const char *file, con
     return t_write_flac(path, &(t_flac_t){.frames = 441, .tags = {{"TITLE", file}, {"ARTIST", artist},
                                                                   {"ALBUM", album}, {"TRACKNUMBER", tr},
                                                                   {"DATE", year ? yr : NULL}}});
+}
+
+/* An MP3: an ID3v2.3 tag (title, artist, album in Latin-1; with `gain`, a
+ * REPLAYGAIN_TRACK_GAIN TXXX frame in UTF-16, as Mp3tag writes it) and 40
+ * silent MPEG-1 Layer III frames (about a second). */
+static void id3_frame(unsigned char *b, size_t *n, const char *id, const unsigned char *body, size_t len)
+{
+    memcpy(b + *n, id, 4);
+    for (int i = 0; i < 4; i++) b[*n + 4 + i] = (unsigned char)(len >> (8 * (3 - i)));
+    b[*n + 8] = b[*n + 9] = 0;
+    memcpy(b + *n + 10, body, len);
+    *n += 10 + len;
+}
+static void id3_text(unsigned char *b, size_t *n, const char *id, const char *s)
+{
+    unsigned char body[256];
+    body[0] = 0;
+    memcpy(body + 1, s, strlen(s));
+    id3_frame(b, n, id, body, strlen(s) + 1);
+}
+static int write_mp3(const char *path, const char *title, const char *gain)
+{
+    unsigned char tag[1024];
+    size_t n = 10;
+    id3_text(tag, &n, "TIT2", title);
+    id3_text(tag, &n, "TPE1", "Mia");
+    id3_text(tag, &n, "TALB", "Read Again");
+    if (gain) {
+        unsigned char body[256];
+        size_t k = 0;
+        body[k++] = 1;                                        /* UTF-16, each text with its byte-order mark */
+        for (int part = 0; part < 2; part++) {
+            const char *s = part ? gain : "REPLAYGAIN_TRACK_GAIN";
+            body[k++] = 0xFF;
+            body[k++] = 0xFE;
+            for (size_t i = 0; i <= strlen(s) - (size_t)part; i++) {   /* (the description's NUL too) */
+                body[k++] = (unsigned char)s[i];
+                body[k++] = 0;
+            }
+        }
+        id3_frame(tag, &n, "TXXX", body, k);
+    }
+    size_t size = n - 10 + 64;                                /* (and some padding) */
+    memcpy(tag, "ID3\x03\x00\x00", 6);
+    for (int i = 0; i < 4; i++) tag[6 + i] = (unsigned char)((size >> (7 * (3 - i))) & 0x7f);
+    memset(tag + n, 0, 64);
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    fwrite(tag, 1, n + 64, f);
+    static unsigned char mp3[417] = {0xFF, 0xFB, 0x90, 0x00};   /* 128 kb/s, 44.1 kHz */
+    for (int i = 0; i < 40; i++) fwrite(mp3, 1, sizeof mp3, f);
+    return fclose(f);
+}
+
+/* A library from before MP3 tags were read better (UTF-16 TXXX gains, long
+ * names, compressed frames; schema 14) reads its MP3s again once, at the next
+ * scan (one the next start makes: library_needs_tags), as changed files: their
+ * tags as they are now, their plays, favourite and measured levelling kept, the
+ * same ids; an MP3 a .cue splits too. Not its FLACs. Then nothing more. */
+static void test_mp3_read_again(const char *dir)
+{
+    char music[300], db[300], art[300], path[400];
+    snprintf(music, sizeof music, "%s/mp3again", dir);
+    mkdir(music, 0755);
+    snprintf(path, sizeof path, "%s/a.mp3", music);
+    CHECK(write_mp3(path, "Wide Gains", "-6.50 dB") == 0);
+    snprintf(path, sizeof path, "%s/b.MP3", music);
+    CHECK(write_mp3(path, "Plain", NULL) == 0);
+    snprintf(path, sizeof path, "%s/c.flac", music);
+    CHECK(write_flac(path, "Flac Song", "Mia", "Read Again", 3) == 0);
+    snprintf(path, sizeof path, "%s/e.flac", music);
+    CHECK(write_flac(path, "Flac Two", "Mia", "Read Again", 4) == 0);
+    snprintf(path, sizeof path, "%s/d.mp3", music);
+    CHECK(write_mp3(path, "Mix", NULL) == 0);
+    snprintf(path, sizeof path, "%s/d.cue", music);
+    CHECK(t_write_text(path, "FILE \"d.mp3\" MP3\nTRACK 01 AUDIO\nTITLE \"Part One\"\nINDEX 01 00:00:00\n"
+                             "TRACK 02 AUDIO\nTITLE \"Part Two\"\nINDEX 01 00:00:40\n") == 0);
+    snprintf(db, sizeof db, "%s/mp3again.db", dir);
+    snprintf(art, sizeof art, "%s/mp3again-art", dir);
+    library_t *lib = library_open(db, art);
+    CHECK(lib && library_scan(lib, music, NULL, NULL) == 6);
+    CHECK(t_db_int(db, "SELECT COUNT(*) FROM tracks WHERE title='Wide Gains' AND rg_state=1 AND rg_track=-6.5") == 1);
+    library_close(lib);
+    int64_t plain = t_db_int(db, "SELECT id FROM tracks WHERE title='Plain'");
+
+    /* As the reader before left them: the UTF-16 gain not read (measured instead),
+     * names cut; a play, a favourite and a measured gain on one */
+    CHECK(t_db_exec(db, "UPDATE tracks SET title='Wide', rg_state=2, rg_track=-5.5, rg_album=NULL WHERE title='Wide Gains';"
+                        "UPDATE tracks SET title='Plai', play_count=3, favourite=1, rg_state=2, rg_track=-4,"
+                        " rg_track_peak=0.5 WHERE title='Plain';"
+                        "UPDATE tracks SET title='Flac Cut' WHERE title='Flac Song';"
+                        /* (and gains past ±24 dB it kept: dropped, the sound one beside each kept) */
+                        "UPDATE tracks SET rg_state=1, rg_track=1000, rg_track_peak=0.9, rg_album=-3 WHERE title='Flac Cut';"
+                        "UPDATE tracks SET rg_state=1, rg_track=-2, rg_album=-500, rg_album_peak=0.9 WHERE title='Flac Two';"
+                        "UPDATE tracks SET title='Part Cut' WHERE title='Part One';"
+                        "PRAGMA user_version=14") == SQLITE_OK);
+    lib = library_open(db, art);
+    CHECK(lib != NULL);
+    CHECK(t_db_int(db, "SELECT COUNT(*) FROM tracks WHERE mtime=0") == 2);           /* (a.mp3, b.MP3) */
+    CHECK(t_db_int(db, "SELECT COUNT(*) FROM cues WHERE kind=1 AND mtime=0") == 1);   /* (d.mp3) */
+    CHECK(library_needs_tags(lib));
+    CHECK(t_db_int(db, "SELECT COUNT(*) FROM tracks WHERE title='Flac Cut' AND rg_state=0 AND rg_track IS NULL"
+                       " AND rg_track_peak IS NULL AND rg_album=-3") == 1);
+    CHECK(t_db_int(db, "SELECT COUNT(*) FROM tracks WHERE title='Flac Two' AND rg_state=1 AND rg_track=-2"
+                       " AND rg_album IS NULL AND rg_album_peak IS NULL") == 1);
+    CHECK(library_scan(lib, music, NULL, NULL) == 6);
+    CHECK(t_db_int(db, "SELECT COUNT(*) FROM tracks WHERE title='Wide Gains' AND rg_state=1 AND rg_track=-6.5") == 1);
+    CHECK(t_db_int(db, "SELECT COUNT(*) FROM tracks WHERE title='Plain' AND play_count=3 AND favourite=1"
+                       " AND rg_state=2 AND rg_track=-4 AND rg_track_peak=0.5") == 1);
+    CHECK(t_db_int(db, "SELECT id FROM tracks WHERE title='Plain'") == plain);
+    CHECK(t_db_int(db, "SELECT COUNT(*) FROM tracks WHERE title='Flac Cut'") == 1);   /* (not read again) */
+    CHECK(t_db_int(db, "SELECT COUNT(*) FROM tracks WHERE title='Part One'") == 1);
+    CHECK(t_db_int(db, "SELECT COUNT(*) FROM tracks WHERE mtime=0 OR title IN ('Wide', 'Plai', 'Part Cut')") == 0);
+    CHECK(t_db_int(db, "SELECT COUNT(*) FROM cues WHERE mtime=0") == 0);
+    CHECK(!library_needs_tags(lib));
+    /* once: the next scan finds nothing to do */
+    CHECK(library_scan(lib, music, NULL, NULL) == 6 && library_scan_changes(lib) == 0);
+    library_close(lib);
+}
+
+/* An artist's name longer than 127 bytes (a classical recording's soloists,
+ * orchestra and conductor in one tag): one artist in Artists, under its whole
+ * name, the same one the song's own artist is (it was cut there, half a
+ * character at its end, and listed as another artist); a guest's long name
+ * whole as well */
+static void test_long_artist(const char *dir)
+{
+    char music[300], db[300], art[300], longname[300], guest[300], artist[600];
+    snprintf(music, sizeof music, "%s/longart", dir);
+    mkdir(music, 0755);
+    snprintf(longname, sizeof longname, "%s",
+             "Wiener Philharmoniker, Karl B\xC3\xB6hm, Christa Ludwig, Walter Berry, Gundula Janowitz, Fritz Wunderlich, "
+             "Wiener Singverein, Fr\xC3\xA9" "d\xC3\xA9ric Ch\xC3\xA2telain");
+    CHECK(strlen(longname) > 127 && strlen(longname) < 200);
+    CHECK(write_song(music, "Long", "01.flac", longname, "Long Album", 1, 1970) == 0);
+    /* a guest's name of 130 bytes, its 128th a character's second byte */
+    memset(guest, 'g', 126);
+    snprintf(guest + 126, sizeof guest - 126, "\xC3\xA9xyz");
+    snprintf(artist, sizeof artist, "Host feat. %s", guest);
+    CHECK(write_song(music, "Long", "02.flac", artist, "Long Album", 2, 1970) == 0);
+    snprintf(db, sizeof db, "%s/longart.db", dir);
+    snprintf(art, sizeof art, "%s/longart-art", dir);
+    library_t *lib = library_open(db, art);
+    CHECK(lib && library_scan(lib, music, NULL, NULL) == 2);
+    library_close(lib);
+    char sql[800];
+    snprintf(sql, sizeof sql, "SELECT COUNT(*) FROM tracks t JOIN artists a ON a.id=t.artist_id WHERE a.name='%s'"
+                              " AND a.ncredit_albums>0", longname);
+    CHECK(t_db_int(db, sql) == 1);                     /* (the song's artist is the one listed) */
+    int64_t n = t_db_int(db, "SELECT COUNT(*) FROM artists WHERE ncredit_albums>0 AND name LIKE 'Wiener%'");
+    CHECKF(n == 1, "artists named Wiener...: %lld", (long long)n);
+    snprintf(sql, sizeof sql, "SELECT COUNT(*) FROM artists WHERE ncredit_albums>0 AND name='%s'", guest);
+    CHECK(t_db_int(db, sql) == 1);
+    CHECK(t_db_int(db, "SELECT COUNT(*) FROM artists WHERE ncredit_albums>0") == 3);   /* (and Host) */
 }
 
 static void test_compilation_unflagged(const char *dir)
@@ -2894,10 +3055,60 @@ static void test_moved_songs(const char *dir)
     library_close(lib);
 }
 
+/* A play while the clock isn't set yet (no clock of its own until Wi-Fi gives
+ * the time: 1970 and the time since it started): counted, its song's last
+ * play left as it was (it was 1970), nothing in the log at a time it wasn't */
+static void test_played_unset_clock(const char *dir)
+{
+    char music[300], db[300], art[300];
+    snprintf(music, sizeof music, "%s/clock-music", dir);
+    snprintf(db, sizeof db, "%s/clock.db", dir);
+    snprintf(art, sizeof art, "%s/clock-art", dir);
+    mkdir(music, 0755);
+    CHECK(write_song(music, "Clock", "01.flac", "Ann", "Clock", 1, 2001) == 0);
+    library_t *lib = library_open(db, art);
+    CHECK(lib && library_scan(lib, music, NULL, NULL) == 1);
+    int64_t id = mv_id(db, "Clock/01.flac"), now = (int64_t)time(NULL);
+    library_played(lib, id, 0, now - 100);
+    CHECK(mv_col(db, id, "play_count") == 1 && mv_col(db, id, "last_played") == now - 100 && mv_plays(db, id) == 1);
+    library_played(lib, id, 0, 1000);                      /* (1970: 17 minutes after it started) */
+    library_played(lib, id, 0, 0);
+    CHECKF(mv_col(db, id, "play_count") == 3 && mv_col(db, id, "last_played") == now - 100 && mv_plays(db, id) == 1,
+           "plays while the clock wasn't set: %lld plays, last %lld, %lld logged", (long long)mv_col(db, id, "play_count"),
+           (long long)mv_col(db, id, "last_played"), (long long)mv_plays(db, id));
+    library_played(lib, id, 1, 1000);                      /* (a skip: counted as before) */
+    CHECK(mv_col(db, id, "skip_count") == 1);
+
+    /* A play that can't be written (here its log's table gone; a full or
+     * read-only card the same): none of it, and said in the log, once */
+    CHECK(t_db_exec(db, "DROP TABLE plays") == SQLITE_OK);
+    char said[300];
+    snprintf(said, sizeof said, "%s/clock-said.txt", dir);
+    fflush(stderr);
+    int keep = dup(2), fd = open(said, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(keep >= 0 && fd >= 0 && dup2(fd, 2) == 2);
+    close(fd);
+    library_played(lib, id, 0, now - 10);
+    library_played(lib, id, 0, now - 5);
+    fflush(stderr);
+    dup2(keep, 2);
+    close(keep);
+    CHECKF(mv_col(db, id, "play_count") == 3 && mv_col(db, id, "last_played") == now - 100,
+           "a play not written: %lld plays, last %lld", (long long)mv_col(db, id, "play_count"),
+           (long long)mv_col(db, id, "last_played"));
+    char text[2000] = "";
+    FILE *f = fopen(said, "r");
+    if (f) { text[fread(text, 1, sizeof text - 1, f)] = '\0'; fclose(f); }
+    const char *one = strstr(text, "not written");
+    CHECKF(one && !strstr(one + 1, "not written"), "the log said: %s", text);
+    library_close(lib);
+}
+
 int main(void)
 {
     char dir[200];
     t_mkdtemp(dir, sizeof dir, "fathom-test-scan");
+    test_played_unset_clock(dir);
     test_moved_songs(dir);
     test_playlist_edits(dir);
     test_retag_keeps_levelling(dir);
@@ -2925,6 +3136,8 @@ int main(void)
     test_check_and_import(dir);
     test_compilation(dir);
     test_compilation_unflagged(dir);
+    test_mp3_read_again(dir);
+    test_long_artist(dir);
     test_favs(dir);
     test_fav_comp_merge(dir);
     if (!t_fails) t_rm_rf(dir);                    /* (kept when something failed, to look at) */

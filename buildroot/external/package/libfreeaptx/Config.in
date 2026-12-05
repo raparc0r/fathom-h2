@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 config BR2_PACKAGE_LIBFREEAPTX
 	bool "libfreeaptx"
 	depends on !BR2_STATIC_LIBS  # builds a shared library

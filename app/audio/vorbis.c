@@ -26,6 +26,78 @@ int vorbis_file_is_vorbis(const char *path)
     return vorbis_sniff(h, n);
 }
 
+/* What opening a comment header of n bytes takes, besides the rest of the
+ * decoder: libogg's page buffer and the packet, Tremor's copy of each
+ * comment (measured on the H2: 14 MB for a 4 MB one; a computer's
+ * libvorbisfile 8 MB) */
+#define COMMENT_TIMES   4
+#define COMMENT_HUGE    (1024L * 1024)          /* (smaller ones are never refused) */
+#define COMMENT_RESERVE (3L * 1024 * 1024)      /* left over, as for FFmpeg (ff_mem_guard) */
+
+int vorbis_too_big(int64_t comment_bytes, long avail_kb)
+{
+    if (avail_kb <= 0 || comment_bytes < COMMENT_HUGE) return 0;
+    return comment_bytes * COMMENT_TIMES + COMMENT_RESERVE > (int64_t)avail_kb * 1024;
+}
+
+int64_t vorbis_comment_bytes(const char *path, int64_t enough)
+{
+    FILE *f = fopen(path, "rbe");
+    if (!f) return -1;
+    char buf[512];
+    setvbuf(f, buf, _IOFBF, sizeof buf);       /* (only the pages' heads are read: not 4 KB at each) */
+    unsigned char h[27], lace[255];
+    uint32_t serial = 0;
+    int64_t at = 0, r = -1;
+    int packet = 0;                             /* (the second is the comment header) */
+    for (int page = 0; r < 0; page++) {
+        if (fread(h, 1, sizeof h, f) != sizeof h || memcmp(h, "OggS", 4) || h[4] != 0) break;
+        uint32_t s = (uint32_t)h[14] | (uint32_t)h[15] << 8 | (uint32_t)h[16] << 16 | (uint32_t)h[17] << 24;
+        size_t nseg = h[26];
+        if (fread(lace, 1, nseg, f) != nseg) break;
+        long body = 0;
+        for (size_t i = 0; i < nseg; i++) body += lace[i];
+        if (!page) serial = s;
+        if (s == serial)                        /* (another stream's pages, multiplexed: passed over) */
+            for (size_t i = 0; i < nseg && r < 0; i++) {
+                at += lace[i];
+                if (packet == 1 && (at >= enough || lace[i] < 255)) r = at;
+                else if (lace[i] < 255) {      /* (a packet ends where its lacing does) */
+                    packet++;
+                    at = 0;
+                }
+            }
+        if (r < 0 && fseek(f, body, SEEK_CUR)) break;
+    }
+    fclose(f);
+    return r;
+}
+
+static long g_test_mem_kb = -1;
+void vorbis_test_mem_kb(long kb) { g_test_mem_kb = kb; }
+
+int vorbis_too_big_now(const char *path)
+{
+    long kb = g_test_mem_kb;
+    if (kb < 0) {
+        kb = 0;
+        FILE *f = fopen("/proc/meminfo", "re");
+        char line[128];
+        while (f && fgets(line, sizeof line, f))
+            if (sscanf(line, "MemAvailable: %ld", &kb) == 1) break;
+        if (f) fclose(f);
+    }
+    if (kb <= 0) return 0;                      /* (not known: as before) */
+    /* counted only as far as the rule needs: past what this memory allows */
+    int64_t room = ((int64_t)kb * 1024 - COMMENT_RESERVE) / COMMENT_TIMES;
+    int64_t enough = (room > COMMENT_HUGE ? room : COMMENT_HUGE) + 1;
+    int64_t n = vorbis_comment_bytes(path, enough);
+    if (!vorbis_too_big(n, kb)) return 0;
+    fprintf(stderr, "vorbis: %s: its comment header (%lld bytes or more) needs more memory than there is (%ld KB)\n",
+            path, (long long)n, kb);
+    return 1;
+}
+
 #ifdef FATHOM_HAVE_VORBIS
 
 #ifdef FATHOM_VORBIS_TREMOR

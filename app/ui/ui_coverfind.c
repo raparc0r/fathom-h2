@@ -22,6 +22,38 @@ void cf_px_free(void)
     S.cf_dsc.data = NULL;
 }
 
+/* Find cover's title in the theme's title font, or (a status, `small`) in its smaller one where
+ * the title's can't hold it in the label's 64 px: Pixel Pastel's "Nothing found" is two lines of
+ * its 3x pixel letters, taller than that, and read "Nothing fo..." (the other themes' statuses
+ * fit on a line, as before) */
+static void cf_title_font(const char *text, int small)
+{
+    const lv_font_t *f = S.f->title;
+    if (small) {
+        lv_point_t sz;
+        lv_text_get_size(&sz, text, f, lv_obj_get_style_text_letter_space(S.cf_title, 0),
+                         lv_obj_get_style_text_line_space(S.cf_title, 0), lv_obj_get_style_width(S.cf_title, 0),
+                         LV_TEXT_FLAG_NONE);
+        if (sz.y > lv_obj_get_style_height(S.cf_title, 0)) f = S.f->sub;
+    }
+    if (lv_obj_get_style_text_font(S.cf_title, 0) != f) lv_obj_set_style_text_font(S.cf_title, f, 0);
+}
+
+/* (the checks: Find cover's title, its text; *fits: all of it shown in its label, not cut;
+ * *small: in a smaller font than the theme's title) */
+const char *ui_test_cf_title(int *fits, int *small)
+{
+    const lv_font_t *f = lv_obj_get_style_text_font(S.cf_title, 0);
+    const char *text = lv_label_get_text(S.cf_title);
+    lv_point_t sz;
+    lv_text_get_size(&sz, text, f, lv_obj_get_style_text_letter_space(S.cf_title, 0),
+                     lv_obj_get_style_text_line_space(S.cf_title, 0), lv_obj_get_style_width(S.cf_title, 0),
+                     LV_TEXT_FLAG_NONE);
+    if (fits) *fits = sz.y <= lv_obj_get_style_height(S.cf_title, 0);
+    if (small) *small = f != S.f->title;
+    return text;
+}
+
 /* Find cover: the match shown, its picture (or why there's none), and what OK does */
 void render_cf(void)
 {
@@ -43,6 +75,7 @@ void render_cf(void)
     }
     show(S.cf_img, pic == 1);
     if (st == 1 && n) {
+        cf_title_font(m.title, 0);
         set_text(S.cf_title, m.title);
         set_text(S.cf_artist, m.artist);
         if (m.year) snprintf(meta, sizeof meta, "%d", m.year);
@@ -55,7 +88,9 @@ void render_cf(void)
                     : pic == -2 ? "<Play> tries again" : "No picture"));
         set_text(S.cf_hint, hint);
     } else {
-        set_text(S.cf_title, st == 0 ? tr("Looking\xE2\x80\xA6") : st == -2 ? tr("Couldn't look it up") : tr("Nothing found"));
+        const char *status = st == 0 ? tr("Looking\xE2\x80\xA6") : st == -2 ? tr("Couldn't look it up") : tr("Nothing found");
+        cf_title_font(status, 1);
+        set_text(S.cf_title, status);
         set_text(S.cf_artist, "");
         set_text(S.cf_meta, "");
         set_text(S.cf_note, st == -2 ? tr("No network, or no answer") : "");
@@ -68,11 +103,13 @@ void render_cf(void)
 /* Wi-Fi up (1); else asked to turn it on, or why not said (0) */
 static int cover_net(int then) { return net_or_ask(then, "Finding covers needs Wi-Fi"); }
 
-/* An album's cover changed: its rows and Now Playing drawn again */
+/* An album's cover changed: its rows and Now Playing drawn again (and the
+ * cover flow's covers read again, one it had a cover for too: another found,
+ * or removed; the flow drawn once: covers_reset(1) and then flow_forget(1)
+ * drew it twice) */
 void cover_changed(int64_t album)
 {
-    covers_reset(1);
-    flow_forget(1);                               /* (one it had a cover for, too: another found, or removed) */
+    covers_reset(2);
     if (S.now.active && !S.now.radio && !S.now.podcast && S.now.track.album_id == album) load_art();
 }
 
@@ -147,7 +184,7 @@ void covers_find_all(void)
 int cf_poll(void)
 {
     int64_t album;
-    int stored = 0;
+    int stored = 0, playing = 0;
     /* (the thumbnails' buffers only while there are some to take; without
      * memory for them, taken at a later poll) */
     uint16_t *large = NULL, *small = NULL;
@@ -160,12 +197,15 @@ int cf_poll(void)
          * while the batch ran, and a found one would then go ahead of it) */
         if (library_album_cover(S.lib, album) == LIB_COVER_NONE && library_store_found_cover(S.lib, album, large, small) == 0) {
             stored = 1;
-            if (S.now.active && S.now.track.album_id == album) cover_changed(album);
+            if (S.now.active && S.now.track.album_id == album) playing = 1;
         }
     }
     free(large);
     free(small);
+    /* (the rows and the cover flow once for all those stored, Now Playing's if its album's is one:
+     * cover_changed for it and then this, the flow was drawn three times over, its covers read again) */
     if (stored) covers_reset(1);
+    if (playing && !S.now.radio && !S.now.podcast) load_art();
     cf_batch_t b;
     cf_batch_status(&b);
     if (b.seq != S.cf_batch_seq) {

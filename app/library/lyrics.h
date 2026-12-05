@@ -67,5 +67,10 @@ int  lyrics_store_save(const char *store, const lyrics_song_t *s, const char *te
 int  lyrics_store_none(const char *store, const lyrics_song_t *s);                                 /* 0, -1 */
 /* 1 if it was looked for and not found less than `days` ago. */
 int  lyrics_store_tried(const char *store, const lyrics_song_t *s, int days);
+/* STORE/KEY.plain: its words alone were kept, and timed ones were asked for
+ * (none there then): _plain notes it now, _plain_asked is 1 if less than
+ * `days` ago. */
+int  lyrics_store_plain(const char *store, const lyrics_song_t *s);                                /* 0, -1 */
+int  lyrics_store_plain_asked(const char *store, const lyrics_song_t *s, int days);
 
 #endif

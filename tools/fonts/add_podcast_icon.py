@@ -111,14 +111,17 @@ def checksum(b):
     return sum(struct.unpack('>%dI' % (len(b) // 4), b)) & 0xFFFFFFFF
 
 
-def main(src, dst, cp):
+def main(src, dst, cp, shapes=None):
     d = open(src, 'rb').read()
     t = read_tables(d)
     head, hhea, maxp = t['head'], t['hhea'], t['maxp']
-    assert struct.unpack('>h', head[50:52])[0] == 1, 'long loca expected'
     ng = struct.unpack('>H', maxp[4:6])[0]
     nhm = struct.unpack('>H', hhea[34:36])[0]
-    loca = list(struct.unpack('>%dI' % (ng + 1), t['loca'][:4 * (ng + 1)]))
+    if struct.unpack('>h', head[50:52])[0] == 1:
+        loca = list(struct.unpack('>%dI' % (ng + 1), t['loca'][:4 * (ng + 1)]))
+    else:                                             # (a short one, as subset_ttf.py writes: written long)
+        loca = [2 * o for o in struct.unpack('>%dH' % (ng + 1), t['loca'][:2 * (ng + 1)])]
+        struct.pack_into('>h', head, 50, 1)
     glyf = bytes(t['glyf'][:loca[ng]])
     # cmap format 12: its groups; the code point's old glyph (if any) is replaced
     c = t['cmap']
@@ -129,7 +132,7 @@ def main(src, dst, cp):
         for k in range(s, e + 1):
             groups.append((k, gid + k - s))
     old = dict(groups).get(cp)
-    gb, xmin, npts, ncont = glyph_bytes([to_font(c) for c in contours()])
+    gb, xmin, npts, ncont = glyph_bytes([to_font(c) for c in (shapes or contours())])   # (shapes: another icon's, add_shuffle_albums_icon.py)
     if old is not None:                               # replace it in place
         glyf = glyf[:loca[old]] + gb + glyf[loca[old + 1]:]
         delta = len(gb) - (loca[old + 1] - loca[old])

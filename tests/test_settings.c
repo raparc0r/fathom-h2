@@ -298,10 +298,85 @@ static void test_replace(void)
     unlink(g_path);
 }
 
+/* Times past 2038-01-19 (the clock's last time, kept at each stop): an int
+ * wrapped them negative, and the start after took them for none */
+static void test_past_2038(void)
+{
+    write_text("clock.last = 1767225600\nbig = 4102444799\nneg = -5\nhuge = 99999999999999999999\nx = 12abc\n");
+    settings_load(g_path);
+    CHECK(settings_get_i64("clock.last", 0) == 1767225600LL && settings_get_int("clock.last", 0) == 1767225600);
+    CHECK(settings_get_i64("big", 0) == 4102444799LL);
+    CHECK(settings_get_int("big", 7) == 7);         /* (too big for an int: the default, not wrapped) */
+    CHECK(settings_get_i64("neg", 0) == -5 && settings_get_int("neg", 0) == -5);
+    CHECK(settings_get_i64("huge", 3) == 3 && settings_get_int("huge", 3) == 3);   /* (past any number) */
+    CHECK(settings_get_i64("x", 3) == 3 && settings_get_i64("none", 4) == 4);
+    settings_set_i64("clock.last", 2300000000LL);   /* (2042) */
+    settings_set_int("i", -2147483647 - 1);
+    CHECK(settings_save() == 0);
+    settings_load(g_path);
+    CHECK(settings_get_i64("clock.last", 0) == 2300000000LL);
+    CHECK(settings_get_int("i", 0) == -2147483647 - 1);
+    unlink(g_path);
+}
+
+static void read_file_text(char *out, size_t cap)
+{
+    out[0] = '\0';
+    FILE *f = fopen(g_path, "rb");
+    if (!f) return;
+    size_t n = fread(out, 1, cap - 1, f);
+    out[n] = '\0';
+    fclose(f);
+}
+
+/* A value that starts or ends with a space (an EQ file named "My EQ .txt")
+ * was trimmed at the next start, and the setting lost: such a value is saved
+ * in quotes, and read back without them; one in quotes itself too, so it comes
+ * back with its quotes. Every other value is written as it always was. */
+static void test_quotes(void)
+{
+    write_text("plain = My EQ.txt\ninner = a \"b\" c\nhalf = \"open\nspaced =   x y  \n");
+    settings_load(g_path);                          /* (an old file: read as it always was) */
+    CHECK(!strcmp(settings_get("plain", ""), "My EQ.txt"));
+    CHECK(!strcmp(settings_get("inner", ""), "a \"b\" c"));
+    CHECK(!strcmp(settings_get("half", ""), "\"open"));
+    CHECK(!strcmp(settings_get("spaced", ""), "x y"));
+    settings_set("eq.lead", " a");
+    settings_set("eq.file", "My EQ .txt ");
+    settings_set("eq.trail", "a ");
+    settings_set("eq.quoted", "\"q\"");
+    settings_set("eq.tab", "\tt\t");
+    settings_set("eq.one", "\"");
+    CHECK(settings_save() == 0);
+    char text[1024];
+    read_file_text(text, sizeof text);
+    CHECK(strstr(text, "\nplain = My EQ.txt\n") != NULL);   /* (unchanged lines: byte for byte) */
+    CHECK(strstr(text, "\ninner = a \"b\" c\n") != NULL);
+    CHECK(strstr(text, "\nhalf = \"open\n") != NULL);
+    CHECK(strstr(text, "\nspaced = x y\n") != NULL);
+    CHECK(strstr(text, "\neq.one = \"\n") != NULL);
+    CHECK(strstr(text, "\neq.lead = \" a\"\n") != NULL);
+    CHECK(strstr(text, "\neq.quoted = \"\"q\"\"\n") != NULL);
+    settings_load(g_path);
+    CHECK(!strcmp(settings_get("eq.lead", ""), " a"));
+    CHECK(!strcmp(settings_get("eq.file", ""), "My EQ .txt "));
+    CHECK(!strcmp(settings_get("eq.trail", ""), "a "));
+    CHECK(!strcmp(settings_get("eq.quoted", ""), "\"q\""));
+    CHECK(!strcmp(settings_get("eq.tab", ""), "\tt\t"));
+    CHECK(!strcmp(settings_get("eq.one", ""), "\""));
+    CHECK(!strcmp(settings_get("plain", ""), "My EQ.txt") && !strcmp(settings_get("half", ""), "\"open"));
+    settings_set("x", "1");                         /* (and through a second save) */
+    CHECK(settings_save() == 0);
+    settings_load(g_path);
+    CHECK(!strcmp(settings_get("eq.file", ""), "My EQ .txt ") && !strcmp(settings_get("eq.quoted", ""), "\"q\""));
+    unlink(g_path);
+}
+
 int main(void)
 {
     snprintf(g_path, sizeof g_path, "%s/fathom-settings-%d.ini", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
     test_many();
+    test_past_2038();
     test_long();
     test_rest();
     test_replace();
@@ -310,6 +385,7 @@ int main(void)
     test_retry();
     test_read_error();
     test_read_later();
+    test_quotes();
     unlink(g_path);
     return t_result();
 }

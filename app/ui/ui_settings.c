@@ -15,7 +15,7 @@ int sound_of(setting_t st)
 {
     return st == ST_BALANCE ? UI_SOUND_BALANCE : st == ST_WIDTH ? UI_SOUND_WIDTH : UI_SOUND_LIMIT;
 }   /* sound_rows(): those with their hooks */
-static const setting_t PLAYBACK_ROWS[] = {ST_SHUFFLE, ST_SHUF_BY, ST_SHUF_FRESH, ST_SHUF_INTERLUDES, ST_SHUF_WORKS,
+static const setting_t PLAYBACK_ROWS[] = {ST_SHUFFLE, ST_SHUF_FRESH, ST_SHUF_INTERLUDES, ST_SHUF_WORKS,
                                          ST_SHUF_SPOKEN, ST_REPEAT, ST_SLEEP, ST_PAUSE_UNPLUG};
 static const setting_t POWER_ROWS[] = {ST_BATTERY, ST_AUTO_OFF};
 static const setting_t POD_ROWS[] = {ST_POD_AUTO, ST_POD_KEEP, ST_POD_CLEAN, ST_POD_SPEED};
@@ -27,9 +27,13 @@ static const setting_t LIBRARY_ROWS[] = {ST_RESCAN, ST_FIND_COVERS, ST_N_SONGS, 
 static const setting_t USB_ROWS[] = {ST_USB_COMPUTER, ST_USB_DRIVE, ST_USB_DAC};
 static const int AUTO_OFFS[] = {5, 15, 30, 0};               /* minutes; 0 = never */
 static const int SLEEPS[] = {0, 15, 30, 45, 60, 90, PLAYER_SLEEP_END_ALBUM};   /* minutes; 0 = off */
-static const setting_t DISPLAY_ROWS[] = {ST_BRIGHTNESS, ST_TIMEOUT, ST_DIM, ST_ON_CHARGING};
+static const setting_t DISPLAY_ROWS[] = {ST_BRIGHTNESS, ST_TIMEOUT, ST_DIM, ST_ON_CHARGING, ST_DARK_KEYS};
+/* Display > Keys with screen off: in the order of UI_DARK_PLAY, _TRACK, _VOLUME's bits */
+static const setting_t DARK_ROWS[] = {ST_DARK_PLAY, ST_DARK_TRACK, ST_DARK_VOLUME};
+static const char *const DARK_SETTINGS[] = {"display.dark_play", "display.dark_track", "display.dark_volume"};
 /* (Language packs last: it isn't there without the packs' hooks) */
-static const setting_t INTERFACE_ROWS[] = {ST_THEME, ST_HOME_SCREEN, ST_COVERS, ST_ALBUM_FLOW, ST_ALBUM_ARTISTS, ST_WRAP, ST_LANGUAGE, ST_PACKS};
+static const setting_t INTERFACE_ROWS[] = {ST_THEME, ST_HOME_SCREEN, ST_COVERS, ST_ALBUM_FLOW, ST_ALBUM_ARTISTS, ST_WRAP, ST_LANGUAGE,
+                                           ST_CLOCK_HOURS, ST_PACKS};
 static const int TIMEOUTS[] = {15, 30, 60, 120, 300, 0};   /* seconds; 0 = never */
 
 /* ---------- settings the UI owns ---------- */
@@ -51,6 +55,14 @@ void set_brightness(int v)
 }
 
 int screen_timeout(void) { return settings_get_int("display.timeout", UI_TIMEOUT_DEFAULT); }
+
+unsigned ui_dark_keys(void)
+{
+    unsigned on = 0;
+    for (int i = 0; i < (int)COUNT_OF(DARK_SETTINGS); i++)
+        if (settings_get_int(DARK_SETTINGS[i], 1)) on |= 1u << i;
+    return on;
+}
 
 /* The value after cur in a table of n, round; tab[miss] where cur isn't one of them */
 static int next_of(const int *tab, int n, int cur, int miss)
@@ -134,6 +146,7 @@ setting_t setting_at(const level_t *l, int i)
     case L_POD_SETTINGS: return POD_ROWS[i];
     case L_LIBRARY: return LIBRARY_ROWS[i];
     case L_INTERFACE: return INTERFACE_ROWS[i];
+    case L_DARK_KEYS: return DARK_ROWS[i];
     default: return DISPLAY_ROWS[i];
     }
 }
@@ -144,6 +157,7 @@ int setting_rows(list_kind_t k)
     switch (k) {
     case L_USB: return (int)(sizeof USB_ROWS / sizeof USB_ROWS[0]);
     case L_DISPLAY: return (int)(sizeof DISPLAY_ROWS / sizeof DISPLAY_ROWS[0]);
+    case L_DARK_KEYS: return (int)COUNT_OF(DARK_ROWS);
     case L_INTERFACE: return (int)(sizeof INTERFACE_ROWS / sizeof INTERFACE_ROWS[0]) - (S.hooks.packs_state == NULL);
     case L_SOUND: {
         setting_t r[sizeof SOUND_ROWS / sizeof SOUND_ROWS[0]];
@@ -248,9 +262,24 @@ void setting_row(setting_t st, int editing, char *main, size_t mn, char *meta, s
         snprintf(main, mn, "%s", tr("Stay on while charging"));
         snprintf(meta, tn, "%s", on_off(settings_get_int("display.on_charging", UI_ON_CHARGING_DEFAULT)));
         break;
+    case ST_DARK_KEYS: {                   /* All, None, or how many of the three */
+        unsigned on = ui_dark_keys();
+        int n = !!(on & UI_DARK_PLAY) + !!(on & UI_DARK_TRACK) + !!(on & UI_DARK_VOLUME);
+        snprintf(main, mn, "%s", tr("Keys with screen off"));
+        if (on == UI_DARK_ALL) snprintf(meta, tn, "%s", tr("All"));
+        else if (!n) snprintf(meta, tn, "%s", tr("None"));
+        else tr_num(meta, tn, "%s of 3", n);
+        break;
+    }
+    case ST_DARK_PLAY: case ST_DARK_TRACK: case ST_DARK_VOLUME: {
+        static const char *const NAMES[] = {"Play", "Prev and Next", "Volume keys"};
+        snprintf(main, mn, "%s", tr(NAMES[st - ST_DARK_PLAY]));
+        snprintf(meta, tn, "%s", on_off(ui_dark_keys() & (1u << (st - ST_DARK_PLAY))));
+        break;
+    }
     case ST_THEME:
         snprintf(main, mn, "%s", tr("Theme"));
-        snprintf(meta, tn, "%.*s", (int)tn - 1, S.cur_theme < S.n_themes ? S.themes[S.cur_theme].name : "");
+        snprintf(meta, tn, "%.*s", (int)tn - 1, T()->name);   /* (the one in use: gone from the folder, still it) */
         break;
     case ST_HOME_SCREEN: snprintf(main, mn, "%s", tr("Home screen items")); break;
     case ST_PACKS: snprintf(main, mn, "%s", tr("Language packs")); break;
@@ -265,7 +294,10 @@ void setting_row(setting_t st, int editing, char *main, size_t mn, char *meta, s
     case ST_COVERS: {
         static const char *const W[] = {"Off", "Albums", "Songs", "Albums, songs"};
         snprintf(main, mn, "%s", tr("Covers in lists"));
-        snprintf(meta, tn, "%s", tr(W[settings_get_int("display.covers", UI_COVERS_DEFAULT) & 3]));
+        int parts = covers_theme_parts() & (UI_COVERS_ALBUMS | UI_COVERS_SONGS), v = settings_get_int("display.covers", UI_COVERS_DEFAULT) & 3;
+        if (!covers_theme_parts()) snprintf(meta, tn, "%s", tr("Not in theme"));   /* (the choice kept, for other themes) */
+        else if (parts == UI_COVERS_ALBUMS || parts == UI_COVERS_SONGS) snprintf(meta, tn, "%s", tr(W[v & parts]));   /* (the part it can change) */
+        else snprintf(meta, tn, "%s", tr(W[v]));
         break;
     }
     case ST_ALBUM_FLOW: {
@@ -291,6 +323,10 @@ void setting_row(setting_t st, int editing, char *main, size_t mn, char *meta, s
     case ST_EQ:
         snprintf(main, mn, "%s", tr("EQ"));
         snprintf(meta, tn, "%.*s", (int)tn - 1, S.pure ? tr("Bypassed") : S.eq_name[0] ? S.eq_name : tr("Off"));
+        break;
+    case ST_CLOCK_HOURS:
+        snprintf(main, mn, "%s", tr("Clock"));
+        snprintf(meta, tn, "%s", tr(ui_clock_12h() ? "12-hour" : "24-hour"));
         break;
     case ST_LANGUAGE: {
         const char *lang = settings_get("display.language", "");
@@ -332,10 +368,6 @@ void setting_row(setting_t st, int editing, char *main, size_t mn, char *meta, s
     case ST_DAC_FILTER:
         snprintf(main, mn, "%s", tr("DAC filter"));
         if (S.hooks.dac_filter_name) S.hooks.dac_filter_name(meta, tn);
-        break;
-    case ST_SHUF_BY:
-        snprintf(main, mn, "%s", tr("Shuffle by"));
-        snprintf(meta, tn, "%s", tr(settings_get_int("shuffle.albums", UI_SHUF_ALBUMS_DEFAULT) ? "Albums" : "Songs"));
         break;
     case ST_SHUF_FRESH:
         snprintf(main, mn, "%s", tr("Favour unheard songs"));
@@ -457,15 +489,28 @@ static const char *setting_help(setting_t st)
     case ST_THEME: return "Pick how Fathom looks. More themes can go in fathom/themes.";
     case ST_HOME_SCREEN: return "Show, hide and move the items on the Home screen.";
     case ST_PACKS: return "The characters that names in Japanese, Korean and Chinese need, to download once.";
-    case ST_COVERS: return "Show album covers in lists of albums and of songs.";
+    case ST_COVERS: {
+        int parts = covers_theme_parts();
+        if (!parts) return "Current theme shows no covers in lists.";
+        if (!(parts & UI_COVERS_ALBUMS) && (parts & UI_COVERS_SONGS))
+            return "Show album covers in lists of songs. Current theme shows albums as a grid of covers.";
+        return "Show album covers in lists of albums and of songs.";
+    }
     case ST_ALBUM_FLOW: return "Browse albums by their covers: in every list of albums, or only inside an artist.";
-    case ST_ALBUM_ARTISTS: return "Display artist name when browsing albums.";
+    case ST_ALBUM_ARTISTS:
+        if (grid_layout()) return "Display artist name in album search results. Current theme's album grid shows names only.";
+        return "Display artist name when browsing albums.";
     case ST_WRAP: return "Turn slowly past the end of Albums, Artists, Songs and the library's other lists to their start, and back.";
     case ST_BRIGHTNESS: return "How bright the screen is. Press <Play>, then turn the wheel.";
     case ST_TIMEOUT: return "How long the screen stays on. Saves battery.";
     case ST_DIM: return "Dims the screen 5 seconds before it turns off.";
     case ST_ON_CHARGING: return "Keeps the screen on while the player is plugged in.";
+    case ST_DARK_KEYS: return "Which keys still work with the screen off: turn them off so presses in a pocket or bag do nothing. Power and headphone buttons always work.";
+    case ST_DARK_PLAY: return "<Play> plays and pauses with the screen off.";
+    case ST_DARK_TRACK: return "<Prev> and <Next> skip songs, or wind when held, with the screen off.";
+    case ST_DARK_VOLUME: return "The volume keys work with the screen off.";
     case ST_LANGUAGE: return "Interface language. More in fathom/lang.";
+    case ST_CLOCK_HOURS: return "The time of day as 14:05 (24-hour) or as 2:05 PM (12-hour): in the header, About and the battery's history.";
     case ST_OUTPUT: return "Where the sound goes. <Play> shows each step in the path.";
     case ST_PURE: return "Skips EQ, crossfeed, stereo width, balance and levelling, for bit-perfect sound.";
     case ST_EQ: return "Shape the sound with an equaliser. Each output keeps its own.";
@@ -478,7 +523,6 @@ static const char *setting_help(setting_t st)
     case ST_USB_DAC: return "Use the player as an external USB DAC.";
     case ST_DAC_FILTER: return "The DAC chip's filter, for headphones and line out. To taste.";
     case ST_SHUFFLE: return "Shuffle current playlist.";
-    case ST_SHUF_BY: return "Shuffle songs or shuffle albums.";
     case ST_SHUF_FRESH: return "Songs you haven't heard in a while come up sooner.";
     case ST_SHUF_INTERLUDES: return "Leaves short intros, skits and interludes out of shuffle.";
     case ST_SHUF_WORKS: return "Keeps a work's parts together and in order, like a symphony's movements.";
@@ -506,7 +550,7 @@ static const char *page_help(int set)
 {
     static const char *const H[] = {
         [SET_INTERFACE] = "Themes, the Home screen, list settings and languages.",
-        [SET_DISPLAY] = "Screen brightness and time-outs.",
+        [SET_DISPLAY] = "Screen brightness, time-outs and the keys that work with it off.",
         [SET_SOUND] = "Output, EQ, stereo width, balance, volume and levelling.",
         [SET_BLUETOOTH] = "Pair and connect Bluetooth headphones and speakers.",
         [SET_WIFI] = "Join and manage Wi-Fi networks.",
@@ -641,8 +685,7 @@ void help_hide(void)
 {
     if (!S.help_shown) return;
     S.help_shown = 0;
-    if (S.toast_timer) lv_timer_delete(S.toast_timer);
-    toast_hide(NULL);
+    toast_hide(NULL);                        /* (its timer with it) */
 }
 
 /* Settings > Playback's shuffle rows, to the player (at start and when changed). */
@@ -650,7 +693,6 @@ void shuffle_prefs_apply(void)
 {
     if (!S.player) return;
     player_shuffle_prefs_t sp = {
-        .albums = settings_get_int("shuffle.albums", UI_SHUF_ALBUMS_DEFAULT),
         .freshness = settings_get_int("shuffle.freshness", UI_SHUF_FRESH_DEFAULT),
         .skip_interludes = settings_get_int("shuffle.skip_interludes", UI_SHUF_INTERLUDES_DEFAULT),
         .exclude_spoken = settings_get_int("shuffle.exclude_spoken", UI_EXCLUDE_SPOKEN_DEFAULT),
@@ -703,7 +745,17 @@ void setting_ok(setting_t st)
     case ST_STOP_AFTER: if (S.player) player_set_stop_after(S.player, !player_stop_after(S.player)); break;
     case ST_DIM: setting_flip("display.dim", UI_DIM_DEFAULT); break;
     case ST_ON_CHARGING: setting_flip("display.on_charging", UI_ON_CHARGING_DEFAULT); break;
-    case ST_COVERS: settings_set_int("display.covers", (settings_get_int("display.covers", UI_COVERS_DEFAULT) + 1) & 3); break;
+    case ST_DARK_KEYS: push_ui(L_DARK_KEYS, "Keys with screen off", 0); break;
+    case ST_DARK_PLAY: case ST_DARK_TRACK: case ST_DARK_VOLUME: setting_flip(DARK_SETTINGS[st - ST_DARK_PLAY], 1); break;
+    case ST_COVERS:
+    {
+        int parts = covers_theme_parts() & (UI_COVERS_ALBUMS | UI_COVERS_SONGS), v = settings_get_int("display.covers", UI_COVERS_DEFAULT) & 3;
+        if (!covers_theme_parts()) { ui_toast("Current theme shows no covers in lists", 2000); break; }
+        /* (a theme whose albums are a grid: the songs' part alone, on and off, the albums' kept for other themes) */
+        if (parts == UI_COVERS_ALBUMS || parts == UI_COVERS_SONGS) settings_set_int("display.covers", v ^ parts);
+        else settings_set_int("display.covers", (v + 1) & 3);
+        break;
+    }
     case ST_ALBUM_FLOW: {
         int v = settings_get_int("display.album_flow", UI_ALBUM_FLOW_DEFAULT);
         settings_set_int("display.album_flow", v >= 0 && v < 2 ? v + 1 : 0);
@@ -716,6 +768,7 @@ void setting_ok(setting_t st)
         ui_toast("<Play> shows or hides. <Menu>: Move", 2500);
         break;
     case ST_WRAP: setting_flip("display.wrap", UI_WRAP_DEFAULT); break;
+    case ST_CLOCK_HOURS: settings_set_int("clock.hours", ui_clock_12h() ? 24 : 12); break;
     case ST_ALBUM_ARTISTS:
         settings_set_int("display.album_artists", !album_artists_on());
         library_set_album_artists(S.lib, album_artists_on());
@@ -748,12 +801,12 @@ void setting_ok(setting_t st)
         break;
     }
     case ST_PAUSE_UNPLUG: setting_flip("playback.pause_on_unplug", UI_PAUSE_ON_UNPLUG_DEFAULT); break;
-    case ST_SHUF_BY: case ST_SHUF_FRESH: case ST_SHUF_INTERLUDES: case ST_SHUF_WORKS: case ST_SHUF_SPOKEN: {
-        static const char *const key[] = {"shuffle.albums", "shuffle.freshness", "shuffle.skip_interludes",
+    case ST_SHUF_FRESH: case ST_SHUF_INTERLUDES: case ST_SHUF_WORKS: case ST_SHUF_SPOKEN: {
+        static const char *const key[] = {"shuffle.freshness", "shuffle.skip_interludes",
                                           "shuffle.keep_works", "shuffle.exclude_spoken"};
-        static const int def[] = {UI_SHUF_ALBUMS_DEFAULT, UI_SHUF_FRESH_DEFAULT, UI_SHUF_INTERLUDES_DEFAULT,
+        static const int def[] = {UI_SHUF_FRESH_DEFAULT, UI_SHUF_INTERLUDES_DEFAULT,
                                   UI_SHUF_WORKS_DEFAULT, UI_EXCLUDE_SPOKEN_DEFAULT};
-        int k = (int)(st - ST_SHUF_BY);
+        int k = (int)(st - ST_SHUF_FRESH);
         setting_flip(key[k], def[k]);
         shuffle_prefs_apply();
         if (S.player && player_shuffle(S.player)) ui_toast("From the next shuffle", 1500);

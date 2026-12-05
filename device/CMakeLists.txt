@@ -136,6 +136,8 @@ set_property(SOURCE main.c early.c output.c usbmode.c clockset.c updates.c radio
   ${ROOT}/app/ui/ui_theme_edit.c ${ROOT}/app/ui/ui_radio.c ${ROOT}/app/ui/ui_podcasts.c
   ${ROOT}/app/ui/ui_clock.c ${ROOT}/app/ui/ui_overlays.c ${ROOT}/app/ui/ui_typing.c
   ${ROOT}/app/ui/ui_scroll.c ${ROOT}/app/ui/ui_context.c ${ROOT}/app/ui/ui_settings.c
+  ${ROOT}/app/ui/ui_pane.c
+  ${ROOT}/app/ui/ui_grid.c
   APPEND PROPERTY COMPILE_OPTIONS -Os)
 # Link-time optimisation of the player's own code (the libraries are plain
 # objects): calls across its files inlined or dropped, 22 KB less. Each file

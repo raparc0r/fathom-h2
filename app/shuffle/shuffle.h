@@ -41,15 +41,16 @@ typedef enum {
 typedef struct {
     shuf_mode_t mode;
     int      freshness;       /* favour long-unheard songs (default on) */
-    double   w_fresh;         /* weight of freshness in the within-artist ordering */
+    double   w_fresh;         /* weight of freshness in the within-artist ordering (each weight: 0..8) */
     double   w_skip;          /* weight of the early-skip rate */
-    double   w_recent;        /* how far (0..1 of the cycle) a song heard today is pushed back */
+    double   w_recent;        /* how far (in cycles) a song heard today is pushed back */
     int      skip_interludes; /* drop tracks shorter than interlude_ms (default on) */
     uint32_t interlude_ms;
     int      keep_units;      /* honour shuf_track_t.unit (default off) */
     int      exclude_spoken;  /* drop SHUF_F_SPOKEN tracks (default off) */
     int64_t  now;             /* unix seconds, for freshness */
-    uint32_t seam;            /* first `seam` units avoid the previous cycle's tail */
+    uint32_t seam;            /* first `seam` units avoid the previous cycle's tail (a third
+                                 of the units at most, 1 where 2+) */
     uint32_t max_artist_gap;  /* cap on required units between same-artist units */
     uint32_t max_album_gap;   /* cap on required units between same-album units */
     uint32_t repair_window;   /* how far ahead the repair pass looks for a swap */
@@ -62,7 +63,10 @@ void shuf_default_opts(shuf_opts_t *o, int64_t now);
  * Build a cycle over tracks[0..n). Writes indices into `tracks` to `out`
  * (capacity n) in play order and returns how many were written (tracks that
  * are excluded do not appear). prev_tail lists the track ids that ended the
- * previous cycle (may be NULL). Returns -1 on allocation failure.
+ * previous cycle, in the order they played, the last one last (may be NULL):
+ * its latest units stay out of the new cycle's first places, and its last
+ * ones count as the places before the first for the artist and album gaps.
+ * Returns -1 on allocation failure.
  * The same inputs and seed always give the same result.
  */
 long shuf_build(const shuf_track_t *tracks, size_t n, const shuf_opts_t *o,

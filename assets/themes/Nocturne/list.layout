@@ -1,7 +1,8 @@
 ; SPDX-License-Identifier: GPL-3.0-or-later
 ; Additional terms under GPLv3 section 7: see LICENSE.
 ; Nocturne's lists: rows of words alone, no covers, icons or marks; what plays
-; is the mint row, the selection a lavender pill.
+; is the mint row, the selected row marked by its name alone: lavender, bigger and bold
+; (the owner's asks; was a filled pill).
 [layout]
 format = 1
 
@@ -11,19 +12,24 @@ bg = bg
 [list]
 rows = 6
 gap = 2
-margin = 10
+margin = 0
+margin_right = 6            ; (the selected name's room ends short of the scroll bar)
 top = 6
 font = body
 value_font = value
-color = text
-value_color = text_muted
+color = #817E96              ; the rows not selected faint beside the text (#ECEAF5): 4.6 to 1, at the least allowed (4.5)
+value_color = #807D95        ; ...and what follows their names (text_muted, #A3A0B8, dimmer: 4.5 to 1 on the background, the least)
 color.current = signal
 value_color.current = signal
-selected_color = select_fg
+selected_color = select_bg
 cover = no
 icons = no
 mark = no
 
 [selection]
-style = pill
+style = none
+bold = yes                  ; the selected row's name a size up and heavier
+size = 24
 bg = select_bg
+line = 2
+radius = 0

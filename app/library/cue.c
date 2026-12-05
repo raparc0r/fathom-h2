@@ -3,6 +3,7 @@
 #include "library/cue.h"
 #include "core/path.h"
 #include "core/utf8.h"
+#include "library/tags.h"
 #include "library/text.h"
 
 #include <ctype.h>
@@ -114,11 +115,11 @@ static void file_name(const char *p, const char *end, char *out, size_t cap)
     value(p, end, out, cap);
 }
 
-static void rg_value(const char *p, const char *end, float *v)
+static double rg_value(const char *p, const char *end)
 {
     char b[32];
     value(p, end, b, sizeof b);
-    *v = (float)strtod(b, NULL);
+    return strtod(b, NULL);
 }
 
 /* A TRACK's number, 1 to 99 as on a CD, or 0: none on its line, or one a
@@ -204,15 +205,16 @@ int cue_parse(const char *text, size_t len, cue_sheet_t *out)
             } else if (is_word(k, ke, "COMPOSER")) {
                 char *dst = tr ? tr->songwriter : out->songwriter;
                 if (!*dst) value(ke, end, dst, sizeof out->songwriter);
-            } else if (is_word(k, ke, "REPLAYGAIN_TRACK_GAIN")) {
-                if (tr) { rg_value(ke, end, &tr->rg_gain); tr->has_rg = 1; }
+            } else if (is_word(k, ke, "REPLAYGAIN_TRACK_GAIN")) {   /* (past ±24 dB: damaged, none: tags.h) */
+                double g = rg_value(ke, end);
+                if (tr && rg_gain_ok(g)) { tr->rg_gain = (float)g; tr->has_rg = 1; }
             } else if (is_word(k, ke, "REPLAYGAIN_TRACK_PEAK")) {
-                if (tr) rg_value(ke, end, &tr->rg_peak);
+                if (tr) tr->rg_peak = (float)rg_value(ke, end);
             } else if (is_word(k, ke, "REPLAYGAIN_ALBUM_GAIN")) {
-                rg_value(ke, end, &out->rg_album_gain);
-                out->has_rg_album = 1;
+                double g = rg_value(ke, end);
+                if (rg_gain_ok(g)) { out->rg_album_gain = (float)g; out->has_rg_album = 1; }
             } else if (is_word(k, ke, "REPLAYGAIN_ALBUM_PEAK")) {
-                rg_value(ke, end, &out->rg_album_peak);
+                out->rg_album_peak = (float)rg_value(ke, end);
             }
         }
         /* CATALOG, CDTEXTFILE, FLAGS, ISRC, PREGAP, POSTGAP: nothing we show or need */

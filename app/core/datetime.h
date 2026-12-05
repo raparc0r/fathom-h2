@@ -23,6 +23,9 @@ enum { DT_YEAR, DT_MONTH, DT_DAY, DT_HOUR, DT_MIN, DT_FIELDS };
 #define DT_YEAR_MAX 2099
 /* Where setting it starts while the clock isn't set: 2026-01-01 00:00 UTC */
 #define DT_START 1767225600LL
+/* The first second past DT_YEAR_MAX, 2100-01-01 00:00 UTC: a kept time from
+ * then on is damaged (no clock is set that far) */
+#define DT_END 4102444800LL
 
 int dt_days_in_month(int year, int mon);
 /* Days from 1970-01-01 to year-mon-day (proleptic Gregorian; Howard

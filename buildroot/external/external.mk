@@ -1,5 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
-# Additional terms under GPLv3 section 7: see LICENSE.
+# SPDX-License-Identifier: GPL-2.0-or-later
 include $(sort $(wildcard $(BR2_EXTERNAL_FATHOM_PATH)/package/*/*.mk))
 
 # aptX for bluez-alsa through libfreeaptx (LGPL), not Buildroot's libopenaptx,
@@ -11,6 +10,26 @@ include $(sort $(wildcard $(BR2_EXTERNAL_FATHOM_PATH)/package/*/*.mk))
 # OpenSSL): the option is in FFMPEG_EXTRACONF; the dependency goes here.
 ifeq ($(BR2_PACKAGE_FFMPEG)$(BR2_PACKAGE_MBEDTLS),yy)
 $(FFMPEG_TARGET_CONFIGURE): | mbedtls
+endif
+
+# Two builds of one commit make the same kernel image (buildroot/build.sh
+# gives the commit's time as SOURCE_DATE_EPOCH): the initramfs inside it is
+# the same when every file in it has that time (the files are copied afresh
+# for each build, and /init and /dev/console made again) and cpio leaves out
+# the inode and device numbers, which change with each copy. What Buildroot's
+# BR2_REPRODUCIBLE does for it (fs/common.mk, fs/cpio/cpio.mk), without the
+# rest of that option. /run and /tmp are emptied first, as Buildroot does
+# just after these hooks, so that emptying them changes no time. (Debian's
+# cpio, in the build container, knows --reproducible.)
+ifneq ($(SOURCE_DATE_EPOCH),)
+ifneq ($(BR2_REPRODUCIBLE),y)
+define FATHOM_CPIO_SAME_TIMES
+	find $(TARGET_DIR)/run/ $(TARGET_DIR)/tmp/ -mindepth 1 -prune -print0 | xargs -0r rm -rf --
+	find $(TARGET_DIR) -print0 | xargs -0 -r touch -hd @$(SOURCE_DATE_EPOCH)
+endef
+ROOTFS_CPIO_PRE_GEN_HOOKS += FATHOM_CPIO_SAME_TIMES
+ROOTFS_CPIO_OPTS += --reproducible
+endif
 endif
 
 ifeq ($(BR2_PACKAGE_BLUEZ_ALSA)$(BR2_PACKAGE_LIBFREEAPTX),yy)

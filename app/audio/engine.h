@@ -31,6 +31,8 @@ typedef struct {
                                   * take its format); track_id is that track's */
     int            error_output; /* ...because the output can't take its format (not the file) */
     int            error_memory; /* ...because opening it needs more memory than there is (an MP4 hours long) */
+    int            error_why;    /* ...why, as the decoder said (DECODER_WHY_*), 0: not said */
+    int            error_cover;  /* ...because its tags (a very big cover) need more memory than there is (Ogg Vorbis) */
     unsigned       stop_seq;     /* +1 each time playback stops by itself (ended or error) */
     int            output_lost;  /* a write or open failed (device gone); the engine paused */
     int            starting;     /* a track is about to start (engine_play not yet taken up) */
@@ -113,7 +115,7 @@ void engine_set_dop(engine_t *e, int on);
 /* Crossfeed for headphones (audio/crossfeed.h: XF_OFF, XF_LIGHT...), on stereo
  * PCM from the next chunk; on, the output is at least 24-bit, as with the EQ. */
 void engine_set_crossfeed(engine_t *e, int level);
-/* Stereo width, in percent (audio/width.h): 0 mono, 100 as recorded, up to 150. */
+/* Stereo width, in percent (audio/width.h): 0 mono, 100 as recorded, up to WIDTH_MAX (200). */
 void engine_set_width(engine_t *e, int pct);
 /* A fade (0..1) applied on top of the gain: the sleep timer's. 1.0 = none. */
 void engine_set_fade(engine_t *e, float fade);
@@ -134,6 +136,10 @@ int engine_status_try(engine_t *e, eng_status_t *st);
  * nothing to show (paused, stopped, DSD over PCM, nothing yet). */
 void engine_meter_on(engine_t *e, int on);
 int engine_meter(engine_t *e, uint8_t *out);
+/* `on` is what is measured (METER_WANT_*: 1, the bands; 2, the music's level; 3, both).
+ * engine_level: the level of what is heard now (meter_levels: both channels', the left's, the
+ * right's, 0..100); 1, or 0 as engine_meter (DSD over PCM: nothing, so 0 is shown) */
+int engine_level(engine_t *e, uint8_t out[3]);
 /* What the output runs at now (its describe(); "" when it's closed). */
 void engine_describe_output(engine_t *e, char *out, int cap);
 /* The calling thread first in line for the CPU (1: audio's playback threads)

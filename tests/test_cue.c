@@ -70,6 +70,17 @@ static void test_parser(void)
     CHECK(!S.tracks[2].title[0] && !S.tracks[2].performer[0]);      /* missing: left empty */
     CHECK(cue_file_tracks(&S, 0) == 3);
 
+    /* a gain past ±24 dB: a damaged one, none (tags.h); a sound one after it on
+     * the same track still taken, a damaged one after a sound one not over it */
+    CHECK(parse("REM REPLAYGAIN_ALBUM_GAIN +1000 dB\n"
+                "FILE \"a.flac\" WAVE\n"
+                "TRACK 01 AUDIO\nREM REPLAYGAIN_TRACK_GAIN -30.00 dB\nINDEX 01 00:00:00\n"
+                "TRACK 02 AUDIO\nREM REPLAYGAIN_TRACK_GAIN +99 dB\nREM REPLAYGAIN_TRACK_GAIN -1.50 dB\nINDEX 01 00:10:00\n"
+                "TRACK 03 AUDIO\nREM REPLAYGAIN_TRACK_GAIN +2.00 dB\nREM REPLAYGAIN_TRACK_GAIN nan\nINDEX 01 00:20:00\n") == 3);
+    CHECK(!S.has_rg_album && !S.tracks[0].has_rg);
+    CHECK(S.tracks[1].has_rg && S.tracks[1].rg_gain == -1.5f);
+    CHECK(S.tracks[2].has_rg && S.tracks[2].rg_gain == 2.0f);
+
     /* a UTF-8 BOM; no album fields at all; an unquoted FILE name with spaces */
     CHECK(parse("\xEF\xBB\xBF" "FILE My Album.flac WAVE\nTRACK 1 AUDIO\nTITLE \"Caf\xC3\xA9\"\nINDEX 1 0:0:0\n"
                 "TRACK 2 AUDIO\nINDEX 01 00:01:00\n") == 2);

@@ -34,23 +34,10 @@
 # (first, and cheap: most events are something else's)
 [ "$1" = check ] || [ "$SUBSYSTEM/$DEVTYPE" = block/disk ] || exit 0
 
-. /usr/lib/fathom/card.sh               # (MNT, CARD_OUT, card_mount, card_wait, ...)
+. /usr/lib/fathom/card.sh               # (MNT, CARD_OUT, card_mount, card_wait, cardout_stop, ...)
 LUN=/sys/kernel/config/usb_gadget/fathom/functions/mass_storage.0/lun.0
 
 say() { logger -t sdcard "$1"; echo "sdcard: $1" >> /tmp/fathom-player.log; }
-
-# fathom-cardout gone (it gives the screen up as it exits: the player needs it)
-hide() {
-    [ -f $CARDOUT_PID ] || return 0
-    p=$(cat $CARDOUT_PID)
-    rm -f $CARDOUT_PID
-    kill "$p" 2>/dev/null || return 0
-    for i in 1 2 3 4 5 6 7 8 9 10; do
-        kill -0 "$p" 2>/dev/null || return 0
-        sleep 0.1
-    done
-    kill -9 "$p" 2>/dev/null
-}
 
 stop_all() {
     touch $CARD_OUT
@@ -109,7 +96,7 @@ add)
     fi
     rm -f $CARD_OUT
     say "card back ($dev): starting Fathom"
-    hide
+    cardout_stop                        # (the screen given back: the player needs it)
     touch /tmp/fathom-rescan            # (the player: a scan once it's up)
     # As at boot, with init's environment rather than this event's
     env -i HOME=/ PATH=/sbin:/usr/sbin:/bin:/usr/bin SHELL=/bin/sh USER=root TERM=linux \

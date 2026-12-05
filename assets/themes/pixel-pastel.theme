@@ -18,9 +18,10 @@ mode        = #CBB8FF
 battery     = #FFD1A8
 warning     = #FFF0A3
 danger      = #FF8FA3
+artist      = #A8F0D1        ; pastel green, on Now Playing and after an album's or a song's name in lists (as Studio Pastel)
 
 [font]
-family      = arkpixel        ; Ark Pixel 10 px proportional, 2x
+family      = galmuri         ; Galmuri 7, 2x (16 px; titles 3x, 24): as tall as Ark Pixel at 20, narrower (the owner's pick)
 
 [shape]
 selection   = pill
@@ -28,7 +29,7 @@ corner      = stepped
 radius      = 0
 shadow      = hard
 progress    = segments
-cursor      = arrow
+cursor      = none         ; (no arrow on the selected row: its room goes to the words; the owner's ask)
 playing     = equalizer
 motion      = stepped
 

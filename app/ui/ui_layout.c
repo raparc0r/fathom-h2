@@ -45,6 +45,26 @@ static int radius_of(const layout_elem_t *e) { return lay_radius(e->radius); }
 
 static uint32_t rgb(layout_color_t c) { return layout_rgb(c, T()); }
 
+/* a pixel's three colours apart (r 5 bits, g 6, b 5), and together again */
+#define R5(p) ((p) >> 11)
+#define G6(p) (((p) >> 5) & 63)
+#define B5(p) ((p) & 31)
+
+/* A fill of an element's that runs to `to` (not set: one colour), as its gradient says */
+static void grad(lv_obj_t *o, layout_color_t to, int horizontal) { fill_to(o, to.set, to.set ? rgb(to) : 0, horizontal); }
+
+/* k of n of the way from colour a to colour b (a bar's segment in a gradient: the colour at its place) */
+static uint32_t mix(uint32_t a, uint32_t b, int k, int n)
+{
+    if (n <= 0) return a;
+    uint32_t out = 0;
+    for (int sh = 0; sh <= 16; sh += 8) {
+        int ca = (int)(a >> sh & 255), cb = (int)(b >> sh & 255);
+        out |= (uint32_t)(ca + (cb - ca) * k / n) << sh;
+    }
+    return out;
+}
+
 /* An element's border ("border = 2"): a box's at its edges; any other's drawn over
  * its edge, inside its box, what is in it left where it was (its padding less the
  * border's width, which LVGL adds to it) */
@@ -86,6 +106,13 @@ static void part_at(lay_part_t *p, int x, int y, int w, int h)
     p->h = h;
 }
 
+/* The music's level an element shows (LSRC_LEVEL...: a bar's, a dial's, a strip's), or -1: none */
+static int level_src(const layout_elem_t *e)
+{
+    int s = e->kind == LK_IMAGE ? e->follow - 1 : e->kind == LK_PROGRESS || e->kind == LK_DIAL ? e->source : -1;
+    return s >= LSRC_LEVEL ? s : -1;
+}
+
 /* A value a bar or a dial shows (LSRC_*), at no less than none and no more than all of it: its max */
 static int source_at(const lay_values_t *val, int src, int *at)
 {
@@ -110,6 +137,12 @@ static void place(lv_obj_t *o, const layout_elem_t *e, int x, int y)
 }
 
 static int text_top(const lay_view_t *v, int i);
+
+/* How tall a text of several lines is at most: that many lines, and the room between them */
+static int lines_full_h(const layout_elem_t *e, const lv_font_t *f)
+{
+    return e->lines * lv_font_get_line_height(f) + (e->lines - 1) * e->line_space;
+}
 
 /* How tall a text is at most: its box as built (the lines it may take, or the
  * h it was given), or a line. (Built already: it is before what is placed
@@ -141,7 +174,8 @@ static int text_top(const lay_view_t *v, int i)
     const lv_font_t *f = font_of(e, e->font);
     int x, y, w, h, lh = lv_font_get_line_height(f);
     layout_place(e, v->W, v->H, -1, -1, &x, &y, &w, &h);
-    if (e->y == LAYOUT_UNSET && e->bottom != LAYOUT_UNSET && h < 0) y = v->H - e->bottom - lh;   /* one line, from the bottom */
+    if (e->y == LAYOUT_UNSET && e->bottom != LAYOUT_UNSET && h < 0)   /* from the bottom: one line, or the most it may take */
+        y = v->H - e->bottom - (e->lines ? lines_full_h(e, f) : lh);
     if (e->below >= 0) y = below_top(v, e);
     if (e->between[0] >= 0) {
         /* half way between the first's baseline and the second's capitals
@@ -176,7 +210,7 @@ static void build_text(lay_view_t *v, int i)
     layout_place(e, v->W, v->H, -1, -1, &x, &y, &w, &h);
     y = text_top(v, i);
     if (e->h_font >= 0) h = -1;
-    if (e->lines) h = e->lines * lh + (e->lines - 1) * lv_obj_get_style_text_line_space(o, 0);   /* (as tall as that many lines) */
+    if (e->lines) h = lines_full_h(e, p->font);   /* (as tall as that many lines) */
     if (e->ends_before >= 0) w = v->W - x - 80;                /* (until the first update says where it ends) */
     border_make(o, e);
     int b = e->border;
@@ -199,7 +233,7 @@ static void build_text(lay_view_t *v, int i)
             /* The line's whole height (its accents and descenders' room) inside, even
              * where the box is a little lower than the line: else the line didn't fit
              * the box's height, and scrolling (overflow = scroll) moved it up and down
-             * though it fitted across (Side A's artist and album, between the label's
+             * though it fitted across (Side B's artist and album, between the label's
              * lines). The box itself, and a bg drawn in it, keep their height. */
             lv_obj_set_style_pad_bottom(o, LV_MIN(0, h - top - lh) - b, 0);
         }
@@ -209,6 +243,7 @@ static void build_text(lay_view_t *v, int i)
     int has_bg = e->bg.set || e->border;           /* (a ground of its own, or only in a state, or a border: its corners either way) */
     for (int s = 0; s < e->n_state; s++) has_bg |= e->state[s].prop == LP_BG;
     if (e->bg.set) fill(o, rgb(e->bg));
+    if (e->bg_to.set) grad(o, e->bg_to, e->grad_h);
     if (has_bg) lv_obj_set_style_radius(o, radius_of(e), 0);
     if (e->overflow == LOVER_SCROLL) marquee_calm(o);
     lv_label_set_text(o, "");
@@ -332,27 +367,69 @@ static void build_progress_text(lay_view_t *v, const layout_elem_t *e, lay_part_
     p->lit = -1;
 }
 
+static int bar_upright(const layout_elem_t *e) { return e->direction == LDIR_UP || e->direction == LDIR_DOWN; }
+
+/* A bar of the music's level that holds its peak (peak = yes): a moment at the highest it has
+ * been, then falling to the level, as a meter's peaks do */
+static int bar_peak(const layout_elem_t *e) { return e->kind == LK_PROGRESS && e->peak && e->source >= LSRC_LEVEL; }
+
+/* A bar's length: across, or down for one that fills up or down */
+static int bar_len(const lay_part_t *p, const layout_elem_t *e) { return bar_upright(e) ? p->h : p->w; }
+
+/* The point on a bar's middle line `d` px from the end it fills from (its knob's middle, its marker's place) */
+static void bar_point(const lay_part_t *p, const layout_elem_t *e, int d, int *x, int *y)
+{
+    *x = p->x + (e->direction == LDIR_LEFT ? p->w - d : e->direction == LDIR_RIGHT ? d : p->w / 2);
+    *y = p->y + (e->direction == LDIR_UP ? p->h - d : e->direction == LDIR_DOWN ? d : p->h / 2);
+}
+
+/* A bar's part done, `d` px of it from the end it fills from: its box in the bar, and its picture
+ * kept where the bar is (cut where the bar has got to, not squeezed) */
+static void bar_done(lay_part_t *p, const layout_elem_t *e, int d)
+{
+    int x = e->direction == LDIR_LEFT ? p->w - d : 0, y = e->direction == LDIR_UP ? p->h - d : 0;
+    lv_obj_set_pos(p->fill, x, y);
+    lv_obj_set_size(p->fill, bar_upright(e) ? p->w : d, bar_upright(e) ? d : p->h);
+    if (p->done) lv_obj_set_pos(p->done, -x, -y);
+}
+
 static void build_progress(lay_view_t *v, const layout_elem_t *e, lay_part_t *p)
 {
     if (e->style == LSTYLE_TEXT) { build_progress_text(v, e, p); return; }
     int x, y, w, h;
     layout_place(e, v->W, v->H, 0, 0, &x, &y, &w, &h);
     part_at(p, x, y, w, h);
-    p->segments = e->style == LSTYLE_SEGMENTS || (e->style == LSTYLE_THEME && T()->progress_segments);
+    const lv_image_dsc_t *track = lay_picture(v->l, e->bar_bg), *done = lay_picture(v->l, e->bar_image);
+    /* (a bar of pictures is one bar, whatever the theme's progress) */
+    p->segments = e->style == LSTYLE_SEGMENTS || (e->style == LSTYLE_THEME && T()->progress_segments && !e->bar_image && !e->bar_bg);
     p->obj = box(v->parent, x, y, w, h);
-    p->fill = box(p->obj, 0, 0, 0, h);
-    fill(p->obj, rgb(e->bg));
-    fill(p->fill, rgb(e->color));
+    if (track) {                                           /* (its track a picture, whole, under the part done) */
+        lv_obj_set_pos(image(p->obj, track), 0, 0);
+        p->bg_pic = 1;
+    } else {
+        fill(p->obj, rgb(e->bg));
+        grad(p->obj, e->bg_to, e->grad_h);                 /* (the track, and the part done: each its own run) */
+    }
+    p->fill = box(p->obj, 0, 0, 0, 0);                     /* (children are cut at their parent's edges: the picture too) */
+    if (done) p->done = image(p->fill, done);
+    else {
+        fill(p->fill, rgb(e->color));
+        grad(p->fill, e->color_to, e->grad_h);
+    }
+    bar_done(p, e, 0);
     lv_obj_set_style_radius(p->obj, radius_of(e), 0);      /* (theme, pill or px; square unless corners are round) */
     lv_obj_set_style_radius(p->fill, radius_of(e), 0);
     border_make(p->obj, e);                                /* (over the bar and what is done of it) */
     show(p->obj, !p->segments);
-    /* as segments: a pixel taller each way than the bar they stand for */
-    int n = e->segments, seg_w = (w - (n - 1) * e->gap) / n;
-    if (seg_w < 1) seg_w = 1;
+    /* as segments: a pixel taller each way than the bar they stand for (wider, up or down), the first
+     * at the end it fills from */
+    int n = e->segments, up = bar_upright(e), seg = ((up ? h : w) - (n - 1) * e->gap) / n;
+    if (seg < 1) seg = 1;
     p->seg = p->segments ? calloc((size_t)n, sizeof *p->seg) : NULL;
     for (int i = 0; p->seg && i < n; i++) {
-        p->seg[i] = box(v->parent, x + i * (seg_w + e->gap), y - 1, seg_w, h + 2);
+        int j = e->direction == LDIR_LEFT || e->direction == LDIR_UP ? n - 1 - i : i;   /* (its place, from the left or the top) */
+        p->seg[i] = up ? box(v->parent, x - 1, y + j * (seg + e->gap), w + 2, seg)
+                       : box(v->parent, x + j * (seg + e->gap), y - 1, seg, h + 2);
         fill(p->seg[i], rgb(e->bg));
     }
     if (!p->seg) p->segments = 0;
@@ -362,14 +439,23 @@ static void build_progress(lay_view_t *v, const layout_elem_t *e, lay_part_t *p)
         p->knob = image(v->parent, knob);
         p->knob_w = (int)knob->header.w;
         p->knob_h = (int)knob->header.h;
-        p->knob_x = x - p->knob_w / 2;
-        lv_obj_set_pos(p->knob, p->knob_x, y + h / 2 - p->knob_h / 2);
+        bar_point(p, e, 0, &p->knob_x, &p->knob_y);
+        p->knob_x -= p->knob_w / 2;
+        p->knob_y -= p->knob_h / 2;
+        lv_obj_set_pos(p->knob, p->knob_x, p->knob_y);
     }
-    /* seeking with the wheel: where <Play> would jump to */
-    p->marker = box(v->parent, x, y - 5, 3, h + 10);
+    /* seeking with the wheel: where <Play> would jump to (a line across the bar) */
+    p->marker = up ? box(v->parent, x - 5, y, w + 10, 3) : box(v->parent, x, y - 5, 3, h + 10);
+    if ((bar_peak(e) && !p->segments) || e->marker == LAYOUT_MARKER_SQUARE) {   /* (a level bar's peak, or a square seek
+                                                                                     * marker: a square as thick as the bar) */
+        lv_obj_set_size(p->marker, up ? w : h, up ? w : h);
+        fill(p->marker, rgb(e->marker_color));
+        lv_obj_set_style_radius(p->marker, radius_of(e), 0);
+    }
     show(p->marker, 0);
+    p->pk = 0;
     p->lit = p->fill_w = 0;
-    p->marker_x = x;
+    p->marker_x = -1;
 }
 
 static void translate(lv_obj_t *o, int dx, int dy)
@@ -648,6 +734,7 @@ static void build_box(lay_view_t *v, const layout_elem_t *e, lay_part_t *p)
     if (e->below >= 0) y = below_top(v, e);
     p->obj = box(v->parent, x, y, w, h);
     if (e->bg.set) fill(p->obj, rgb(e->bg));
+    grad(p->obj, e->bg_to, e->grad_h);
     lv_obj_set_style_radius(p->obj, radius_of(e), 0);
     border_make(p->obj, e);
     part_at(p, x, y, w, h);
@@ -677,6 +764,11 @@ static void build_image(lay_view_t *v, const layout_elem_t *e, lay_part_t *p)
     int x, y, w, h;
     layout_place(e, v->W, v->H, pw, ph, &x, &y, &w, &h);
     if (e->below >= 0) y = below_top(v, e);
+    if (e->level_with >= 0) {                  /* (where its text's first line is before anything is said: lay_update follows it) */
+        int ct, ch;
+        cap_metrics(v->part[e->level_with].font, &ct, &ch);
+        y = text_top(v, e->level_with) + ct + ch / 2 - ph / 2;
+    }
     if (e->frames) {
         /* a window a frame wide, the strip in it moved a frame at a time (lay_animate) */
         p->obj = box(v->parent, x, y, pw > 0 ? pw : 1, ph > 0 ? ph : 1);
@@ -701,9 +793,120 @@ static void build_image(lay_view_t *v, const layout_elem_t *e, lay_part_t *p)
     part_at(p, x, y, w, h);
 }
 
+/* A backdrop: a box of its bg (none: what is behind shows), the cover blurred in it while there is one */
+static void build_backdrop(lay_view_t *v, const layout_elem_t *e, lay_part_t *p)
+{
+    int x, y, w, h;
+    layout_place(e, v->W, v->H, 0, 0, &x, &y, &w, &h);
+    p->obj = box(v->parent, x, y, w, h);
+    if (e->bg.set) fill(p->obj, rgb(e->bg));
+    lv_obj_set_style_radius(p->obj, radius_of(e), 0);
+    v->bd_img = image(p->obj, NULL);
+    lv_obj_set_pos(v->bd_img, 0, 0);
+    lv_obj_set_style_radius(v->bd_img, radius_of(e), 0);   /* (its corners cut as its box's) */
+    show(v->bd_img, 0);                                     /* (until it has pixels, and a cover shows) */
+    v->bd = e;
+    part_at(p, x, y, w, h);
+}
+
+/* Fathom draws a backdrop on a grid of BD_CELL px squares: the cover cropped to the box's shape
+ * and averaged into it, darkened, blurred there (a box blur of `blur` squares, twice), and
+ * smoothed back up to the box's pixels with an ordered dither (no bands in 16-bit colour) */
+#define BD_CELL 4
+_Static_assert(BD_CELL == 4, "lay_backdrop's smoothing counts in 8ths of a square: 2 per pixel");
+
+/* One line of a channel blurred: each value the average of those r either side of it (the
+ * line's ends repeated past them), step apart in v; tmp holds the line */
+static void bd_blur_line(uint16_t *v, int n, int step, int r, uint16_t *tmp)
+{
+    for (int i = 0; i < n; i++) tmp[i] = v[i * step];
+    int sum = 0;
+    for (int j = -r; j <= r; j++) sum += tmp[j < 0 ? 0 : j >= n ? n - 1 : j];
+    for (int i = 0; i < n; i++) {
+        v[i * step] = (uint16_t)((sum + r) / (2 * r + 1));
+        int in = i + r + 1, out = i - r;
+        sum += tmp[in >= n ? n - 1 : in] - tmp[out < 0 ? 0 : out];
+    }
+}
+
+void lay_backdrop(lay_view_t *v, const uint16_t *art, int n)
+{
+    if (!v->bd) return;
+    const lay_part_t *p = &v->part[v->bd - v->l->el];
+    int w = p->w, h = p->h;
+    if (w < 1 || h < 1) return;
+    if (!v->bd_px) {
+        v->bd_px = malloc((size_t)w * h * 2);
+        if (!v->bd_px) return;                 /* (no room: its bg alone) */
+    }
+    int gw = (w + BD_CELL - 1) / BD_CELL, gh = (h + BD_CELL - 1) / BD_CELL;
+    uint16_t *g = malloc((size_t)gw * gh * 3 * 2 + (size_t)(gw > gh ? gw : gh) * 2);   /* r, g, b planes (0..255), a line */
+    if (!g) return;
+    uint16_t *tmp = g + (size_t)gw * gh * 3;
+    /* the part of the cover the box shows: all of its longer side, centred */
+    int m = w > h ? w : h, cw = n * w / m, ch = n * h / m, ox = (n - cw) / 2, oy = (n - ch) / 2;
+    int keep = 100 - v->bd->dim;
+    for (int gy = 0; gy < gh; gy++) {
+        int y0 = oy + gy * BD_CELL * ch / h, y1 = oy + (gy + 1) * BD_CELL * ch / h;
+        if (y1 > oy + ch) y1 = oy + ch;
+        if (y1 <= y0) y1 = y0 + 1;
+        if (y0 >= n) y0 = n - 1, y1 = n;
+        for (int gx = 0; gx < gw; gx++) {
+            int x0 = ox + gx * BD_CELL * cw / w, x1 = ox + (gx + 1) * BD_CELL * cw / w;
+            if (x1 > ox + cw) x1 = ox + cw;
+            if (x1 <= x0) x1 = x0 + 1;
+            if (x0 >= n) x0 = n - 1, x1 = n;
+            unsigned r = 0, gg = 0, b = 0, c = (unsigned)((y1 - y0) * (x1 - x0));
+            for (int sy = y0; sy < y1; sy++)
+                for (int sx = x0; sx < x1; sx++) {
+                    uint16_t q = art[sy * n + sx];
+                    r += R5(q) * 255 / 31; gg += G6(q) * 255 / 63; b += B5(q) * 255 / 31;
+                }
+            int at = gy * gw + gx;
+            g[at] = (uint16_t)(r * keep / (c * 100));
+            g[gw * gh + at] = (uint16_t)(gg * keep / (c * 100));
+            g[2 * gw * gh + at] = (uint16_t)(b * keep / (c * 100));
+        }
+    }
+    for (int k = 0; k < 3; k++) {              /* blurred: across, down, twice (near enough a Gaussian's softness) */
+        uint16_t *pl = g + (size_t)k * gw * gh;
+        for (int pass = 0; pass < 2; pass++) {
+            for (int y = 0; y < gh; y++) bd_blur_line(pl + y * gw, gw, 1, v->bd->blur, tmp);
+            for (int x = 0; x < gw; x++) bd_blur_line(pl + x, gh, gw, v->bd->blur, tmp);
+        }
+    }
+    /* up to the box's pixels: each between the four squares' middles around it (in 8ths of a square),
+     * in 64ths of a level, then cut to 5 and 6 bits at a 4 x 4 pattern of thresholds */
+    static const uint8_t BAYER[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
+    for (int y = 0; y < h; y++) {
+        int fy = 2 * y - (BD_CELL - 1), y0 = fy < 0 ? 0 : fy / 8, wy = fy < 0 ? 0 : fy & 7, y1 = y0 + 1 < gh ? y0 + 1 : y0;
+        for (int x = 0; x < w; x++) {
+            int fx = 2 * x - (BD_CELL - 1), x0 = fx < 0 ? 0 : fx / 8, wx = fx < 0 ? 0 : fx & 7, x1 = x0 + 1 < gw ? x0 + 1 : x0;
+            int d = BAYER[(y & 3) * 4 + (x & 3)];
+            unsigned c[3];
+            for (int k = 0; k < 3; k++) {
+                const uint16_t *pl = g + (size_t)k * gw * gh;
+                c[k] = (unsigned)((pl[y0 * gw + x0] * (8 - wx) + pl[y0 * gw + x1] * wx) * (8 - wy) +
+                                  (pl[y1 * gw + x0] * (8 - wx) + pl[y1 * gw + x1] * wx) * wy);   /* (0..255 * 64) */
+            }
+            unsigned r = (c[0] + d * 32 + 16) / 512, gg = (c[1] + d * 16 + 8) / 256, b = (c[2] + d * 32 + 16) / 512;
+            v->bd_px[y * w + x] = (uint16_t)((r > 31 ? 31 : r) << 11 | (gg > 63 ? 63 : gg) << 5 | (b > 31 ? 31 : b));
+        }
+    }
+    free(g);
+    image_dsc(&v->bd_dsc, LV_COLOR_FORMAT_RGB565, w, h, v->bd_px, (size_t)w * h * 2);
+    lv_image_cache_drop(&v->bd_dsc);           /* (same descriptor, new pixels) */
+    if (lv_image_get_src(v->bd_img) != &v->bd_dsc) lv_image_set_src(v->bd_img, &v->bd_dsc);
+    else lv_obj_invalidate(v->bd_img);
+}
+
 void lay_build(lay_view_t *v, lv_obj_t *parent, const layout_t *l)
 {
     for (int i = 0; i < LAYOUT_MAX_ELEMS; i++) free(v->part[i].seg);
+    if (v->bd_px) {                            /* (the last layout's backdrop: its pixels go) */
+        lv_image_cache_drop(&v->bd_dsc);
+        free(v->bd_px);
+    }
     memset(v, 0, sizeof *v);
     lv_obj_clean(parent);
     v->l = l;
@@ -711,8 +914,14 @@ void lay_build(lay_view_t *v, lv_obj_t *parent, const layout_t *l)
     layout_cell(l, &v->W, &v->H);                             /* (Now Playing's without the header: the whole screen) */
     if (l->bg.set) fill(parent, rgb(l->bg));
     else lv_obj_set_style_bg_opa(parent, LV_OPA_TRANSP, 0);   /* (the header: what is behind it shows) */
+    grad(parent, l->bg_to, l->grad_h);                        /* (one colour again, if the last theme's ran to another) */
     const lv_image_dsc_t *back = lay_picture(l, l->image);
     if (back) lv_obj_set_pos(image(parent, back), 0, 0);     /* a picture behind everything */
+    for (int i = 0; i < l->n; i++)                            /* ...and a backdrop over it, under the rest */
+        if (l->el[i].kind == LK_BACKDROP && !v->bd) {
+            v->part[i].opa = 100;
+            build_backdrop(v, &l->el[i], &v->part[i]);
+        }
     for (int i = 0; i < l->n; i++) {
         const layout_elem_t *e = &l->el[i];
         lay_part_t *p = &v->part[i];
@@ -729,8 +938,9 @@ void lay_build(lay_view_t *v, lv_obj_t *parent, const layout_t *l)
         case LK_DIAL: build_dial(v, e, p); break;
         case LK_ICONS: build_icons(v, e, p); break;
         case LK_IMAGE: build_image(v, e, p); break;
-        default: break;
+        default: break;                        /* (a backdrop: made first) */
         }
+        v->n_level += level_src(e) >= 0;
     }
     if (!v->has_cover) {
         /* a layout without the cover: its parts are there all the same, unseen, for the code that fills them */
@@ -788,7 +998,11 @@ static void update_texts(lay_view_t *v, const lay_values_t *val, unsigned char *
         const layout_elem_t *e = &l->el[i];
         lay_part_t *p = &v->part[i];
         on[i] = p->obj && layout_shown(e, val->flags);
-        if (!on[i] || e->kind != LK_TEXT) continue;
+        if (e->kind != LK_TEXT) continue;
+        if (!on[i]) {                               /* (hidden by its when: nothing there, for what is placed by it) */
+            p->empty = 1;
+            continue;
+        }
         layout_expand(layout_str(l, (uint16_t)layout_v_in(e, LP_TEXT, val->flags, e->text)), val->text, buf, sizeof buf);
         if (e->upper) layout_upper(buf);
         p->empty = !buf[0];
@@ -863,6 +1077,15 @@ static void update_places(lay_view_t *v, const lay_values_t *val, unsigned char 
         text_span(v, e->gives_way, &b0, &b1);
         if (a1 + 6 > b0 && b1 + 6 > a0) on[i] = 0;
     }
+    /* a text of several lines placed from the bottom: its last line stays, the first is as high as it takes */
+    for (int i = 0; i < l->n; i++) {
+        const layout_elem_t *e = &l->el[i];
+        lay_part_t *p = &v->part[i];
+        if (!p->obj || e->kind != LK_TEXT || !e->lines || e->y != LAYOUT_UNSET || e->bottom == LAYOUT_UNSET || e->below >= 0)
+            continue;
+        int y = v->H - e->bottom - (on[i] ? text_now_h(v, i) : p->h);
+        if (y != p->y) { place(p->obj, e, p->x, y); p->y = y; }
+    }
     /* what is placed below a text: under the lines it takes now, or in its place when it
      * shows nothing. In the file's order: a text placed so may have another below it. */
     for (int i = 0; i < l->n; i++) {
@@ -892,6 +1115,17 @@ static void update_places(lay_view_t *v, const lay_values_t *val, unsigned char 
         int th = t->h > 0 ? t->h : text_now_h(v, e->right_of);
         int y = t->y + (th - p->h) / 2;
         if (x != p->x || y != p->y) { lv_obj_set_pos(p->obj, x, y); p->x = x; p->y = y; }
+    }
+    /* a picture level with a text's first line: centred on its capitals, wherever that line is now */
+    for (int i = 0; i < l->n; i++) {
+        const layout_elem_t *e = &l->el[i];
+        lay_part_t *p = &v->part[i];
+        if (!p->obj || e->level_with < 0) continue;
+        const lay_part_t *t = &v->part[e->level_with];
+        int ct, ch;
+        cap_metrics(t->font, &ct, &ch);
+        int y = t->y + ct + ch / 2 - p->h / 2;
+        if (y != p->y) { lv_obj_set_y(p->obj, y); p->y = y; }
     }
 }
 
@@ -945,17 +1179,39 @@ static int update_progress(lay_part_t *p, const layout_elem_t *e, const lay_valu
         return 1;
     }
     if (p->segments) {
-        int lit = max > 0 ? e->segments * at / max : 0;
-        for (int k = 0; k < e->segments; k++) {
-            fill(p->seg[k], k < lit ? ink : track);
+        int lit = max > 0 ? e->segments * at / max : 0, n = e->segments;
+        /* (a gradient: across, each segment in the colour at its place; down, each runs top to bottom) */
+        uint32_t ink_to = e->color_to.set ? rgb(e->color_to) : ink, track_to = e->bg_to.set ? rgb(e->bg_to) : track;
+        int run = e->color_to.set || e->bg_to.set;
+        for (int k = 0; k < n; k++) {
+            uint32_t a = k < lit ? ink : track, b = k < lit ? ink_to : track_to;
+            if (run && e->grad_h) fill(p->seg[k], mix(a, b, k, n - 1));
+            else {
+                fill(p->seg[k], a);
+                if (run) fill_to(p->seg[k], a != b, b, 0);
+            }
             if (opa_new) lv_obj_set_style_opa(p->seg[k], lopa, 0);
             show(p->seg[k], on);
         }
+        if (bar_peak(e) && max > 0) {                  /* (the segment of its peak, above those lit) */
+            int top = e->segments * (int)(p->pk >> 8) / max;
+            if (top > n) top = n;
+            if (top > lit) fill(p->seg[top - 1], rgb(e->marker_color));
+        }
     } else {
-        int fw = max > 0 ? p->w * at / max : 0;
-        if (fw != p->fill_w) { lv_obj_set_width(p->fill, fw); p->fill_w = fw; }
-        fill(p->fill, ink);
-        fill(p->obj, track);
+        int fw = max > 0 ? bar_len(p, e) * at / max : 0;
+        if (fw != p->fill_w) { bar_done(p, e, fw); p->fill_w = fw; }
+        if (!p->done) {
+            /* (its far end, where the song has got, in color_to: the gradient turned round on a
+             * bar that fills to the left or up along it, as its segments are) */
+            int back = e->color_to.set && (e->grad_h ? e->direction == LDIR_LEFT : e->direction == LDIR_UP);
+            fill(p->fill, back ? rgb(e->color_to) : ink);
+            fill_to(p->fill, e->color_to.set, back ? ink : e->color_to.set ? rgb(e->color_to) : 0, e->grad_h);   /* (set again only if it changed: the cover's colours) */
+        }
+        if (!p->bg_pic) {
+            fill(p->obj, track);
+            grad(p->obj, e->bg_to, e->grad_h);
+        }
     }
     if (opa_new) {
         if (p->knob) lv_obj_set_style_opa(p->knob, lopa, 0);
@@ -963,16 +1219,41 @@ static int update_progress(lay_part_t *p, const layout_elem_t *e, const lay_valu
         if (p->segments) p->opa = opa;               /* (the bar itself: below) */
     }
     if (p->knob) {
-        int kx = p->x + (max > 0 ? p->w * at / max : 0) - p->knob_w / 2;
-        if (kx != p->knob_x) { lv_obj_set_x(p->knob, kx); p->knob_x = kx; }
+        int kx, ky;
+        bar_point(p, e, max > 0 ? bar_len(p, e) * at / max : 0, &kx, &ky);
+        kx -= p->knob_w / 2;
+        ky -= p->knob_h / 2;
+        if (kx != p->knob_x || ky != p->knob_y) { lv_obj_set_pos(p->knob, kx, ky); p->knob_x = kx; p->knob_y = ky; }
         show(p->knob, on);
+    }
+    if (bar_peak(e)) {                                /* (a solid bar's peak: its square, ending at the peak) */
+        if (!p->segments) {
+            int len = bar_len(p, e), d = max > 0 ? len * (int)(p->pk >> 8) / max : 0, side = bar_upright(e) ? p->w : p->h;
+            int up = on && max > 0 && d > (len * at / max) + side / 2 && d >= side;
+            show(p->marker, up);
+            if (up) {
+                int mx, my;
+                bar_point(p, e, d, &mx, &my);
+                if (bar_upright(e)) lv_obj_set_pos(p->marker, p->x, e->direction == LDIR_UP ? my : my - side);
+                else lv_obj_set_pos(p->marker, e->direction == LDIR_LEFT ? mx : mx - side, p->y);
+            }
+        }
+        return p->segments;
     }
     int mark = on && e->marker && e->source == LSRC_POSITION && val->marker >= 0 && max > 0;
     show(p->marker, mark);
     if (mark) {
-        int mx = p->x + p->w * val->marker / max - 1;
+        int mx, my, d = bar_len(p, e) * val->marker / max;
+        bar_point(p, e, d, &mx, &my);
         fill(p->marker, rgb(e->marker_color));
-        if (mx != p->marker_x) { lv_obj_set_x(p->marker, mx); p->marker_x = mx; }
+        if (d != p->marker_x) {                         /* (its middle line on the point, across the bar; a square's middle) */
+            if (e->marker == LAYOUT_MARKER_SQUARE) {
+                if (bar_upright(e)) lv_obj_set_pos(p->marker, p->x, my - p->w / 2);
+                else lv_obj_set_pos(p->marker, mx - p->h / 2, p->y);
+            } else if (bar_upright(e)) lv_obj_set_pos(p->marker, p->x - 5, my - 1);
+            else lv_obj_set_pos(p->marker, mx - 1, p->y - 5);
+            p->marker_x = d;
+        }
     }
     return p->segments;                               /* (the bar itself stays unseen) */
 }
@@ -1021,6 +1302,7 @@ void lay_update(lay_view_t *v, const lay_values_t *val)
 {
     const layout_t *l = v->l;
     if (l->bg.set && LCOL_IS_ART(l->bg.role)) fill(v->parent, rgb(l->bg));   /* (the cover's colour: it changes) */
+    if (l->bg_to.set && LCOL_IS_ART(l->bg_to.role)) grad(v->parent, l->bg_to, l->grad_h);
     unsigned char on[LAYOUT_MAX_ELEMS];
     update_texts(v, val, on);
     update_places(v, val, on);
@@ -1037,10 +1319,14 @@ void lay_update(lay_view_t *v, const lay_values_t *val)
         else if (e->kind == LK_DIAL) update_dial(p, e, val);
         else if (e->kind == LK_COVER) show(p->shadow, on[i] && v->cover.shadow_on);
         else if (e->kind == LK_IMAGE && !update_image(l, p, e, val)) on[i] = 0;
-        if (e->kind == LK_BOX || e->kind == LK_TEXT) {
+        else if (e->kind == LK_BACKDROP && v->bd == e)   /* (the cover blurred while the cover shows; else its bg) */
+            show(v->bd_img, v->bd_px && (val->flags & LAYOUT_BIT(LF_cover)));
+        if (e->kind == LK_BOX || e->kind == LK_TEXT || e->kind == LK_BACKDROP) {
             const layout_state_t *st = layout_state(e, LP_BG, val->flags);
-            if (st || e->bg.set) fill(p->obj, rgb(st ? st->color : e->bg));
-            else if (lv_obj_get_style_bg_opa(p->obj, 0) != LV_OPA_TRANSP)
+            if (st || e->bg.set) {
+                fill(p->obj, rgb(st ? st->color : e->bg));
+                if (e->bg_to.set) grad(p->obj, e->bg_to, e->grad_h);   /* (the cover's colours: they change) */
+            } else if (lv_obj_get_style_bg_opa(p->obj, 0) != LV_OPA_TRANSP)
                 lv_obj_set_style_bg_opa(p->obj, LV_OPA_TRANSP, 0);   /* (a state's ground over: none again) */
         }
         border_update(p->obj, e, val->flags);
@@ -1053,6 +1339,48 @@ void lay_update(lay_view_t *v, const lay_values_t *val)
         }
         show(p->obj, on[i]);
     }
+    /* its strips that move, shown now (one hidden by its when: no timer for it) */
+    int n = 0;
+    for (int i = 0; i < l->n; i++)
+        n += on[i] && v->part[i].strip && l->el[i].frames && (!l->el[i].follow || l->el[i].steps);
+    v->n_anim_on = n;
+    if (v->n_level) {                              /* (for lay_levels, between these) */
+        v->vals = *val;
+        memcpy(v->on, on, sizeof v->on);
+    }
+}
+
+#define LEVEL_PEAK_MS   700        /* a level bar's peak held before it falls (as a meter's) */
+#define LEVEL_PEAK_FALL 60         /* ...then falling so much of 100 a second */
+
+int lay_levels(lay_view_t *v, const int level[3], uint32_t ms)
+{
+    if (!v->l || !v->n_level) return 0;
+    int32_t dt = v->level_ms && ms > v->level_ms ? (int32_t)(ms - v->level_ms) : 40;
+    if (dt > 250) dt = 250;
+    v->level_ms = ms;
+    int32_t fall = LEVEL_PEAK_FALL * 256 * dt / 1000;
+    int busy = 0;
+    for (int k = 0; k < 3; k++) {
+        v->vals.num[LSRC_LEVEL + k] = level[k];
+        v->vals.max[LSRC_LEVEL + k] = 100;
+    }
+    for (int i = 0; i < v->l->n; i++) {
+        const layout_elem_t *e = &v->l->el[i];
+        lay_part_t *p = &v->part[i];
+        if (!p->obj || level_src(e) < 0) continue;
+        if (bar_peak(e)) {                         /* up with the level at once; held, then falling to it */
+            int32_t want = level[e->source - LSRC_LEVEL] << 8;
+            if (want >= p->pk) { p->pk = want; p->pk_at = ms; }
+            else if (ms - p->pk_at > LEVEL_PEAK_MS) { p->pk -= fall; if (p->pk < want) p->pk = want; }
+            busy |= p->pk > want;
+        }
+        if (!v->on[i]) continue;
+        if (e->kind == LK_PROGRESS) update_progress(p, e, &v->vals, 1);
+        else if (e->kind == LK_DIAL) update_dial(p, e, &v->vals);
+        else if (e->kind == LK_IMAGE) update_image(v->l, p, e, &v->vals);
+    }
+    return busy;
 }
 
 /* A box or picture drawn in each list row or tile, made in parent: placed in its cell (W x H,
@@ -1070,6 +1398,7 @@ lv_obj_t *lay_deco_make(lv_obj_t *parent, const layout_t *l, const layout_elem_t
     } else {
         o = box(parent, x, dy + y, w, h);
         if (e->bg.set) fill(o, rgb(e->bg));
+        grad(o, e->bg_to, e->grad_h);
     }
     lv_obj_set_style_radius(o, radius_of(e), 0);
     border_make(o, e);
@@ -1134,11 +1463,6 @@ void lay_marquee(lay_view_t *v, int on)
 }
 
 /* ---------- the cover at a layout's size ---------- */
-
-/* a pixel's three colours apart (r 5 bits, g 6, b 5), and together again */
-#define R5(p) ((p) >> 11)
-#define G6(p) (((p) >> 5) & 63)
-#define B5(p) ((p) & 31)
 
 void lay_scale_565(const uint16_t *src, int sn, uint16_t *dst, int dn)
 {

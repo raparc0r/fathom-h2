@@ -82,16 +82,15 @@ void power_off(const char *why)
  * now) can't be measured without the current. */
 #define BAT_HIST 32
 static struct { uint32_t s; int pct; } g_bat_hist[BAT_HIST];   /* when each percentage was first seen */
-static int g_bat_n, g_bat_last = -1;
+static int g_bat_n, g_bat_low = -1;   /* (g_bat_low: the lowest since on power, batlog_used_step) */
 int g_bat_pct = -1;
 
 static void battery_track(int pct, int on_power)
 {
     g_bat_pct = pct;
-    if (on_power) { g_bat_n = 0; g_bat_last = -1; return; }
-    if (g_bat_last >= 0 && pct < g_bat_last)
-        settings_set_int("battery.used", settings_get_int("battery.used", 0) + (g_bat_last - pct));
-    g_bat_last = pct;
+    int used = batlog_used_step(&g_bat_low, pct, on_power);
+    if (on_power) { g_bat_n = 0; return; }
+    if (used) settings_set_int("battery.used", settings_get_int("battery.used", 0) + used);
     if (g_bat_n && g_bat_hist[(g_bat_n - 1) % BAT_HIST].pct == pct) return;
     g_bat_hist[g_bat_n % BAT_HIST].s = clock_ms32() / 1000;
     g_bat_hist[g_bat_n % BAT_HIST].pct = pct;
@@ -134,12 +133,18 @@ void poll_battery(lv_timer_t *t)
     static int low_count;
     char cap[16], status[32], volt[24];
     if (sysfile_line(HW_BATTERY "capacity", cap, sizeof cap)) { ui_set_battery(-1, 0); return; }
-    int have_status = !sysfile_line(HW_BATTERY "status", status, sizeof status);   /* (read once: it was read for each) */
-    int charging = have_status && !strncmp(status, "Charging", 8);
+    /* (read once: it was read for each.) A status that can't be read this
+     * time leaves the last one standing: it read as unplugged, and charging
+     * mode switched the H2 off ("Unplugged") at one such read, the screen
+     * stopped staying on while charging, levelling stopped. */
+    static int was_charging;
+    int have_status = !sysfile_line(HW_BATTERY "status", status, sizeof status);
+    int charging = have_status ? !strncmp(status, "Charging", 8) : was_charging;
     int pct = atoi(cap);
     ui_set_battery(pct, charging);
     /* on power: charging, or full (or held) while plugged in */
-    g_charging = have_status && strncmp(status, "Discharging", 11) != 0;
+    if (have_status) g_charging = strncmp(status, "Discharging", 11) != 0;
+    was_charging = charging;
     battery_track(pct, g_charging);
 
     /* low-battery warnings, once each per discharge */
@@ -148,12 +153,15 @@ void poll_battery(lv_timer_t *t)
     else if (pct <= 5 && !warned5) { warned5 = warned10 = 1; ui_toast("Battery at 5 %: charge soon", 4000); }
     else if (pct <= 10 && !warned10) { warned10 = 1; ui_toast("Battery at 10 %", 3000); }
 
-    long uv = sysfile_line(HW_BATTERY "voltage_now", volt, sizeof volt) ? 0 : atol(volt);
-    if (!charging && uv > 0 && uv < LOW_BATTERY_UV) {
-        if (++low_count == 3) power_off("Battery empty: powering off");
-    } else {
-        low_count = 0;
-    }
+    /* Off at the third low reading in a row, by the same rule as the screens
+     * before the player (batlog_low_step: a status that couldn't be read
+     * isn't a low reading; it was one here). Asked again at each low reading
+     * after that, should the power-off have failed (power_off says so): it
+     * was asked at the third alone, and the H2 ran on until the PMIC cut it,
+     * mid-write. (power_off does nothing while one is under way.) */
+    int no_volt = sysfile_line(HW_BATTERY "voltage_now", volt, sizeof volt);
+    batlog_low_step(&low_count, have_status ? status : NULL, no_volt ? NULL : volt, LOW_BATTERY_UV);
+    if (low_count >= 3) power_off("Battery empty: powering off");
 }
 
 /* The battery history's note: the charge, and what drains it */

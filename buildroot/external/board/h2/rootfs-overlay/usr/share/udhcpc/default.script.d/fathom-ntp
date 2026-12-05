@@ -24,7 +24,18 @@ FAILS=$RUN/fathom-ntp-fails                # tries without an answer, so far
 WAITS="60 300 900 1800"                    # seconds before each next try (the last repeats)
 TRY=30                                     # seconds a try is given
 
-alive() { p=; read -r p 2>/dev/null < $LOCK/pid && [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
+# The loop's pid, $p, still the loop: a loop killed outright (for memory)
+# leaves its lock, and by the next address its number may be another
+# program's, which a USR1 or TERM meant for the loop would end. Its command
+# line is "/bin/sh", NUL, this script's path, NUL, "loop": read through tr,
+# as a shell's read may stop at the first NUL (bash's does) and see only
+# "/bin/sh". (A program run, at each address and its loss only.)
+alive() {
+    p=; read -r p 2>/dev/null < $LOCK/pid && [ -n "$p" ] && kill -0 "$p" 2>/dev/null || return 1
+    [ -r /proc/$p/cmdline ] || return 0
+    case "$(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null)" in *fathom-ntp*) return 0 ;; esac
+    return 1
+}
 
 if [ "$1" = loop ]; then
     mkdir $LOCK 2>/dev/null || exit 0      # (one running already)

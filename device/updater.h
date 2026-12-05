@@ -34,4 +34,9 @@ unsigned updater_seq(void);             /* changes when the state or progress do
 int  updater_busy(void);                /* downloading, unpacking or installing: stay awake */
 int  updater_installed(void);           /* installed: restart the H2 now */
 
+/* Before the stage's update.upt (Fathom's installer) replaces the card's: one
+ * there that isn't Fathom's is set aside (uninstall_keep_update). 0, 1 set
+ * aside, -1 it couldn't be. Also for an install finished at start. */
+int  updater_keep_update(const char *card, const char *stage);
+
 #endif

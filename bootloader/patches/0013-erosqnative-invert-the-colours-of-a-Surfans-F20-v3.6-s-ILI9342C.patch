@@ -1,0 +1,98 @@
+From: Fathom <fathom@localhost>
+Subject: [PATCH] erosqnative: invert the colours of a Surfans F20 v3.6's ILI9342C
+
+The F20 v3.6 has the ILI9342C (ID e30000) of the first Eros Q players on
+an AXP2101 board like the H2's, with a panel that is white by default and
+needs its colours inverted: without it the boot logo shows in negative
+until Linux's driver inverts the panel (its patch 0035), about a second
+later. Backported from Rockbox's c6fab89af5 ("erosqnative: add support
+for Surfans F20 v3.6 displays", Aidan MacDonald, 2026-11-17, after our
+pin): an ILI9342C on an AXP2101 board gets "inversion on" (0x21) before
+sleep out and display on. Unlike upstream, the GC9308's commands and both
+panels' delays stay as our pin has them, so the H2 starts as before.
+---
+--- a/firmware/target/mips/ingenic_x1000/erosqnative/lcd-erosqnative.c
++++ b/firmware/target/mips/ingenic_x1000/erosqnative/lcd-erosqnative.c
+@@ -7,6 +7,8 @@
+  *                     \/            \/     \/    \/            \/
+  *
+  * Copyright (C) 2021 Aidan MacDonald, Dana Conrad
++ * Changed for Fathom by m11n/raparc0r (2026-12-05): see bootloader/patches/
++ * at https://github.com/raparc0r/fathom-h2
+  *
+  * This program is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU General Public License
+@@ -341,6 +343,16 @@
+     LCD_INSTR_DAT,      0x32,
+     LCD_INSTR_DAT,      0x35,
+     LCD_INSTR_DAT,      0x0f,
++    LCD_INSTR_END,
++};
++
++static const uint32_t erosqnative_lcd_cmd_enable_color_invert[] = {
++    /* Enable color inversion - for Surfans v3.6 units */
++    LCD_INSTR_CMD,      0x21,
++    LCD_INSTR_END,
++};
++
++static const uint32_t erosqnative_lcd_cmd_on_ili9342c[] = {
+     /* Exit Sleep */
+     LCD_INSTR_CMD,      0x11,
+     LCD_INSTR_UDELAY,   120000,
+@@ -442,7 +454,17 @@
+             switch (eros_qn_lcd_id)
+             {
+             case 0xE30000:
+-                eros_qn_lcd_type = EROS_QN_LCDTYPE_ILI9342C;
++                /*
++                 * ILI9342 is used by HW1, HW2, and Surfans v3.6 "HW5" units
++                 * which otherwise look like HW4 units. So key off the PMU
++                 * type to decide if we need to enable color inversion or not.
++                 * (Fathom: from Rockbox's c6fab89af5, after our pin.)
++                 */
++                if (eros_qn_pmu_type == EROS_QN_PMU_AXP2101)
++                    eros_qn_lcd_type = EROS_QN_LCDTYPE_ILI9342C_INV;
++                else
++                    eros_qn_lcd_type = EROS_QN_LCDTYPE_ILI9342C;
++
+                 eros_qn_lcd_autodetected = true;
+                 break;
+ 
+@@ -476,6 +498,13 @@
+         {
+         case EROS_QN_LCDTYPE_ILI9342C:
+             lcd_exec_commands(&erosqnative_lcd_cmd_enable_ili9342c[0]);
++            lcd_exec_commands(&erosqnative_lcd_cmd_on_ili9342c[0]);
++            break;
++
++        case EROS_QN_LCDTYPE_ILI9342C_INV:
++            lcd_exec_commands(&erosqnative_lcd_cmd_enable_ili9342c[0]);
++            lcd_exec_commands(&erosqnative_lcd_cmd_enable_color_invert[0]);
++            lcd_exec_commands(&erosqnative_lcd_cmd_on_ili9342c[0]);
+             break;
+ 
+         case EROS_QN_LCDTYPE_GC9308:
+--- a/firmware/target/mips/ingenic_x1000/erosqnative/lcd-erosqnative.h
++++ b/firmware/target/mips/ingenic_x1000/erosqnative/lcd-erosqnative.h
+@@ -7,6 +7,8 @@
+  *                     \/            \/     \/    \/            \/
+  *
+  * Copyright (C) 2026 Aidan MacDonald
++ * Changed for Fathom by m11n/raparc0r (2026-12-05): see bootloader/patches/
++ * at https://github.com/raparc0r/fathom-h2
+  *
+  * This program is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU General Public License
+@@ -32,8 +34,9 @@
+ extern int eros_qn_lcd_autodetected;
+ 
+ /* supported LCD types */
+-#define EROS_QN_LCDTYPE_UNKNOWN   0
+-#define EROS_QN_LCDTYPE_ILI9342C  1
+-#define EROS_QN_LCDTYPE_GC9308    2
++#define EROS_QN_LCDTYPE_UNKNOWN         0
++#define EROS_QN_LCDTYPE_ILI9342C        1
++#define EROS_QN_LCDTYPE_GC9308          2
++#define EROS_QN_LCDTYPE_ILI9342C_INV    3       /* color inverted version */
+ 
+ #endif /* __LCD_EROSQNATIVE_H__ */

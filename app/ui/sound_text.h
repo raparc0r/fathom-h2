@@ -35,4 +35,13 @@ static inline void sound_text_limit_db(int db, char *out, size_t cap)
     else snprintf(out, cap, "%d dB", db);
 }
 
+/* The message when the wired output changes, something plugged in or out
+ * (never at a start): Line out plays at full level (0 dB, fixed), loud in
+ * headphones, so it says so, and a little longer. Its ms in *ms. */
+static inline const char *sound_text_route(int line_out, int *ms)
+{
+    *ms = line_out ? 3500 : 1200;
+    return line_out ? "Line out: full level, not for headphones" : "Headphones";
+}
+
 #endif

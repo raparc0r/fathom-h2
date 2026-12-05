@@ -63,6 +63,26 @@ int main(void)
     CHECK(!strcmp(out, "abcdef "));                       /* cut to the buffer */
     lang_fill(out, sizeof out, "%s %s %s", "a", NULL);
     CHECK(!strcmp(out, "a  "));                           /* a missing one: empty */
+    /* Cut to the buffer between characters, never inside one (a Japanese
+     * name, an emoji, or the translation's own text) */
+    lang_fill(out, 6, "%s", "ab\xE3\x81\x82\xE3\x81\x84", NULL);
+    CHECK_STR(out, "ab\xE3\x81\x82");                     /* (it fits whole) */
+    lang_fill(out, 7, "%s", "ab\xE3\x81\x82\xE3\x81\x84", NULL);
+    CHECK_STR(out, "ab\xE3\x81\x82");                     /* (one byte of the next: dropped) */
+    lang_fill(out, 8, "%s", "ab\xE3\x81\x82\xE3\x81\x84", NULL);
+    CHECK_STR(out, "ab\xE3\x81\x82");                     /* (two of its three) */
+    lang_fill(out, 5, "x%s!", "\xF0\x9F\x8E\xB5", NULL);
+    CHECK_STR(out, "x");                                  /* (three of an emoji's four) */
+    lang_fill(out, 6, "x%s!", "\xF0\x9F\x8E\xB5", NULL);
+    CHECK_STR(out, "x\xF0\x9F\x8E\xB5");
+    lang_fill(out, 3, "\xE6\x9B\xB2 %s", "1", NULL);
+    CHECK_STR(out, "");                                   /* (the format's own character) */
+    lang_fill(out, 5, "%s", "\xC3\xA9\xC3\xA9\xC3\xA9", NULL);
+    CHECK_STR(out, "\xC3\xA9\xC3\xA9");
+    lang_fill(out, 4, "%s", "\x80\x80\x80\x80\x80", NULL);
+    CHECK_STR(out, "\x80\x80\x80");                       /* (never UTF-8: cut as it comes) */
+    lang_fill(out, 4, "%s", "ab\xE3\x81\x82", NULL);
+    CHECK_STR(out, "ab");
 
     CHECK(lang_load(other) == 0 && !strcmp(tr("Settings"), "Einstellungen") && !strcmp(tr("Now playing"), "Now playing"));
     CHECK(lang_load(NULL) == 0 && !strcmp(tr("Settings"), "Settings") && lang_count() == 0);

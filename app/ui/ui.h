@@ -45,6 +45,8 @@ struct ui_fonts {
     const lv_font_t *head;   /* 15-16 px medium: header */
     const lv_font_t *icon;   /* list-size icons (Home): Tabler Icons, NULL = none */
     const lv_font_t *icon_big;   /* the same at 72 px: the radio's sign where a cover would be */
+    int px[5];               /* the sizes, px: meta, body, sub, title, head (THEME_PX_*) */
+    int value_px;            /* ...and value's */
 };
 
 /* Screen brightness levels (perceptual steps; the platform maps them to PWM). */
@@ -58,11 +60,16 @@ struct ui_fonts {
 #define UI_WRAP_DEFAULT            1   /* display.wrap: a list goes round, from its last row to its first and back */
 #define UI_DIM_DEFAULT             1   /* display.dim: dimmed 5 s before the screen goes off */
 #define UI_ON_CHARGING_DEFAULT     0   /* display.on_charging: the screen stays on while plugged in */
+/* Settings > Display > Keys with screen off: which of the player's own keys
+ * still act while the screen is off (display.dark_play, display.dark_track,
+ * display.dark_volume; each on unless turned off, as it always was). Power
+ * always does, and so do the headphones' buttons. */
+enum { UI_DARK_PLAY = 1, UI_DARK_TRACK = 2, UI_DARK_VOLUME = 4, UI_DARK_ALL = 7 };
+unsigned ui_dark_keys(void);   /* the mask of those on, read from the settings */
 #define UI_TRANSPORT_DEFAULT       0   /* sound.transport: the USB DAC's transport mode */
 #define UI_PAUSE_ON_UNPLUG_DEFAULT 1   /* playback.pause_on_unplug: headphones out pause */
 #define UI_AUTO_OFF_DEFAULT        15  /* power.auto_off: minutes idle and paused; 0 = never */
 #define UI_BT_RANGE_DEFAULT        1   /* bluetooth.range: 1 longer range (the default: fathom-bt agrees), 0 best sound */
-#define UI_SHUF_ALBUMS_DEFAULT     0   /* shuffle.albums: shuffle albums, not songs */
 #define UI_SHUF_FRESH_DEFAULT      1   /* shuffle.freshness: the less played first */
 #define UI_SHUF_INTERLUDES_DEFAULT 1   /* shuffle.skip_interludes */
 #define UI_SHUF_WORKS_DEFAULT      0   /* shuffle.keep_works: a work's movements together */
@@ -211,7 +218,9 @@ typedef struct {
      * (relative to it, as theme_t.file) or, with file "", to a new file named
      * after the theme; the file it wrote goes in saved (0 = saved).
      * themes_reload reads the catalogue again into the array ui_init was
-     * given and returns how many there are; theme_remove deletes a theme's
+     * given and returns how many there are (after a save or a delete, and each
+     * time Settings > Interface > Theme opens: the theme in use is a copy the
+     * UI keeps, so it may change there meanwhile); theme_remove deletes a theme's
      * file (0 = deleted). */
     /* Home > Podcasts (net/podsync.h, started by the caller): an OPML file to
      * offer to import ("Import NAME.opml"): 1 and its path, or 0 (none). */
@@ -307,6 +316,9 @@ typedef struct {
      * (stride bytes a row): 0, or -1 (NULL or -1: the UI draws it again for a
      * slide's picture of what was there, lv_snapshot, ~a key's work) */
     int  (*screen_copy)(int y, int h, uint16_t *dst, int stride);
+    /* Settings > Interface > Theme: a theme's preview ([theme] preview), shown while its row is selected: read
+     * then, kept until the next call (another theme's, or NULL: let go). NULL: none, and nothing shows. */
+    const lv_image_dsc_t *(*preview)(const theme_t *t);
 } ui_hooks_t;
 
 /* lib and player may be NULL (empty library, no playback). Settings
@@ -331,8 +343,9 @@ lv_obj_t *ui_scan_label(lv_obj_t *col, const lv_font_t *f, uint32_t colour, int 
 lv_obj_t *ui_scan_note(lv_obj_t *parent, const lv_font_t *f, uint32_t colour);
 void ui_scan_fit(lv_obj_t *col, lv_obj_t *note);
 /* About > Clock's value for a time (seconds since 1970, UTC): the date and
- * time in the zone chosen there, "27 Nov 2026, 06:10", with " UTC" when none
- * is. For the platform's About rows (the H2's and the simulator's). */
+ * time in the zone chosen there, "27 Nov 2026, 06:10" (6:10 AM on a 12-hour
+ * clock: Settings > Interface > Clock), with " UTC" when none is. For the
+ * platform's About rows (the H2's and the simulator's). */
 void ui_clock_text(int64_t now, char *out, size_t cap);
 /* How long is left, in words ("About 3 minutes left"), for a scan's screen:
  * the interface's own and the device's first-scan and tidying screens. It
@@ -405,19 +418,34 @@ void ui_toast(const char *text, int ms);
 /* A labelled bar over the current screen (volume, brightness): `value` of `max`,
  * with `text` (e.g. "-32.0 dB") or, if NULL, "value / max". */
 void ui_level(const char *label, int value, int max, const char *text);
-/* The volume of what plays now: `value` of `max` (value < 0: not known), and
+/* The volume of what plays now: `value` of `max` (value < 0: not known), `cdb` the same in 1/100 dB
+ * (a layout's {volume_db}; UI_VOLUME_NO_DB: none), and
  * how the pop-up says it (`text`, "-32.0 dB"; NULL: "value / max"). For
  * layouts ({volume}, a knob turned by source = volume). `shown`: the user
  * turned it, and the volume pop-up shows it, except over a Now Playing whose
  * layout shows the volume itself ([screen] volume = layout). */
-void ui_volume(int value, int max, const char *text, int shown);
+void ui_volume(int value, int max, int cdb, const char *text, int shown);
+#define UI_VOLUME_NO_DB (-2147483647 - 1)   /* cdb: the output has no dB scale (Bluetooth), or it isn't known */
 int ui_test_level_shown(void);   /* (the checks: the volume or brightness pop-up shows) */
 int ui_test_np_text(const char *text);   /* (and a text of Now Playing's layout says this) */
+int ui_test_np_part(int i, int *x, int *w);   /* (Now Playing's part i: -1 none, 0 hidden, 1 shown; where, how wide) */
+int ui_test_np_y(int i);                      /* (...and where it is down the screen) */
+int ui_test_foot_text(const char *text);   /* (the footer shows, and a text of it says this) */
+int ui_test_hdr_text(const char *text);    /* (the header shows, and a text of it that shows says this) */
+int ui_test_anim(void);          /* (the timer for strips of frames, meters and a turning cover is awake) */
+int ui_test_mark(void);          /* (the playing row's or tile's mark: 1 dot, 2 picture, 4 paused picture, 8 edge; -1 none) */
+int ui_test_graph_ground(uint32_t *rgb);   /* (the Battery or EQ graph: -1 none, 0 see-through, 1 in *rgb) */
 /* (the checks and screenshots: spectrum meters show these METER_BANDS bands,
  * not the player's; NULL: the player's again) */
 void ui_test_meter(const uint8_t *bands);
 int ui_test_meter_level(void);   /* (Now Playing's meters: the highest bar, 0..255; -1: it isn't showing) */
 int ui_test_meter_on(void);      /* (the player measures for one) */
+int ui_test_music_level(int k);  /* (the music's level as shown: 0 both channels, 1 left, 2 right, 0..100; with
+                                  *  ui_test_meter's bands, a sample: 72, 76, 66 while it plays) */
+int ui_test_level_on(void);      /* (the player measures it: Now Playing shows a bar, dial or strip of it) */
+const char *ui_test_lyric_line(int next);   /* ({lyric}, or next: {lyric_next}; NULL: no layout names them) */
+int ui_test_backdrop(void);      /* (Now Playing's backdrop: -1 none, 0 no pixels made, 1 made, not shown (no cover:
+                                  *  its bg), 2 the cover blurred shows) */
 int ui_test_dial(void);          /* (Now Playing's first dial: its angle, tenths of a degree) */
 int ui_test_spin(void);          /* (a spinning cover's angle as drawn, tenths of a degree) */
 /* The radio's cover for the song playing (LIB_ART_LARGE square, RGB565,
@@ -441,6 +469,8 @@ void ui_set_bt_link(int state);
  * output's name (Settings > Sound > EQ; Now Playing's format chip says EQ). */
 void ui_set_eq(const char *profile, const char *output);
 int  ui_theme_count(void);
+/* The theme in use: its name, and its place among the themes (-1: no longer there) (tests). */
+const char *ui_test_theme(int *index);
 /* Jump to a named screen for screenshots: "home", "albums", "tracks", "playlists",
  * "playlist", "radio", "share", "ssh", "nowplaying", "themes", "quick", "context", "info",
  * "about", "update" (Settings > About > Check for updates, in the state update_state gives);
@@ -457,6 +487,19 @@ int ui_list_state(int *sel, int *n, int *home_edit);
 /* Home as tiles (tests): how many across (0: Home isn't tiles, or isn't shown);
  * where the selection is drawn, in the tiles' box, and the name on the tile there. */
 int ui_test_tiles(int *x, int *y, const char **name);
+/* The albums as a grid (tests): how many across (0: not showing); where the selection is drawn, the name on the tile
+ * there (NULL with tile_name = no), the covers shown; and always the covers read so far and the bytes they are kept in */
+int ui_test_grid(int *x, int *y, const char **name, int *covers, int *reads, long *bytes);
+/* ...and its fills' gradients (tests): 1 if its ground runs to [screen] bg_to, 2 if its selection to [selection]
+ * bg_to (0: neither, or no grid made) */
+int ui_test_grid_gradients(void);
+int ui_test_grid_previews(void);
+int ui_test_grid_read_in(void);    /* (the albums' grid: covers the reader read for it, ahead or while spinning) */   /* (the albums' grid: tiles showing their previews now, the wheel spinning) */
+/* Home's pane (tests): 1 if it shows, what it shows (its key: "a<album>", "i"...), whether a cover, and the colour
+ * (RGB565) of the cover's middle pixel */
+int ui_test_pane(const char **key, int *cover, unsigned *middle);
+/* The theme list's preview of the selected theme (tests): 1 if one shows, where its frame is and the picture's size */
+int ui_test_theme_list_preview(int *x, int *y, int *w, int *h);
 /* The shown list's rows (tests): how many a screen, and their pitch and covers' size in px */
 int ui_test_rows(int *pitch, int *cover);
 int ui_test_footer(void);      /* the footer: -1 not shown, 0 behind the list, 1 in front of it, 2 that under Now Playing */
@@ -489,11 +532,27 @@ int ui_test_lyrics(char *now, size_t cap);
 int ui_test_lyrics_gap(void);
 /* ...and its heading's height in px (-1: the screen isn't up). */
 int ui_test_lyrics_heading(void);
+/* ...and for a page, where its words are cut at the foot, in px from the
+ * screen's top, and the top of the line under them (-1: no page shown);
+ * *skip: the rows of its first line read past (one taller than the page). */
+int ui_test_lyrics_page(int *hint_y, int *skip);
+/* ...and the bytes the cover behind its words holds (0: none, the album has no cover). */
+size_t ui_test_lyrics_backdrop(void);
+/* What Podcasts holds in memory, in bytes: its shows, episodes and searches' (tests). */
+size_t ui_test_pod_held(void);
+/* The theme editor's preview: the colour of its selection (0: no preview) (tests). */
+uint32_t ui_test_theme_preview(void);
 /* The cover flow's cache: 1 if it holds this album's cover, 0 if it holds the
  * album as having none, -1 if it doesn't hold it (or there is no cache) (tests). */
 int ui_test_flow_cover(int64_t album);
+/* How many times the cover flow's picture has been drawn; an album's cover changed (tests). */
+int ui_test_flow_paints(void);
+void ui_test_cover_changed(int64_t album);
 /* Whether one of the list's rows is scrolling its text (tests). */
 int ui_test_row_scrolls(void);
+/* Find cover's title (a match's, or "Nothing found"); *fits: all of it shown, not cut; *small:
+ * in a smaller font than the theme's title (tests). */
+const char *ui_test_cf_title(int *fits, int *small);
 /* Album covers read on a thread of their own while the wheel spins: started
  * after ui_init (the device; without it, the simulator reads them on the UI's
  * thread), and stopped before the library is closed */
@@ -509,5 +568,9 @@ int ui_test_rows_made_ahead(void); /* row sets made ahead while nothing was pres
 int ui_test_rows_made(void);       /* row sets made (not shown again from one kept) */
 void ui_test_rows_full(int on);    /* every row filled again at every step (as before rows moved with what they show) */
 void ui_test_rows_dump(char *out, size_t cap);   /* each row's state, as text */
+int ui_test_row_icon(const char *text, uint32_t *cp, int *ink, const void **pic);   /* a row's icon: its glyph, or its picture */
+int ui_test_row_opa(const char *text);   /* a row's opacity (255: whole; -1: no such row shown) */
+int ui_test_row_ink(const char *text, uint32_t *rgb);   /* a row's text colour, or its title's (0: no such row shown) */
+int ui_test_set_text_oom(void);    /* a label's text copy freed how many times once a copy had no memory (1) */
 
 #endif

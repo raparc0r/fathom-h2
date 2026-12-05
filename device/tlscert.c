@@ -141,6 +141,12 @@ static int make(const char *key_path, const char *crt_path, const char *host)
     if (mbedtls_x509write_crt_set_subject_alternative_name(&w, &san)) goto out;
 
     if (mbedtls_pk_write_key_pem(&key, buf, sizeof buf)) goto out;
+    /* The old certificate goes before the new key comes: with the key
+     * written and the certificate not (a full card, the power gone), the old
+     * one stayed beside a key that isn't its own, still taken as usable
+     * (nothing compares the two), and lighttpd refused the pair at every
+     * start. Without one, the next start makes both again. */
+    unlink(crt_path);
     if (put(key_path, buf, strlen((const char *)buf))) goto out;
     if (mbedtls_x509write_crt_pem(&w, buf, sizeof buf, mbedtls_ctr_drbg_random, &drbg)) goto out;
     if (put(crt_path, buf, strlen((const char *)buf))) goto out;

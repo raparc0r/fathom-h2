@@ -110,15 +110,23 @@ typedef struct {
 /* records (from batlog_load, in order, the last at now) into a report */
 void batlog_report(const batrec_t *r, int n, int days, batrep_t *rep);
 
-/* ---------- an empty battery, before the player is up ---------- */
+/* ---------- an empty battery ---------- */
 
-/* One reading for the screens that come before the player (device/main.c
- * early_battery), by the player's own rule: low is under low_uv and not
- * charging. status and volt: the PMIC's "status" and "voltage_now" as read
- * (NULL: couldn't be). A reading that isn't whole (either one missing, or a
- * voltage that isn't a number above 0) is not a low one. *run: the low
- * readings in a row so far (0 before the first). 1 at the third in a row,
- * once; 0 otherwise. */
+/* One reading for the screens that come before the player (device/early.c
+ * early_battery) and for the player's own look (device/power.c
+ * poll_battery): low is under low_uv and not charging. status and volt:
+ * the PMIC's "status" and "voltage_now" as read (NULL: couldn't be). A
+ * reading that isn't whole (either one missing, or a voltage that isn't a
+ * number above 0) is not a low one. *run: the low readings in a row so far
+ * (0 before the first; it goes on counting past 3). 1 at the third in a
+ * row, once; 0 otherwise. */
 int batlog_low_step(int *run, const char *status, const char *volt, long low_uv);
+
+/* Charge cycles (device/power.c: "battery.used", 100 = one cycle): the
+ * percentage used up at one reading, pct, counted only below the lowest seen
+ * since the last time on power, so a percentage that bounces (49, 50, 49)
+ * is counted once. *low: that lowest (-1: none yet; on power sets it so).
+ * The percent to add to the count, 0 or more. */
+int batlog_used_step(int *low, int pct, int on_power);
 
 #endif

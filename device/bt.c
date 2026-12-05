@@ -15,6 +15,7 @@
 #define _GNU_SOURCE   /* pipe2 */
 #include "core/lat.h"
 #include "bt.h"
+#include "hp_level.h"
 #include "shell.h"
 #include "core/clock.h"
 #include "core/thread.h"
@@ -631,10 +632,7 @@ void bt_set(int on) { bt_request(on ? CMD_START : CMD_STOP, NULL); }
 int bt_volume_step(int dir)
 {
     pthread_mutex_lock(&B.mu);
-    if (B.vol < 0) B.vol = 64;
-    int v = B.vol + dir * 4;
-    if (v > B.max) v = B.max;
-    v = v < 0 ? 0 : v > 127 ? 127 : v;
+    int v = bt_step_level(B.vol, dir, 4, B.max);   /* (not known yet: from 30 %) */
     B.vol = v;
     B.want_vol = v;
     B.vol_set_at = clock_ms32();

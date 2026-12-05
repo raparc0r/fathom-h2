@@ -66,7 +66,8 @@ int  cf_pick(const cf_album_t *a, const cf_match_t *m, int n);
 
 /* ---------- the worker ---------- */
 
-/* Fetching and downloading: http_get and http_download unless replaced (the
+/* Fetching and downloading: http_get_public and http_download_public (http.h:
+ * no https sent on to plain http) unless replaced (the
  * simulator and the tests read saved files). */
 void cf_set_fetch(http_get_fn fn);
 void cf_set_download(http_download_fn fn);

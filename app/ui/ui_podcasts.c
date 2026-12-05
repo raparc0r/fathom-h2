@@ -57,6 +57,11 @@ void pod_read_episodes(void)
 
 void pod_free(void)
 {
+    /* (a search still under way: its answer isn't taken. Taken after
+     * Podcasts was closed under it, by the update question's Check for
+     * updates closing every level, a list of its shows, 29 KB, was made
+     * again and held until Podcasts was opened and left once more.) */
+    if (S.pod_search == 0) S.pod_search = -1;
     free(S.pod_shows);
     free(S.pod_eps);
     free(S.pod_st);
@@ -71,6 +76,14 @@ void pod_free(void)
     S.pod_n = S.pod_ne = S.pod_nst = S.pod_nf = 0;
     S.pod_ci = -1;
     S.pod_cur[0] = '\0';
+}
+
+/* What Podcasts holds in memory, in bytes (tests: none once it's left) */
+size_t ui_test_pod_held(void)
+{
+    return (S.pod_shows ? POD_MAX_SHOWS * sizeof *S.pod_shows : 0) + (S.pod_eps ? POD_MAX_EPISODES * sizeof *S.pod_eps : 0) +
+           (S.pod_st ? POD_STATES * sizeof *S.pod_st : 0) + (S.pod_found ? POD_SEARCH_MAX * sizeof *S.pod_found : 0) +
+           (S.pod_found2 ? POD_SEARCH_MAX * sizeof *S.pod_found2 : 0);
 }
 
 /* "1.25x" */

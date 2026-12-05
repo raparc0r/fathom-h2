@@ -59,9 +59,15 @@ int tags_supported(const char *path)
     return !strcasecmp(e, "flac") || !strcasecmp(e, "mp3") || dsd_path(path);
 }
 
+/* (A text longer than the field is cut at a character's start: cut anywhere, a
+ * long title in Japanese, three bytes a character, ended in half of one, which
+ * the screen drew as a box and every list sorted by.) */
 static void set_str(char *dst, size_t cap, const char *src, size_t len)
 {
-    if (len >= cap) len = cap - 1;
+    if (len >= cap) {
+        len = cap - 1;
+        while (len > 0 && ((unsigned char)src[len] & 0xC0) == 0x80) len--;
+    }
     memcpy(dst, src, len);
     dst[len] = '\0';
     /* trim trailing whitespace and NULs */
@@ -84,17 +90,23 @@ static int tag_yes(const char *s)
 /* ---------- ReplayGain ---------- */
 
 /* REPLAYGAIN_TRACK_GAIN "-7.89 dB" and friends; R128_*_GAIN (Q7.8 dB from
- * -23 LUFS) moved to ReplayGain's -18 LUFS. Returns 1 if `key` was one. */
+ * -23 LUFS) moved to ReplayGain's -18 LUFS. Returns 1 if `key` was one. A
+ * gain past RG_GAIN_MAX (tags.h) is a damaged tag, taken as none: the song
+ * is measured, or plays at its album's gain, as with no tag at all. */
 static int rg_field(tags_t *t, const char *key, const char *val)
 {
-    double v = strtod(val, NULL);
-    if (!strcasecmp(key, "REPLAYGAIN_TRACK_GAIN")) { t->rg_track_gain = (float)v; t->has_rg_track = 1; }
-    else if (!strcasecmp(key, "REPLAYGAIN_ALBUM_GAIN")) { t->rg_album_gain = (float)v; t->has_rg_album = 1; }
-    else if (!strcasecmp(key, "REPLAYGAIN_TRACK_PEAK")) t->rg_track_peak = (float)v;
+    double v = strtod(val, NULL), r128 = v / 256.0 + 5.0;
+    if (!strcasecmp(key, "REPLAYGAIN_TRACK_GAIN")) {
+        if (rg_gain_ok(v)) { t->rg_track_gain = (float)v; t->has_rg_track = 1; }
+    } else if (!strcasecmp(key, "REPLAYGAIN_ALBUM_GAIN")) {
+        if (rg_gain_ok(v)) { t->rg_album_gain = (float)v; t->has_rg_album = 1; }
+    } else if (!strcasecmp(key, "REPLAYGAIN_TRACK_PEAK")) t->rg_track_peak = (float)v;
     else if (!strcasecmp(key, "REPLAYGAIN_ALBUM_PEAK")) t->rg_album_peak = (float)v;
-    else if (!strcasecmp(key, "R128_TRACK_GAIN") && !t->has_rg_track) { t->rg_track_gain = (float)(v / 256.0 + 5.0); t->has_rg_track = 1; }
-    else if (!strcasecmp(key, "R128_ALBUM_GAIN") && !t->has_rg_album) { t->rg_album_gain = (float)(v / 256.0 + 5.0); t->has_rg_album = 1; }
-    else return 0;
+    else if (!strcasecmp(key, "R128_TRACK_GAIN")) {
+        if (!t->has_rg_track && rg_gain_ok(r128)) { t->rg_track_gain = (float)r128; t->has_rg_track = 1; }
+    } else if (!strcasecmp(key, "R128_ALBUM_GAIN")) {
+        if (!t->has_rg_album && rg_gain_ok(r128)) { t->rg_album_gain = (float)r128; t->has_rg_album = 1; }
+    } else return 0;
     return 1;
 }
 
@@ -537,6 +549,17 @@ static const unsigned char *id3_next(const id3_t *id, size_t *pos, char fid[5], 
         if (sz > id->len - *pos) return NULL;
         const unsigned char *body = id->buf + *pos;
         *pos += sz;
+        /* A frame compressed or encrypted (v2.3's flags 80 and 40, v2.4's 08
+         * and 04: v2.4's group byte and data length are gone by now) is no
+         * text: read as it was, its zlib bytes became a title or a cover. A
+         * v2.3 frame's group byte (flag 20) comes before its body. */
+        unsigned fl = id->version > 2 ? h[9] : 0;
+        if ((id->version == 3 && (fl & 0xC0)) || (id->version == 4 && (fl & 0x0C))) continue;
+        if (id->version == 3 && (fl & 0x20)) {
+            if (!sz) continue;
+            body++;
+            sz--;
+        }
         *size = sz;
         return body;
     }
@@ -548,29 +571,34 @@ static const unsigned char *id3_next(const id3_t *id, size_t *pos, char fid[5], 
  * bytes were written. */
 static size_t latin1_put(const unsigned char *b, size_t n, int latin1, char *out, size_t cap)
 {
-    size_t w = 0;
-    for (size_t i = 0; i < n && b[i] && w + 3 < cap; i++) {
+    size_t w = 0, i;
+    for (i = 0; i < n && b[i] && w + 3 < cap; i++) {
         unsigned c = b[i];
         if (latin1 && c >= 0x80) { out[w++] = (char)(0xC0 | (c >> 6)); out[w++] = (char)(0x80 | (c & 0x3F)); }
         else out[w++] = (char)c;
+    }
+    if (!latin1 && i < n && (b[i] & 0xC0) == 0x80) {   /* cut in a character (as set_str): its start too */
+        while (w > 0 && ((unsigned char)out[w - 1] & 0xC0) == 0x80) w--;
+        if (w > 0 && (unsigned char)out[w - 1] >= 0xC0) w--;
     }
     return w;
 }
 
 /* ID3 text in encoding enc (a frame's first byte) into UTF-8, up to its end
- * or its first NUL. */
-static void id3_text_enc(int enc, const unsigned char *b, size_t n, char *out, size_t cap)
+ * or its first NUL. (le: UTF-16 with no byte-order mark taken as
+ * little-endian: a second text in a frame that has left out its own mark) */
+static void id3_text_enc_le(int enc, const unsigned char *b, size_t n, int le, char *out, size_t cap)
 {
     size_t w = 0;
     if (cap == 0) return;
     if (enc == 0 || enc == 3) {  /* Latin-1 or UTF-8 */
         w = latin1_put(b, n, enc == 0, out, cap);
     } else {  /* UTF-16 with BOM (1) or big-endian (2) */
-        int le = 0;
+        if (enc != 1) le = 0;
         size_t i = 0;
         if (enc == 1 && n >= 2) {
             if (b[0] == 0xFF && b[1] == 0xFE) { le = 1; i = 2; }
-            else if (b[0] == 0xFE && b[1] == 0xFF) { i = 2; }
+            else if (b[0] == 0xFE && b[1] == 0xFF) { le = 0; i = 2; }
         }
         w = text_utf16(b + i, n - i, le, 1, out, cap);
     }
@@ -578,11 +606,29 @@ static void id3_text_enc(int enc, const unsigned char *b, size_t n, char *out, s
     while (w > 0 && out[w - 1] == ' ') out[--w] = '\0';
 }
 
+static void id3_text_enc(int enc, const unsigned char *b, size_t n, char *out, size_t cap)
+{
+    id3_text_enc_le(enc, b, n, 0, out, cap);
+}
+
 /* Decode an ID3 text frame body into UTF-8. */
 static void id3_text(const unsigned char *b, size_t n, char *out, size_t cap)
 {
     if (n == 0 || cap == 0) { if (cap) out[0] = '\0'; return; }
     id3_text_enc(b[0], b + 1, n - 1, out, cap);
+}
+
+/* Where the text at b[i] in encoding enc ends: just past its NUL (two in
+ * UTF-16, on a character's boundary), or n or more when it has none. (A TXXX's,
+ * a USLT's or an APIC's description, before what the frame holds.) */
+static size_t id3_text_end(int enc, const unsigned char *b, size_t i, size_t n)
+{
+    if (enc == 1 || enc == 2) {
+        while (i + 1 < n && (b[i] || b[i + 1])) i += 2;
+        return i + 2;
+    }
+    while (i < n && b[i]) i++;
+    return i + 1;
 }
 
 /* ID3v1's genres by number (with Winamp's additions), which v2.2 and v2.3
@@ -638,21 +684,20 @@ static void read_id3_file(FILE *f, tags_t *t)
             else if (!strcmp(fid, "TPOS")) { id3_text(b, sz, tmp, sizeof tmp); t->disc = leading_int(tmp); }
             else if (!strcmp(fid, "TYER") || !strcmp(fid, "TDRC")) { id3_text(b, sz, tmp, sizeof tmp); t->year = leading_int(tmp); }
             else if (!strcmp(fid, "TCMP")) { id3_text(b, sz, tmp, sizeof tmp); t->compilation = tag_yes(tmp); }   /* (iTunes') */
-            else if (!strcmp(fid, "TXXX") && sz > 1 && (b[0] == 0 || b[0] == 3)) {
-                /* user text (Latin-1 or UTF-8): description, NUL, value */
-                const unsigned char *nul = memchr(b + 1, 0, sz - 1);
-                if (nul) {
+            else if (!strcmp(fid, "TXXX") && sz > 1) {
+                /* user text: encoding, description, NUL, value. In any of the
+                 * four encodings: only Latin-1 and UTF-8 were read, and Mp3tag
+                 * (and Picard, for v2.3) write UTF-16, so the ReplayGain of
+                 * songs tagged with them was never seen (the player measured
+                 * each song itself instead). A value with no byte-order
+                 * mark of its own is in its description's order. */
+                size_t at = id3_text_end(b[0], b, 1, sz);
+                if (at < sz) {
                     char key[48], val[48];
-                    size_t kl = (size_t)(nul - (b + 1)), vl = sz - 1 - kl - 1;
-                    if (kl < sizeof key) {
-                        memcpy(key, b + 1, kl);
-                        key[kl] = '\0';
-                        if (vl >= sizeof val) vl = sizeof val - 1;
-                        memcpy(val, nul + 1, vl);
-                        val[vl] = '\0';
-                        if (!strcasecmp(key, "COMPILATION")) t->compilation = tag_yes(val);
-                        else rg_field(t, key, val);
-                    }
+                    id3_text_enc(b[0], b + 1, at - 1, key, sizeof key);
+                    id3_text_enc_le(b[0], b + at, sz - at, sz > 2 && b[1] == 0xFF && b[2] == 0xFE, val, sizeof val);
+                    if (!strcasecmp(key, "COMPILATION")) t->compilation = tag_yes(val);
+                    else rg_field(t, key, val);
                 }
             }
             else if (!strcmp(fid, "APIC") || !strcmp(fid, "PIC")) t->has_picture = 1;
@@ -1381,14 +1426,7 @@ static void id3_lyrics(const char *path, char **text, size_t *len)
              * with a NUL (two in UTF-16), then the words */
             if (strcmp(fid, "USLT") || sz < 5 || sz > TAG_LYRICS_MAX) continue;
             int enc = b[0];
-            size_t at = 4;
-            if (enc == 1 || enc == 2) {
-                while (at + 1 < sz && (b[at] || b[at + 1])) at += 2;
-                at += 2;
-            } else {
-                while (at < sz && b[at]) at++;
-                at++;
-            }
+            size_t at = id3_text_end(enc, b, 4, sz);
             if (at >= sz) continue;
             size_t cap = (sz - at) * 2 + 8;         /* (Latin-1 at its longest as UTF-8; UTF-16 never longer than 3 for 2) */
             char *v = malloc(cap);
@@ -1512,16 +1550,8 @@ static int riff_id3_seek(FILE *f)
  * format ("JPG"), type, ... (sz or more: there's none) */
 static size_t apic_data_at(const unsigned char *b, size_t sz, int pic)
 {
-    int enc = b[0];
-    size_t i = 1;
-    if (pic) i = 5;
-    else {
-        while (i < sz && b[i]) i++;
-        i += 2;  /* NUL + picture type */
-    }
-    if (enc == 1 || enc == 2) { while (i + 1 < sz && (b[i] || b[i + 1])) i += 2; i += 2; }
-    else { while (i < sz && b[i]) i++; i++; }
-    return i;
+    size_t i = pic ? 5 : id3_text_end(0, b, 1, sz) + 1;   /* (the MIME type is Latin-1; then the picture's type) */
+    return id3_text_end(b[0], b, i, sz);
 }
 
 int tags_picture(const char *path, unsigned char **data, size_t *len)

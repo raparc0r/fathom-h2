@@ -108,7 +108,7 @@ static struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     int cmd;
-    char cmd_ssid[33], cmd_pass[64];
+    char cmd_ssid[33], cmd_pass[65];   /* (a password: up to 63 characters, or a key of 64 hex digits) */
     /* what the UI sees */
     int on;
     char busy[32];
@@ -357,7 +357,7 @@ static int wpa_listen(void)
     return -1;
 }
 
-/* Read as it comes, for as long as the join takes (up to 20 s): what isn't read
+/* Read as it comes, for as long as the join takes (up to 20 s, 45 s once a router has said no): what isn't read
  * waits in wpa_supplicant's own buffer, and in a crowded place (many networks
  * coming and going) enough of it would make its replies to wpa_cli fail, the
  * join with them (the overnight review of 2026-11-30). A thread of its own,
@@ -367,7 +367,12 @@ typedef struct {
     int fd;
     volatile int stop;
     wifiwhy_info_t *w;
+    int final;           /* it said no for good: told to fathom-wifi (JOIN_FINAL) */
 } listening_t;
+
+/* A no that another try can't change (its security isn't the H2's, too many devices on it): fathom-wifi
+ * connect, which tries a router that says no again for up to 45 s, says so at once when this is there */
+#define JOIN_FINAL "/var/run/fathom-wifi/join-final"
 
 static void *listen_run(void *arg)
 {
@@ -380,6 +385,11 @@ static void *listen_run(void *arg)
         while ((n = recv(l->fd, m, sizeof m - 1, MSG_DONTWAIT)) > 0) {
             m[n] = '\0';
             wifiwhy_line(l->w, m);
+        }
+        if (!l->final && (l->w->why == WIFIWHY_SECURITY || l->w->why == WIFIWHY_FULL)) {
+            int fd = open(JOIN_FINAL, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+            if (fd >= 0) close(fd);
+            l->final = 1;
         }
     }
     return NULL;
@@ -416,8 +426,10 @@ static void say_why(const char *ssid, const wifiwhy_info_t *w)
     case WIFIWHY_FULL: say_name("Couldn't join %s: too many devices on it", ssid); break;
     case WIFIWHY_SECURITY: say_name_more("Couldn't join %s: its security isn't one the H2 has (code %s)", ssid, more); break;
     case WIFIWHY_REFUSED:   /* (often a router that steers devices to 5 GHz: the H2's chip has 2.4 GHz alone) */
-        say_name_more("Couldn't join %s: the network said no (code %s). If its 2.4 and 5 GHz share the name, "
-                      "give 2.4 GHz its own: the H2 uses 2.4 GHz only", ssid, more);
+        /* (said after fathom-wifi has tried again for up to 45 s: a steering router lets
+         * a 2.4 GHz-only device in after a while; this one didn't) */
+        say_name_more("Couldn't join %s: the router said no (code %s), maybe to push devices to 5 GHz, "
+                      "which the H2 lacks. Turn off band steering, or give 2.4 GHz its own name", ssid, more);
         break;
     case WIFIWHY_WRONG_KEY: say_name("Wrong password for %s", ssid); break;
     default: say_name("Couldn't join %s", ssid); break;
@@ -716,9 +728,25 @@ static int has_ip(void)
 
 static int connect_st;   /* the last CMD_CONNECT's fathom-wifi exit (0: saved) */
 
+/* Wi-Fi turned off (the switch pressed while it said Starting) while a start
+ * is under way: waiting for it to end */
+static int stop_waiting(void)
+{
+    pthread_mutex_lock(&W.mu);
+    int stop = W.cmd == CMD_STOP;
+    pthread_mutex_unlock(&W.mu);
+    return stop;
+}
+
+/* A name and a password as shell words (sh_quote: each ' four bytes, the two
+ * quotes round them and the end, and room it keeps): their longest, so
+ * neither is ever cut short. A password of 63 characters with many 's in it
+ * was, and the network was then joined with the wrong one. */
+#define QUOTED(n) (4 * (n) + 3)
+
 static void do_cmd(int cmd, const char *ssid, const char *pass)
 {
-    char c[400], q[140], qp[160];
+    char c[64 + QUOTED(32) + QUOTED(64)], q[QUOTED(32)], qp[QUOTED(64)];
     switch (cmd) {
     case CMD_START: {
         set_busy("Starting");
@@ -738,20 +766,32 @@ static void do_cmd(int cmd, const char *ssid, const char *pass)
          * usual cause is memory too fragmented for the firmware's pieces, which
          * the first try's clean-up helps. (Not after "didn't start in 45 s":
          * the driver may still be starting, and unloading it then deadlocks.) */
+        /* (Turned off meanwhile: put away, and not tried again.) */
+        int stop = stop_waiting();
         if (!ok && !strstr(err, "firmware at") && !strstr(err, "45 s")) {
-            fprintf(stderr, "wifi: didn't start (%.80s): put away, once more\n", err);
+            fprintf(stderr, "wifi: didn't start (%.80s): put away%s\n", err, stop ? "" : ", once more");
             sh_run(FATHOM_WIFI " off >/dev/null 2>&1", NULL, 0);
-            sleep(2);
-            err[0] = '\0';
-            ok = sh_run(FATHOM_WIFI " on 2>&1 >/dev/null", err, sizeof err) == 0;
-            if (!ok && !strstr(err, "45 s")) sh_run(FATHOM_WIFI " off >/dev/null 2>&1", NULL, 0);
+            if (!stop) {
+                sleep(2);
+                err[0] = '\0';
+                ok = sh_run(FATHOM_WIFI " on 2>&1 >/dev/null", err, sizeof err) == 0;
+                if (!ok && !strstr(err, "45 s")) sh_run(FATHOM_WIFI " off >/dev/null 2>&1", NULL, 0);
+            }
         }
         LAT("wifi: started (%d)", ok);
         pthread_mutex_lock(&W.mu);
         W.on = ok;
+        /* Turned off while it started, and it didn't: off already, nothing to
+         * stop (and the driver, after "didn't start in 45 s", may still be
+         * starting: never put away then, as above) */
+        if (!ok && W.cmd == CMD_STOP) W.cmd = CMD_NONE, stop = 1;
         changed_locked();
         pthread_mutex_unlock(&W.mu);
         set_busy("");
+        if (!ok && stop) {
+            fprintf(stderr, "wifi: turned off while it started\n");
+            return;
+        }
         if (!ok) {
             err[strcspn(err, "\n")] = '\0';
             fprintf(stderr, "wifi: didn't start: %s\n", err);
@@ -813,10 +853,11 @@ static void do_cmd(int cmd, const char *ssid, const char *pass)
         sh_quote(ssid, q, sizeof q);
         sh_quote(pass, qp, sizeof qp);
         snprintf(c, sizeof c, FATHOM_WIFI " connect %s %s >/dev/null 2>&1", q, pass[0] ? qp : "");
-        /* It waits for the join (up to 20 s): joined, or why not. A network
-         * it couldn't join isn't kept, nor one whose password is wrong. */
+        /* It waits for the join (up to 20 s, or 45 s once a router has said no, unless the no was for good:
+         * JOIN_FINAL): joined, or why not. A network it couldn't join isn't kept, nor one whose password is wrong. */
         wifiwhy_info_t why;                      /* (what wpa_supplicant says meanwhile: why, if it fails) */
         wifiwhy_init(&why);
+        unlink(JOIN_FINAL);                      /* (a join before this one's) */
         int lfd = wpa_listen();
         listening_t lis = {.fd = lfd, .stop = 0, .w = &why};
         pthread_t lt;
@@ -827,6 +868,7 @@ static void do_cmd(int cmd, const char *ssid, const char *pass)
             pthread_join(lt, NULL);
         }
         if (lfd >= 0) wpa_listened(lfd, &why);
+        unlink(JOIN_FINAL);
         connect_st = st;
         memset(c, 0, sizeof c);
         memset(qp, 0, sizeof qp);
@@ -947,7 +989,7 @@ static void *worker(void *arg)
             mono_cond_wait_ms(&W.cv, &W.mu, ms);
         }
         int cmd = W.cmd, on = W.on, wish = W.list_wanted;
-        char ssid[33], pass[64];
+        char ssid[33], pass[65];
         snprintf(ssid, sizeof ssid, "%s", W.cmd_ssid);
         snprintf(pass, sizeof pass, "%s", W.cmd_pass);
         W.cmd = CMD_NONE;
@@ -1104,6 +1146,25 @@ void wifi_ui_do(int what, const char *ssid, const char *password)
         return;
     }
     if (busy && what != UI_WIFI_TOGGLE) return;
+    if (what == UI_WIFI_TOGGLE) {
+        /* Pressed while it says Starting: Wi-Fi off, not a second start. A
+         * start not yet begun is dropped; one under way can't be cut short
+         * (fathom-wifi holds its lock until the driver and wpa_supplicant are
+         * up, and a driver put away while it starts can hang), so it is
+         * stopped as soon as it has started. */
+        pthread_mutex_lock(&W.mu);
+        int starting = !strcmp(W.busy, "Starting");
+        if (starting && W.cmd == CMD_START) {
+            W.cmd = CMD_NONE;
+            W.busy[0] = '\0';
+            changed_locked();
+        } else if (starting) {
+            W.cmd = CMD_STOP;
+            pthread_cond_signal(&W.cv);
+        }
+        pthread_mutex_unlock(&W.mu);
+        if (starting) return;
+    }
     switch (what) {
     case UI_WIFI_TOGGLE: request(on ? CMD_STOP : CMD_START, NULL, NULL); break;
     case UI_WIFI_SCAN: request(CMD_SCAN, NULL, NULL); break;

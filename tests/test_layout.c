@@ -51,8 +51,15 @@ static void run_cases(const char *path)
         for (int k = 0; at && k < LAYOUT_N; k++)
             if (!strncmp(LAYOUT_FILES[k], at + 1, strlen(at + 1)) && !strcmp(LAYOUT_FILES[k] + strlen(at + 1), ".layout"))
                 scr = (layout_screen_t)k;
+        /* ("^40", "^20bottom", "^none" in its name: read and checked under that header, a theme's header.layout's) */
+        layout_header_t hd = LAYOUT_HEADER_STD;
+        const char *hat = strchr(name, '^');
+        if (hat && !strncmp(hat + 1, "none", 4)) hd.off = 1;
+        else if (hat) hd = (layout_header_t){(uint8_t)atoi(hat + 1), !strncmp(hat + 1 + strspn(hat + 1, "0123456789"), "bottom", 6), 0};
+        layout_use_header(hd);
         int r = layout_parse(eol + 1, scr, &L, err, sizeof err);
         int w = r ? 0 : layout_validate(&L, &mint, msg, sizeof msg);
+        layout_use_header(LAYOUT_HEADER_STD);
         if (!strcmp(expect, "refused"))
             CHECKF(r == -1 && strstr(err, words), "case %s: refused with \"%s\"? %s", name, words, r ? err : "it was read");
         else if (!strcmp(expect, "warn"))
@@ -67,6 +74,23 @@ static void run_cases(const char *path)
         if (c) memcpy(c, "===", 3);
     }
     CHECKF(n >= 60, "%d cases read from %s", n, path);
+}
+
+/* A file of a theme's folder: written whole, or taken away */
+static void write_file(const char *dir, const char *name, const char *text)
+{
+    char path[256];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    FILE *f = fopen(path, "w");
+    CHECKF(f != NULL, "can't write %s", path);
+    if (f) { fputs(text, f); fclose(f); }
+}
+
+static void unlink_in(const char *dir, const char *name)
+{
+    char path[256];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    unlink(path);
 }
 
 static const layout_elem_t *el(const char *id)
@@ -132,6 +156,24 @@ int main(void)
         char msg[1024];
         CHECKF(theme_load_file(themes[i], &t, err, sizeof err) == 0, "%s: %s", themes[i], err);
         CHECKF(layout_validate(&L, &t, msg, sizeof msg) == 0, "%s: %s", themes[i], msg);
+        /* ...and the layouts a theme in one file brings beside it, named after it
+         * (pixel-pastel.nowplaying.layout ...): each usable, with nothing to warn of (neither
+         * checker reads them: the player alone does) */
+        const char *base = strrchr(themes[i], '/') + 1;
+        snprintf(t.own, sizeof t.own, "%.*s", (int)(strlen(base) - 6), base);
+        layout_report_t *r = calloc(1, sizeof *r);
+        char all[2048] = "";
+        if (r) {
+            layout_check_theme("assets/themes", &t, r, all, sizeof all);
+            int own = 0;
+            for (int s = 0; s < LAYOUT_N; s++) {
+                CHECKF(r->status[s] == LAYOUT_NONE || r->status[s] == LAYOUT_OK, "%s: %s: %s", themes[i], LAYOUT_FILES[s], r->note[s]);
+                own += r->status[s] != LAYOUT_NONE;
+            }
+            /* (Pixel Pastel's three: found by its name, so a change in how they are named shows here) */
+            if (!strcmp(t.own, "pixel-pastel")) CHECKF(own == 3, "pixel-pastel's own layouts found: %d", own);
+            free(r);
+        }
     }
     /* ...nor of the header: its title ends before the icons, which sit left of the battery; nothing of its own behind it */
     CHECKF(layout_parse(layout_builtin(LAYOUT_HEADER), LAYOUT_HEADER, &L, err, sizeof err) == 0, "builtin header: %s", err);
@@ -219,6 +261,11 @@ int main(void)
     CHECK(layout_expand("{title}", v, out, 5) == 3);         /* cut, never inside a character */
     CHECK_STR(out, "Caf");
     CHECK(layout_expand("{title}", v, out, 6) == 5);
+    CHECK(layout_expand("{title}!", v, out, 6) == 5);        /* a whole character at the cut: kept */
+    CHECK_STR(out, "Caf\xC3\xA9");
+    v[LC_title] = "\xE6\x9D\xB1\xE4\xBA\xAC";              /* (two characters of three bytes) */
+    CHECK(layout_expand("{title}", v, out, 6) == 3);
+    CHECK(layout_expand("{title}x", v, out, 7) == 6);
 
     /* a comment is ";" at a line's start or after a space; quotes keep a text's spaces */
     CHECK(layout_parse(HEAD "; all of it\n[text a]   ; the first\nx = 1\ny = 2\ntext = \" {artist};{album} \"  ; both\n",
@@ -242,6 +289,26 @@ int main(void)
                             "[text c]\nx = 1\ny = 90\ntext = c\nfont = 12\n", LAYOUT_NOWPLAYING, &L, err, sizeof err) == 0);
     int sizes[4];
     CHECK(layout_font_sizes(&L, sizes, 4) == 2 && sizes[0] == 40 && sizes[1] == 12);
+    {   /* ...and the fonts the player makes for them: a size in each face it is drawn in, a face the theme has no
+         * file for being its main font (the same font) */
+        theme_t t;
+        int keys[8];
+        CHECK(theme_load_file("assets/themes/studio-mint.theme", &t, err, sizeof err) == 0);
+        CHECK(layout_parse(HEAD "[text a]\nx = 1\ny = 2\ntext = a\nfont = 40\n[text b]\nx = 1\ny = 50\ntext = b\nfont = 40\nface = extra\n",
+                           LAYOUT_NOWPLAYING, &L, err, sizeof err) == 0);
+        CHECK(layout_font_keys(&L, &t, keys, 8) == 1 && keys[0] == LAYOUT_FONT_KEY(LFACE_MAIN, 40));
+        snprintf(t.font_file_extra, sizeof t.font_file_extra, "fonts/other.ttf");
+        CHECK(layout_font_keys(&L, &t, keys, 8) == 2 && keys[1] == LAYOUT_FONT_KEY(LFACE_EXTRA, 40));
+        CHECK(layout_font_sizes(&L, sizes, 4) == 1);                 /* (one size all the same) */
+        /* a list's selected row in bold at its size: Atkinson has a heavier cut, VT323 none */
+        CHECK(layout_parse(HEAD "[list]\nfont = 20\n[selection]\nbold = yes\n", LAYOUT_LIST, &L, err, sizeof err) == 0);
+        CHECK(layout_font_keys(&L, &t, keys, 8) == 2 && keys[0] == LAYOUT_FONT_KEY(LFACE_BOLD, 20) && keys[1] == LAYOUT_FONT_KEY(LFACE_MAIN, 20));
+        snprintf(t.font, sizeof t.font, "vt323");
+        CHECK(layout_font_keys(&L, &t, keys, 8) == 1 && keys[0] == LAYOUT_FONT_KEY(LFACE_MAIN, 20));
+        CHECK(layout_font_keys(&L, NULL, keys, 8) == 2);             /* (no theme: each face its own) */
+        CHECK(layout_parse(HEAD "[text a]\nx = 1\ny = 2\ntext = a\nfont = 40\n[text b]\nx = 1\ny = 50\ntext = b\nfont = 40\n"
+                                "[text c]\nx = 1\ny = 90\ntext = c\nfont = 12\n", LAYOUT_NOWPLAYING, &L, err, sizeof err) == 0);   /* (as before) */
+    }
     {   /* ...and the small one is warned of, as a theme's own sizes are */
         theme_t t;
         char msg[512];
@@ -307,11 +374,111 @@ int main(void)
         }
         rmdir(dir);
     }
+    {   /* the header's height, place and show: a theme's other layouts are checked (and read) for what it leaves of the
+         * screen, the header read first; the header in use is as it was after (the same in test_checker.py) */
+        theme_t t;
+        layout_report_t r;
+        char all[4096], dir[] = "/tmp/fathom-header-XXXXXX";
+        CHECK(theme_load_file("tests/data/themes/Layout Test/theme.ini", &t, err, sizeof err) == 0);
+        CHECK(mkdtemp(dir) != NULL);
+        /* (16 rows 4 apart: rows of 9 px under the standard header, of 8 under one of 40: refused there) */
+        static const char rows16[] = HEAD "[list]\nrows = 16\ngap = 4\n";
+        write_file(dir, "list.layout", rows16);
+        write_file(dir, "header.layout", HEAD "[screen]\nheight = 40\n");
+        layout_check_theme(dir, &t, &r, all, sizeof all);
+        CHECKF(r.status[LAYOUT_HEADER] == LAYOUT_OK && r.status[LAYOUT_LIST] == LAYOUT_REFUSED && strstr(all, "leave rows of 8 px"),
+               "a 40 px header: %s", all);
+        CHECK(r.header.h == 40 && !r.header.bottom && !r.header.off);
+        layout_header_t now = layout_header();
+        CHECK(now.h == LAYOUT_HEADER_H && !now.bottom && !now.off);          /* (put back) */
+        CHECK(layout_area_y() == 28 && layout_area_h() == 212);
+        /* at the foot, 20 px: the rows have 220 px; and read for the theme's header, whatever is in use */
+        write_file(dir, "header.layout", HEAD "[screen]\nheight = 20\nplace = bottom\n");
+        layout_check_theme(dir, &t, &r, all, sizeof all);
+        CHECKF(r.status[LAYOUT_LIST] == LAYOUT_OK && r.header.h == 20 && r.header.bottom, "a 20 px header at the foot: %s", all);
+        CHECK(layout_load_checked(dir, LAYOUT_LIST, &r, &L) == 0 && layout_header().h == LAYOUT_HEADER_H);
+        {
+            int cw, ch;
+            layout_use_header(r.header);
+            layout_cell(&L, &cw, &ch);
+            CHECK(ch == 220 / 16 && layout_area_y() == 0 && layout_area_h() == 220);
+            layout_use_header(LAYOUT_HEADER_STD);
+        }
+        /* a header refused (a key it hasn't) is Fathom's own: the standard one, and the rows are checked under it */
+        write_file(dir, "header.layout", HEAD "[screen]\nheight = 40\nwidth = 3\n");
+        layout_check_theme(dir, &t, &r, all, sizeof all);
+        CHECKF(r.status[LAYOUT_HEADER] == LAYOUT_REFUSED && r.status[LAYOUT_LIST] == LAYOUT_OK && r.header.h == LAYOUT_HEADER_H,
+               "a header refused: %s", all);
+        /* no header: something on the lists must show the battery (the footer, a picture that follows it) */
+        write_file(dir, "header.layout", HEAD "[screen]\nshow = no\n");
+        write_file(dir, "list.layout", HEAD "[list]\nrows = 5\nbottom = 24\n");
+        write_file(dir, "footer.layout", HEAD "[screen]\nheight = 24\n[text where]\nx = 8\ny = 4\ntext = {place}\n");
+        layout_check_theme(dir, &t, &r, all, sizeof all);
+        CHECKF(r.status[LAYOUT_HEADER] == LAYOUT_WARN && r.header.off &&
+               strstr(r.note[LAYOUT_HEADER], "[screen] show = no: nothing on the lists shows the battery"), "no battery: %s", all);
+        CHECK(strstr(all, "header.layout") != NULL);
+        write_file(dir, "footer.layout", HEAD "[screen]\nheight = 24\n[text where]\nx = 8\ny = 4\ntext = {place}\n"
+                                              "[text battery]\nright = 8\ny = 4\ntext = {battery}\n");
+        layout_check_theme(dir, &t, &r, all, sizeof all);
+        CHECKF(r.status[LAYOUT_HEADER] == LAYOUT_OK && r.status[LAYOUT_FOOTER] == LAYOUT_OK, "the footer's battery: %s", all);
+        write_file(dir, "footer.layout", HEAD "[screen]\nheight = 24\n[progress battery]\nright = 8\ny = 8\nw = 40\nh = 8\n"
+                                              "source = battery\n");
+        layout_check_theme(dir, &t, &r, all, sizeof all);
+        CHECKF(r.status[LAYOUT_HEADER] == LAYOUT_OK, "a bar of the battery: %s", all);
+        unlink_in(dir, "footer.layout");                 /* (none: nothing shows it) */
+        layout_check_theme(dir, &t, &r, all, sizeof all);
+        CHECKF(r.status[LAYOUT_HEADER] == LAYOUT_WARN, "no footer: %s", all);
+        unlink_in(dir, "header.layout");
+        unlink_in(dir, "list.layout");
+        rmdir(dir);
+    }
+    {   /* Fathom's own Now Playing and lists, under any header a theme may have: read and checked without a word */
+        theme_t t;
+        char msg[2048];
+        static char np[LAYOUT_FILE_MAX + 1], np_short[LAYOUT_FILE_MAX + 1];   /* (the files in assets: those compiled in) */
+        for (int k = 0; k < 2; k++) {
+            FILE *f = fopen(k ? "assets/layouts/nowplaying-short.layout" : "assets/layouts/nowplaying.layout", "rb");
+            char *to = k ? np_short : np;
+            size_t n = f ? fread(to, 1, LAYOUT_FILE_MAX, f) : 0;
+            if (f) fclose(f);
+            to[n] = '\0';
+            CHECK(n > 0);
+        }
+        CHECK(theme_load_file("assets/themes/studio-mint.theme", &t, err, sizeof err) == 0);
+        static const layout_header_t H[] = {{16, 0, 0}, {28, 0, 0}, {29, 0, 0}, {40, 0, 0}, {16, 1, 0}, {28, 1, 0}, {40, 1, 0}, {28, 0, 1}};
+        for (size_t i = 0; i < sizeof H / sizeof H[0]; i++) {
+            layout_use_header(H[i]);
+            for (int s = 0; s < 2; s++) {
+                layout_screen_t scr = s ? LAYOUT_LIST : LAYOUT_NOWPLAYING;
+                CHECKF(layout_parse(layout_builtin(scr), scr, &L, err, sizeof err) == 0, "Fathom's %s under %d px%s%s: %s",
+                       LAYOUT_FILES[scr], H[i].h, H[i].bottom ? " at the foot" : "", H[i].off ? " (none)" : "", err);
+                CHECKF(layout_validate(&L, &t, msg, sizeof msg) == 0, "Fathom's %s under %d px: %s", LAYOUT_FILES[scr], H[i].h, msg);
+                /* (and its lowest line ends inside: a text without h as one of 24 px, a line of meta at 18) */
+                for (int k = 0; s == 0 && k < L.n; k++)
+                    if (L.el[k].y != LAYOUT_UNSET)
+                        CHECKF(L.el[k].y + (L.el[k].h != LAYOUT_UNSET ? L.el[k].h : 24) <= layout_area_h(),
+                               "Fathom's Now Playing under %d px: an element at y %d, the area %d high", H[i].h, L.el[k].y, layout_area_h());
+            }
+            /* under a header taller than its own: the short one, drawn closer */
+            CHECKF(!strcmp(layout_builtin(LAYOUT_NOWPLAYING), H[i].h > 28 && !H[i].off ? np_short : np),
+                   "Fathom's Now Playing under %d px: %s", H[i].h, H[i].h > 28 && !H[i].off ? "the short one" : "its own");
+        }
+        layout_use_header(LAYOUT_HEADER_STD);
+    }
 
     /* the cases both readers are held to (tests/data/layouts-cases.txt): refused with
      * the reason and its line, read without a word, or warned of */
     run_cases("tests/data/layouts-cases.txt");
     refused("[layout]\nformat = 2\n[whatever x]\nq = 1\n", "line 2: written for a newer Fathom");
+    {   /* what is said of a key and its state is said whole (cut at 320 bytes, a long one lost its end) */
+        static char text[1024], want[600];
+        char states[401];
+        memset(states, 'q', 400);
+        states[400] = '\0';
+        snprintf(text, sizeof text, HEAD "[text a]\nx = 1\ny = 1\ntext = a\nopacity.%s = abc\n", states);
+        snprintf(want, sizeof want, "[text a] opacity.%s = abc", states);
+        refused(text, want);
+    }
     CHECK(strstr(err, "whatever") == NULL);                 /* (the rest of a newer file isn't read) */
     {   /* every mistake of a file is said, not the first alone */
         refused(HEAD "[text a]\nx = 1\ny = 1\ntext = {nope}\ncolor = nope\n[box b]\nx = 1\n", "{nope} is not a call");
@@ -366,6 +533,71 @@ int main(void)
         char s[] = UPPER_IN;
         layout_upper(s);
         CHECKF(!strcmp(s, UPPER_OUT), "capitals: %s", s);
+    }
+    /* a header that names what plays (a call or a state of Now Playing's, in its text, a state's
+     * text or a when) is told it; one with every screen's alone (Fathom's own) isn't */
+    {
+        static const struct { const char *text; int np; } H[] = {
+            {"[text a]\nx = 1\ny = 1\ntext = {screen} {clock} {date} {clock12}\n", 0},
+            {"[text a]\nx = 1\ny = 1\ntext = {screen}\nwhen = playing, !charging\ncolor.sleep = signal\n", 0},
+            {"[text a]\nx = 1\ny = 1\ntext = {{title}} {screen}\n", 0},      /* (a brace, not the call) */
+            {"[text a]\nx = 1\ny = 1\ntext = {screen} {title}\n", 1},
+            {"[text a]\nx = 1\ny = 1\ntext = {screen}\nwhen = active\n", 1},
+            {"[text a]\nx = 1\ny = 1\ntext = {screen}\ncolor.radio = signal\n", 1},
+            {"[text a]\nx = 1\ny = 1\ntext = {screen}\ntext.paused = {percent}%\n", 1},
+            {"[box a]\nx = 1\ny = 1\nw = 4\nh = 4\nbg = bg\nwhen = !year\n", 1},
+        };
+        char t[512];
+        for (int i = 0; i < (int)(sizeof H / sizeof H[0]); i++) {
+            snprintf(t, sizeof t, HEAD "%s", H[i].text);
+            CHECKF(layout_parse(t, LAYOUT_HEADER, &L, err, sizeof err) == 0, "header %d: %s", i, err);
+            CHECKF(layout_names_np(&L) == H[i].np, "header %d: names what plays %d", i, layout_names_np(&L));
+        }
+        CHECK(layout_parse(layout_builtin(LAYOUT_HEADER), LAYOUT_HEADER, &L, err, sizeof err) == 0 && !layout_names_np(&L));
+    }
+    /* [icon_images]: each icon's picture where its name says, tint, and the names that aren't icons kept to be
+     * warned of; the pictures among those the layout names (counted in the theme's budget) */
+    {
+        CHECK(layout_parse(HEAD "[icon_images]\ntint = yes\nalbums = a/disc.png\nmoving = arrows.png\nvinyl = v.png\n",
+                           LAYOUT_HOME, &L, err, sizeof err) == 0);
+        CHECK(L.icon_tint == 1 && !strcmp(layout_str(&L, L.icon_image[LII_albums]), "a/disc.png") &&
+              !strcmp(layout_str(&L, L.icon_image[LII_moving]), "arrows.png") && !L.icon_image[LII_songs]);
+        CHECK(L.n_icon_unknown == 1 && !strcmp(layout_str(&L, L.icon_unknown[0]), "vinyl"));
+        const char *named[LAYOUT_PICTURE_REFS];
+        CHECK(layout_pictures(&L, named, LAYOUT_PICTURE_REFS) == 2 && !strcmp(named[0], "a/disc.png"));
+        CHECK(!strcmp(LAYOUT_ICON_IMAGES[LII_now_playing], "now_playing") && !strcmp(LAYOUT_ICON_IMAGES[LII_N - 1], "moving"));
+        CHECK(layout_parse(HEAD "[list]\ntiles = 3\nrows = 2\ntile_icon = 40\n", LAYOUT_HOME, &L, err, sizeof err) == 0 &&
+              layout_tile_icon_room(&L) == 40);
+        CHECK(layout_parse(HEAD "[list]\ntiles = 3\nrows = 4\n", LAYOUT_HOME, &L, err, sizeof err) == 0 &&
+              layout_tile_icon_room(&L) == 39);   /* (tiles of 100 x 49: 49 less 8 of padding and 2 over the name) */
+    }
+    /* [pane]: Home's picture beside its rows, read; its picture as large as it holds (less its name's line), or its
+     * size; its name's size among the layout's own */
+    {
+        CHECK(layout_parse(HEAD "[list]\nmargin_right = 150\n[pane]\nx = 170\ny = 10\nw = 140\nh = 190\nshow = selected\n"
+                                "border = 2\nradius = pill\nbg = surface\nname = yes\nfont = 18\n", LAYOUT_HOME, &L, err, sizeof err) == 0);
+        CHECK(L.pane.on && L.pane.x == 170 && L.pane.w == 140 && L.pane.show == LPANE_SELECTED && L.pane.radius == LAYOUT_RADIUS_PILL &&
+              L.pane.bg.set && L.pane.name && L.pane.font == LFONT_PX && L.pane.font_px == 18);
+        CHECK(layout_pane_size(&L, 0) == 128 && layout_pane_size(&L, 30) == 128);   /* (140 less 2 x (4 + 2); 190 leaves room) */
+        int sz[8];
+        CHECK(layout_font_sizes(&L, sz, 8) == 1 && sz[0] == 18);
+        CHECK(layout_parse(HEAD "[list]\nmargin_right = 150\n[pane]\nx = 170\ny = 0\nw = 150\nh = 100\nsize = 60\n", LAYOUT_HOME,
+                           &L, err, sizeof err) == 0 && layout_pane_size(&L, 0) == 60 && layout_pane_size(&L, 40) == 52);
+        CHECK(layout_parse(HEAD "[list]\nrows = 6\n", LAYOUT_HOME, &L, err, sizeof err) == 0 && !L.pane.on);
+    }
+    /* the albums' grid: tiles across and rows read in albums.layout, its cell a tile; a cover as large as the tile
+     * holds less the name's line (or the whole tile less its padding with tile_name = no), never past 136 */
+    {
+        int gw, gh;
+        CHECK(layout_parse(HEAD "[list]\ntiles = 3\n", LAYOUT_ALBUMS, &L, err, sizeof err) == 0 && L.list.tiles == 3 &&
+              L.list.rows == LAYOUT_TILE_ROWS && !L.grid_no_name);
+        layout_cell(&L, &gw, &gh);
+        CHECK(gw == 100 && gh == 66);                 /* ((320 - 2 x 6 - 2 x 4) / 3; 212 / 3 - 4) */
+        CHECK(layout_grid_cover(&L, 18) == 38 && layout_grid_cover(&L, 0) == 58);
+        CHECK(layout_parse(HEAD "[list]\ntiles = 4\nrows = 2\ntile_name = no\n", LAYOUT_ALBUMS, &L, err, sizeof err) == 0 &&
+              L.list.tiles == 4 && L.grid_no_name && layout_grid_cover(&L, 0) == 66);   /* (74 x 102: 74 less 8) */
+        CHECK(layout_parse(HEAD "[list]\ntiles = 2\nrows = 2\ngap = 0\nmargin = 0\n", LAYOUT_ALBUMS, &L, err, sizeof err) == 0 &&
+              layout_grid_cover(&L, 0) == 98 && layout_grid_cover(&L, 90) == 0);       /* (160 x 106; a name of 90 px leaves 6) */
     }
     /* a strip that follows a value: its frames spread over 0 to max; the first with no max */
     CHECK(layout_follow_frame(8, 0, 100) == 0 && layout_follow_frame(8, 50, 100) == 4 && layout_follow_frame(8, 99, 100) == 7 &&

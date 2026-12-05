@@ -139,6 +139,7 @@ function(fathom_sh_test name)
 endfunction()
 
 fathom_test(shuffle LIBS fathom_simlib)
+fathom_test(shuffle_props LIBS fathom_core)
 fathom_test(playlist SOURCES app/library/playlist.c INCLUDES app)
 fathom_test(loudness SOURCES tools/rg-bench/loudness_v1.c tools/rg-bench/loudness_ref.c
   INCLUDES tools/rg-bench LIBS fathom_player)
@@ -262,13 +263,19 @@ fathom_sh_test(fathom_ssh)
 # fathom-share (the network drive): one mdnsd while on, none after off, a stubborn or
 # left-over one included
 fathom_sh_test(fathom_share)
+fathom_test(share_room INCLUDES device)            # (device/share_room.h: the drive's reserve on the card)
 # device/shell.c on the host: commands run for the workers (output, status, deadline, no
 # fork), and what the Wi-Fi worker reads of wpa_supplicant's answers
 fathom_test(shell LIBS pthread INCLUDES app)     # (device/shell.c: core/clock.h)
 fathom_test(uevent INCLUDES device)                # (device/uevent_msg.h: fathom-usbrole's uevents)
+fathom_test(hp_level INCLUDES device)              # (device/hp_level.h: the headphones' level at the start)
 # fathom-wifi and fathom-bt against stand-ins for wpa_cli, udhcpc and bluetoothctl
 fathom_sh_test(fathom_wifi)
 fathom_sh_test(fathom_bt)
+# The release made twice from one build is the same: its zip and the installer in it
+fathom_sh_test(release_same)
+# The Buildroot tree's own files are GPL-2.0-or-later, as Buildroot's package files are
+fathom_sh_test(buildroot_licence)
 # HiBy's update files, for Uninstall Fathom: read, check, mark the bootloader, undo
 fathom_test(hibyupt SOURCES app/sys/hibyupt.c app/sys/md5.c app/sys/uninstall.c INCLUDES app)
 # The bootloader's copy of the Bluetooth and Wi-Fi firmware out of the stock system
@@ -280,7 +287,7 @@ add_executable(fwcopy tools/fwcopy/main.c bootloader/fathom/fwcopy.c)   # (on a 
 target_include_directories(fwcopy PRIVATE bootloader/fathom)
 target_compile_options(fwcopy PRIVATE ${FATHOM_WARNINGS})
 file(GLOB FATHOM_THEMES ${CMAKE_SOURCE_DIR}/assets/themes/*.theme)
-# ...and Fathom's own themes that are folders (Hifi system, Nocturne, Shell, Side A, Side B: layouts, and pictures)
+# ...and Fathom's own themes that are folders (Hifi system, Nocturne, Shell, Side B: layouts, and pictures)
 file(GLOB FATHOM_THEME_ENTRIES LIST_DIRECTORIES true ${CMAKE_SOURCE_DIR}/assets/themes/*)
 set(FATHOM_THEME_DIRS)
 foreach(e ${FATHOM_THEME_ENTRIES})        # (folders only: the files beside them are pictures and layouts of the single-file themes)
@@ -306,4 +313,6 @@ if(FATHOM_BUILD_SIM)
   # A theme's own files (app/ui/assets.c, fonts.c): what a made-up theme may cost at start-up
   fathom_test(assets SOURCES app/ui/assets.c app/ui/fonts.c INCLUDES tests LIBS fathom_player lvgl
     DEFS FATHOM_ASSETS_DIR="${CMAKE_SOURCE_DIR}/assets")
+  # A theme's gradients drawn dithered on the panel's 16 bits (patches/lvgl/0003)
+  fathom_test(gradient INCLUDES tests LIBS lvgl)
 endif()

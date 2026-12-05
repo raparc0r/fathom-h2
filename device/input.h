@@ -20,7 +20,15 @@ typedef struct {
     input_kind_t kind;
     int          ui_key;    /* ui_key_t when kind == IN_UI; +1/-1 for IN_VOLUME; IN_MEDIA_* for IN_MEDIA */
     int          hp, lo;    /* IN_JACKS: headphones / line-out device present */
+    int          remote;    /* IN_VOLUME: from the headphones' buttons, not the player's keys */
 } input_event_t;
+
+/* 1 if the event is one of the player's keys that Settings > Display > Keys
+ * with screen off turned off (`on`: a mask of UI_DARK_*, ui_dark_keys()): Play
+ * (UI_DARK_PLAY), Prev and Next with their seeks (UI_DARK_TRACK), the volume
+ * keys (UI_DARK_VOLUME). With the screen off it's dropped, and isn't use.
+ * Power, the headphones' buttons and anything else: 0. */
+int  input_dark_locked(const input_event_t *ev, unsigned on);
 
 /* Opens every /dev/input/event* device. Returns the number opened. */
 int  input_open(void);

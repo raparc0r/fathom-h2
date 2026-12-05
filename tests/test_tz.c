@@ -93,6 +93,18 @@ int main(void)
     tz_offset_text(nfl, utc(2026, 1, 1, 0, 0), s, sizeof s);
     CHECK(!strcmp(s, "UTC-3:30"));
     CHECK(tz_rule_offset("nonsense", 0) == 0 && tz_rule_offset(NULL, 0) == 0);
+    /* A rule's numbers are short: a long one (ten digits overflowed an int)
+     * doesn't parse, and counts as UTC; the longest a rule has still does */
+    int64_t jul = utc(2026, 7, 15, 12, 0);
+    CHECK(tz_rule_offset("ABC9999999999", jul) == 0);
+    CHECK(tz_rule_offset("ABC5:9999999999", jul) == 0);
+    CHECK(tz_rule_offset("EST5EDT,M3.2.0/9999999999,M11.1.0", jul) == 0);
+    CHECK(tz_rule_offset("EST5EDT,M9999999999.2.0,M11.1.0", jul) == 0);
+    CHECK(tz_rule_offset("EST5EDT,M3.2.0x,M11.1.0", jul) == 0);
+    CHECK(tz_rule_offset("EST5EDT,M3.2", jul) == 0);
+    CHECK(tz_rule_offset("<+0545>-5:45", jul) == 5 * 3600 + 45 * 60);
+    CHECK(tz_rule_offset("EST5EDT,M3.2.0/167,M11.1.0/-167", jul) == -4 * 3600);
+    CHECK(tz_rule_offset("EST5EDT,M3.2.0/2:00:00,M11.1.0/2:00:00", jul) == -4 * 3600);
 
     return t_result();
 }

@@ -1,9 +1,10 @@
 ; SPDX-License-Identifier: GPL-3.0-or-later
 ; Additional terms under GPLv3 section 7: see LICENSE.
 ;
-; Pixel Pastel's Now Playing: Fathom's own (assets/layouts/nowplaying.layout), but for a
-; favourite song's heart, which goes between the times: its pixel font makes the format's
-; pill so wide that a heart after it would leave the screen.
+; Pixel Pastel's Now Playing: Fathom's own (assets/layouts/nowplaying.layout), but for the
+; title, on two lines (in Galmuri 7's title size; Ark Pixel's fitted one word of it), the
+; artist and album right under it, and a favourite song's heart, which goes between the times:
+; its pixel font makes the format's pill so wide that a heart after it would leave the screen.
 [layout]
 format = 1
 
@@ -19,23 +20,25 @@ size = 136
 radius = theme
 shadow = theme
 
+; Two lines of the title size (24 px: Galmuri at 3x); what follows it goes under the lines it
+; takes, so a station's or a song's name of one line leaves no gap
 [text title]
 x = 160
-y = 8
+y = 6
 w = 150
-h = 64
+h = 66
 wrap = yes
 text = {title}
 font = title
 color = text
 
-; In the body size, standing on the foot of a line of the sub size: a bigger
-; text rises, and stays clear of the album under it.
+; In the body size, right under the title, standing on the foot of a 20 px box
+; (the album follows that box)
 [text artist]
 x = 160
-y = 74
+below = title
 w = 150
-h = sub
+h = 20
 valign = bottom
 text = {artist}
 font = body
@@ -44,17 +47,17 @@ overflow = scroll
 
 [text album]
 x = 160
-y = 98
+below = artist
 w = 150
 text = {album}
 font = meta
 color = album
 overflow = scroll
 
-; The format in a chip, half way between the album and "Next:"
+; The format in a chip under the album (half way to "Next:" under a title of two lines)
 [text format]
 x = 160
-between = album, next
+below = album, 6
 h = 22
 pad = 8
 valign = caps
@@ -65,20 +68,24 @@ bg = chip_bg
 radius = pill
 overflow = clip
 
+; In the small size (16 px, as Galmuri's body), half way between the cover and chip
+; above it and the progress bar under it
 [text next]
 x = 12
-y = 148
+y = 146
 w = 296
 text = {next}
 font = meta
 color = text_muted
 
+; (not for the radio: a station has no length, the bar never fills)
 [progress bar]
 x = 12
 y = 174
 w = 296
 h = 6
 radius = 3
+when = !radio
 
 [text position]
 x = 12

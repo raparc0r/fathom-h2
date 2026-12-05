@@ -219,6 +219,26 @@ int64_t netclock_parse_date(const char *head, size_t n)
 #endif
 
 #define STEP_S 10              /* the connection, and each read or write */
+#define WHOLE_MS 30000         /* the whole exchange: a host dripping its handshake
+                                  a byte every few seconds held the clock (and every
+                                  connection waiting on it) for as long as it liked */
+
+/* The socket and when the exchange must be over (clock_ms) */
+typedef struct {
+    int fd;
+    int64_t deadline;
+} conn_t;
+
+/* Each read or write waits STEP_S at most, and no longer than the time left */
+static int time_left(conn_t *c, int opt)
+{
+    int64_t left = c->deadline - clock_ms();
+    if (left <= 0) return -1;
+    if (left > STEP_S * 1000) left = STEP_S * 1000;
+    struct timeval tv = {(time_t)(left / 1000), (suseconds_t)(left % 1000) * 1000};
+    setsockopt(c->fd, SOL_SOCKET, opt, &tv, sizeof tv);
+    return 0;
+}
 
 /* Each certificate of the chain: its dates not held against it (only those) */
 static int ignore_dates(void *ctx, mbedtls_x509_crt *crt, int depth, uint32_t *flags)
@@ -230,14 +250,18 @@ static int ignore_dates(void *ctx, mbedtls_x509_crt *crt, int depth, uint32_t *f
 
 static int bio_send(void *ctx, const unsigned char *b, size_t n)
 {
-    ssize_t k = send(*(int *)ctx, b, n, MSG_NOSIGNAL);
+    conn_t *c = ctx;
+    if (time_left(c, SO_SNDTIMEO)) return MBEDTLS_ERR_SSL_TIMEOUT;
+    ssize_t k = send(c->fd, b, n, MSG_NOSIGNAL);
     if (k >= 0) return (int)k;
     return errno == EINTR ? MBEDTLS_ERR_SSL_WANT_WRITE : MBEDTLS_ERR_NET_SEND_FAILED;
 }
 
 static int bio_recv(void *ctx, unsigned char *b, size_t n)
 {
-    ssize_t k = recv(*(int *)ctx, b, n, 0);
+    conn_t *c = ctx;
+    if (time_left(c, SO_RCVTIMEO)) return MBEDTLS_ERR_SSL_TIMEOUT;
+    ssize_t k = recv(c->fd, b, n, 0);
     if (k >= 0) return (int)k;
     if (errno == EINTR) return MBEDTLS_ERR_SSL_WANT_READ;
     return errno == EAGAIN || errno == EWOULDBLOCK ? MBEDTLS_ERR_SSL_TIMEOUT : MBEDTLS_ERR_NET_RECV_FAILED;
@@ -268,6 +292,7 @@ int netclock_https_date(const char *host, int port, const char *ca_file, int64_t
 {
     if (!host || !ca_file || !out) return -1;
     int ret = -1, fd = -1, r;
+    conn_t conn = {.fd = -1};
     mbedtls_x509_crt ca;
     mbedtls_ssl_config conf;
     mbedtls_ssl_context ssl;
@@ -295,8 +320,9 @@ int netclock_https_date(const char *host, int port, const char *ca_file, int64_t
     mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
     mbedtls_ssl_conf_verify(&conf, ignore_dates, NULL);
     if (mbedtls_ssl_setup(&ssl, &conf) || mbedtls_ssl_set_hostname(&ssl, host)) goto out;
-    if ((fd = dial(host, port)) < 0) goto out;
-    mbedtls_ssl_set_bio(&ssl, &fd, bio_send, bio_recv, NULL);
+    conn.deadline = clock_ms() + WHOLE_MS;          /* (from the connection on) */
+    if ((fd = conn.fd = dial(host, port)) < 0) goto out;
+    mbedtls_ssl_set_bio(&ssl, &conn, bio_send, bio_recv, NULL);
     while ((r = mbedtls_ssl_handshake(&ssl)) != 0)
         if (r != MBEDTLS_ERR_SSL_WANT_READ && r != MBEDTLS_ERR_SSL_WANT_WRITE) {
             fprintf(stderr, "clock: %s: no secure connection (-0x%04x, flags 0x%x)\n", host, (unsigned)-r,

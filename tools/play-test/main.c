@@ -150,7 +150,7 @@ static void test_shuffle(library_t *lib)
     out_null_create(&out, &stats);
     engine_t *e = engine_new(&out);
     player_t *p = player_new(lib, e);
-    player_shuffle_all(p);
+    player_shuffle_all(p, 0);
     player_now_t now;
     player_now(p, &now);
     lib_list_t songs;

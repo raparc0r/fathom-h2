@@ -7,10 +7,24 @@ standard library only. Fonts are kept whole in RAM on the H2 (32 MiB), so a
 pixel font carrying every CJK glyph (Ark Pixel: 4,490 glyphs, 567 KB) is cut
 down to Latin, Greek, Cyrillic, punctuation and a few symbols.
 
-    python3 tools/fonts/subset_ttf.py IN.ttf OUT.ttf [--keep CODE,CODE,...]
+    python3 tools/fonts/subset_ttf.py IN.ttf OUT.ttf [--keep CODE,CODE,...] [--drop CODE,CODE,...]
+                                       [--redraw CODE:UNIT:ROWS] [--metrics ASC,DESC]
+                                       [--alias CODE:AS,...]
 
 With --keep (hex code points), only those characters are kept: an icon font
-cut down to the icons the UI shows.
+cut down to the icons the UI shows. With --drop, those are left out of the
+usual set: drawn by the font behind it instead (as Ark Pixel's missing "‹"
+and "›" are, by Atkinson's).
+With --redraw, a pixel font's character is drawn anew from rows of # and .
+(top row first, '/' between rows, the last row on the baseline), each a
+square of UNIT font units: Galmuri 7's 0, the same as its O, is given a
+slash as Ark Pixel's has (--redraw 30:100:.##./#..#/#.##/##.#/#..#/#..#/.##.).
+With --alias, a character is drawn with another's glyph (Galmuri 7's "‹" and "›"
+are 2 px wide; its "<" and ">" are chevrons of 3 by 5: --alias 2039:3C,203A:3E).
+With --metrics, the line's ascent and descent (font units) are set anew and its
+line gap made 0: LVGL puts a font's gap under the baseline, so Galmuri 7's
+(200 units) sat its letters 3 px high in a list's rows; --metrics 950,-150 keeps
+the line as tall with the gap shared above and below.
 
 Keeps the glyph outlines and metrics untouched (and any glyphs composites
 use); writes one cmap (format 12), post format 3, and drops layout tables
@@ -112,7 +126,39 @@ def rename(name):
     return struct.pack('>HHH', 0, count, 6 + 12 * count) + b''.join(recs) + strings
 
 
-def main(src, dst, keep_only=None):
+def pixel_glyph(unit, rows):
+    """A simple glyph of squares: each row's runs of # as one rectangle (clockwise, as outer contours are)."""
+    rects = []
+    for r, row in enumerate(rows):
+        y0 = (len(rows) - 1 - r) * unit
+        x = 0
+        while x < len(row):
+            if row[x] == '#':
+                e = x
+                while e < len(row) and row[e] == '#':
+                    e += 1
+                rects.append((x * unit, y0, e * unit, y0 + unit))
+                x = e
+            else:
+                x += 1
+    pts, ends = [], []
+    for x0, y0, x1, y1 in rects:
+        pts += [(x0, y0), (x0, y1), (x1, y1), (x1, y0)]
+        ends.append(len(pts) - 1)
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    b = struct.pack('>hhhhh', len(ends), min(xs), min(ys), max(xs), max(ys))
+    b += struct.pack('>%dH' % len(ends), *ends) + struct.pack('>H', 0) + bytes([1] * len(pts))
+    px = py = 0
+    for x, _ in pts:
+        b += struct.pack('>h', x - px)
+        px = x
+    for _, y in pts:
+        b += struct.pack('>h', y - py)
+        py = y
+    return b, len(pts), len(ends)
+
+
+def main(src, dst, keep_only=None, drop=(), redraw=None, metrics=None, alias=None):
     d = open(src, 'rb').read()
     t = read_tables(d)
     nglyphs = struct.unpack('>H', t['maxp'][4:6])[0]
@@ -125,13 +171,22 @@ def main(src, dst, keep_only=None):
     glyph = lambda g: glyf[offs[g]:offs[g + 1]]
 
     cmap = cmap_map(t['cmap'])
+    for c, other in (alias or {}).items():         # (drawn with another character's glyph)
+        if other not in cmap:
+            raise SystemExit('--alias %04x:%04x: the font has no %04x' % (c, other, other))
+        cmap[c] = cmap[other]
+    for c, (unit, rows) in (redraw or {}).items():
+        if c not in cmap:
+            raise SystemExit('--redraw %04x: the font has no such character to redraw' % c)
+        if '#' not in ''.join(rows):
+            raise SystemExit('--redraw %04x: no # in its rows (a drawing of nothing)' % c)
     if keep_only:
         missing = [c for c in keep_only if c not in cmap]
         if missing:
             raise SystemExit('not in the font: ' + ', '.join('%04x' % c for c in missing))
         keep_cps = sorted(keep_only)
     else:
-        keep_cps = sorted(c for c in cmap if any(a <= c <= b for a, b in KEEP_RANGES))
+        keep_cps = sorted(c for c in cmap if any(a <= c <= b for a, b in KEEP_RANGES) and c not in drop)
     keep = {0} | {cmap[c] for c in keep_cps}
     todo = list(keep)
     while todo:                                    # glyphs composites are made of
@@ -144,9 +199,10 @@ def main(src, dst, keep_only=None):
     order = sorted(keep)
     new_id = {g: i for i, g in enumerate(order)}
 
+    redrawn = {cmap[c]: pixel_glyph(unit, rows) for c, (unit, rows) in (redraw or {}).items() if c in cmap}
     new_glyf, loca = b'', []
     for g in order:
-        b = bytearray(glyph(g))
+        b = bytearray(redrawn[g][0] if g in redrawn else glyph(g))
         if len(b) >= 10 and struct.unpack('>h', b[:2])[0] < 0:
             for off, gi in components(bytes(b)):
                 struct.pack_into('>H', b, off, new_id[gi])
@@ -180,13 +236,23 @@ def main(src, dst, keep_only=None):
     struct.pack_into('>h', head, 50, 1)
     hhea = bytearray(t['hhea'])
     struct.pack_into('>H', hhea, 34, len(order))
+    os2 = bytearray(t['OS/2'])
+    if metrics:                                    # the line's ascent and descent, its gap 0 (hhea, and OS/2 to agree)
+        asc, desc = metrics
+        struct.pack_into('>hhh', hhea, 4, asc, desc, 0)
+        if len(os2) >= 78:
+            struct.pack_into('>hhhHH', os2, 68, asc, desc, 0, asc, -desc)
     maxp = bytearray(t['maxp'])
     struct.pack_into('>H', maxp, 4, len(order))
+    for _, npts, nconts in redrawn.values():       # (the most points and contours a glyph has)
+        if len(maxp) >= 10:
+            struct.pack_into('>H', maxp, 6, max(npts, struct.unpack('>H', maxp[6:8])[0]))
+            struct.pack_into('>H', maxp, 8, max(nconts, struct.unpack('>H', maxp[8:10])[0]))
     post = bytearray(t['post'][:32])
     struct.pack_into('>I', post, 0, 0x00030000)
 
     out = {
-        'OS/2': t['OS/2'], 'cmap': cmap_t, 'glyf': new_glyf, 'head': bytes(head), 'hhea': bytes(hhea),
+        'OS/2': bytes(os2), 'cmap': cmap_t, 'glyf': new_glyf, 'head': bytes(head), 'hhea': bytes(hhea),
         'hmtx': hmtx, 'loca': struct.pack('>%dI' % len(loca), *loca), 'maxp': bytes(maxp),
         'name': rename(t['name']), 'post': bytes(post),
     }
@@ -210,10 +276,26 @@ def main(src, dst, keep_only=None):
 
 if __name__ == '__main__':
     args = sys.argv[1:]
-    keep = None
-    if len(args) == 4 and args[2] == '--keep':
-        keep = [int(x, 16) for x in args[3].split(',') if x]
-        args = args[:2]
+    keep, drop, redraw, metrics, alias = None, (), {}, None, {}
+    for o in ('--keep', '--drop', '--metrics'):    # (read from the end: a second of one would be lost unseen)
+        if args.count(o) > 1:
+            sys.exit('%s given twice' % o)
+    while len(args) >= 4 and args[-2] in ('--keep', '--drop', '--redraw', '--metrics', '--alias'):
+        if args[-2] == '--alias':
+            alias.update({int(a, 16): int(b, 16) for a, b in (x.split(':') for x in args[-1].split(','))})
+        elif args[-2] == '--metrics':
+            metrics = tuple(int(x) for x in args[-1].split(','))
+        elif args[-2] == '--redraw':
+            code, unit, rows = args[-1].split(':')
+            redraw[int(code, 16)] = (int(unit), rows.split('/'))
+        else:
+            codes = [int(x, 16) for x in args[-1].split(',') if x]
+            if args[-2] == '--keep':
+                keep = codes
+            else:
+                drop = set(codes)
+        args = args[:-2]
     if len(args) != 2:
-        sys.exit('usage: subset_ttf.py IN.ttf OUT.ttf [--keep CODE,CODE,...]')
-    main(args[0], args[1], keep)
+        sys.exit('usage: subset_ttf.py IN.ttf OUT.ttf [--keep CODE,...] [--drop CODE,...] [--redraw CODE:UNIT:ROWS] '
+                 '[--metrics ASC,DESC] [--alias CODE:AS,...]')
+    main(args[0], args[1], keep, drop, redraw, metrics, alias)

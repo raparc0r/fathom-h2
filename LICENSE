@@ -12,12 +12,17 @@ applies depends on the part:
   (buildroot/external/board/h2/patches/linux/)
   The kernel's and BusyBox's settings        GPL-2.0-or-later   (the second text below)
   (buildroot/external/board/h2/linux.fragment,
-  busybox.fragment) and the Buildroot
+  busybox.fragment), the Buildroot
   configuration (configs/fathom_h2_defconfig)
+  and the Buildroot tree's own files
+  (buildroot/external/external.desc,
+  external.mk, Config.in and package/'s
+  .mk and Config.in files)
 
 Each source file names its licence in an SPDX-License-Identifier line. The
-fonts in assets/fonts/ carry their own licences next to them (SIL Open Font
-License 1.1; Tabler Icons: MIT).
+fonts in assets/fonts/, and those in a theme's own fonts/ folder under
+assets/themes/, carry their own licences next to them (SIL Open Font License
+1.1; Tabler Icons: MIT).
 
 Fathom is Copyright (C) 2026 m11n/raparc0r. The bootloader is also the work of the
 Rockbox project's authors, whose copyright notices are in its files; the Rockbox

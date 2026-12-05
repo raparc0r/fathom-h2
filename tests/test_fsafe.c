@@ -17,6 +17,17 @@ int main(void)
     char tmpl[600], p[700];
     char *dir = t_mkdtemp(tmpl, sizeof tmpl, "fathom-fsafe");
 
+    /* the ".tmp" name: refused when it doesn't fit, not cut to another name (or path's own) */
+    {
+        char t[16];
+        CHECK(file_tmp_name(t, sizeof t, "a/b.txt") == 0 && !strcmp(t, "a/b.txt.tmp"));
+        CHECK(file_tmp_name(t, sizeof t, "a/bcdefghijk") == -1);   /* (16 with its .tmp and end) */
+        CHECK(file_tmp_name(t, sizeof t, "a/bcdefghij") == 0);     /* (15: fits) */
+        char longp[1200];
+        memset(longp, 'x', sizeof longp - 1);
+        longp[sizeof longp - 1] = '\0';
+        CHECK(file_write_whole(longp, "x", 1, NULL, 0) == -1);
+    }
     /* it reads: no */
     snprintf(p, sizeof p, "%s/song.flac", dir);
     t_write_text(p, "fLaC and then some");

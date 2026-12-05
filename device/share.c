@@ -6,17 +6,31 @@
  * stops it otherwise. While it runs, it reads lighttpd's access log (methods
  * and status codes only) to tell the player when music was added, moved or
  * deleted (for a rescan once it's quiet) and when files are being copied
- * (the H2 stays awake). Like wifi.c. */
+ * (the H2 stays awake). Like wifi.c.
+ *
+ * The card's reserve (share_room.h): with under 64 MB free, the drive is
+ * started again with what takes room on the card refused (fathom-share on
+ * DIR full: an upload, a copy or a new folder gets 403 Forbidden, reading,
+ * renaming and deleting go on), and again as before once there's 80 MB.
+ * lighttpd has no free-space check of its own, and the H2's has no module
+ * that could make one (no Lua for mod_magnet), so the free space is looked
+ * at here, once a second while the drive is on. An upload under way as the
+ * card passes the line is cut by the restart (a few MB past it at most: the
+ * second before it's seen and lighttpd's 2 s to stop), and the computer
+ * says the copy failed. */
 #include "share.h"
+#include "share_room.h"
 #include "shell.h"
 #include "tlscert.h"
 #include "core/clock.h"
 #include "core/thread.h"
 
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -56,23 +70,46 @@ static void set_state(int st)
     pthread_mutex_unlock(&S.mu);
 }
 
-static int start(const char *music, const char *password)
+/* Bytes free on the card that holds dir; -1 if it can't be told. */
+static int64_t card_free(const char *dir)
 {
-    char qm[600], qp[80], c[800], err[200] = "", fp[24];
+    struct statvfs v;
+    if (statvfs(dir, &v)) return -1;
+    return (int64_t)v.f_bavail * (int64_t)v.f_frsize;
+}
+
+/* Cleared through a volatile pointer: a plain memset of a buffer no longer
+ * read can be dropped by the compiler (the password left on the stack). */
+static void wipe(void *p, size_t n)
+{
+    volatile unsigned char *v = p;
+    while (n--) *v++ = 0;
+}
+
+/* full: what takes room on the card refused (share_room.h) */
+static int start(const char *music, const char *password, int full)
+{
+    char qm[600], qp[4 * 64 + 3], c[1000], err[200] = "", fp[24];   /* (a password of 64 bytes, all quotes) */
     if (tlscert_ensure(CERT_KEY, CERT_CRT, HOST, fp, sizeof fp)) return -1;
     pthread_mutex_lock(&S.mu);
     snprintf(S.cert, sizeof S.cert, "%s", fp);
     pthread_mutex_unlock(&S.mu);
-    sh_quote(music, qm, sizeof qm);
-    sh_quote(password, qp, sizeof qp);
-    snprintf(c, sizeof c, "printf '%%s\\n' %s | " FATHOM_SHARE " on %s 2>&1 >/dev/null", qp, qm);
+    if (sh_quote(music, qm, sizeof qm) || sh_quote(password, qp, sizeof qp)) {   /* (cut: another folder, another password) */
+        fprintf(stderr, "share: the music folder's name or the password is too long\n");
+        wipe(qp, sizeof qp);
+        return -1;
+    }
+    snprintf(c, sizeof c, "printf '%%s\\n' %s | " FATHOM_SHARE " on %s%s 2>&1 >/dev/null", qp, qm, full ? " full" : "");
     int st = sh_run(c, err, sizeof err);
+    wipe(qp, sizeof qp); wipe(c, sizeof c);           /* (the password in both, done with) */
     if (st) {
         err[strcspn(err, "\n")] = '\0';
         fprintf(stderr, "share: didn't start: %s\n", err);
         return -1;
     }
-    fprintf(stderr, "share: on (https://" HOST "/, certificate %s)\n", fp);
+    if (full) fprintf(stderr, "share: on (https://" HOST "/, certificate %s), uploads refused: under %d MB free on the card\n",
+                      fp, SHARE_RESERVE_MB);
+    else fprintf(stderr, "share: on (https://" HOST "/, certificate %s)\n", fp);
     return 0;
 }
 
@@ -120,6 +157,7 @@ static void *worker(void *arg)
 {
     (void)arg;
     int running = 0, failed = 0;
+    int full = 0;                                /* started with uploads refused (share_room.h) */
     sh_revive_t again = {0};                     /* (see shell.h: lighttpd gone) */
     uint32_t looked_at = 0;
     unsigned seen = ~0u;
@@ -180,13 +218,23 @@ static void *worker(void *arg)
                 failed = what == SH_GIVE_UP;
             }
         }
+        /* The card's reserve: passed one way or the other, the drive is
+         * started again just below, the other way (an upload under way is
+         * cut: see the top) */
+        if (running && share_uploads_refused(card_free(music), full) != full) {
+            fprintf(stderr, "share: %s\n", full ? "room on the card again: uploads taken" : "the card is nearly full: uploads refused");
+            stop();
+            running = 0;
+            log_pos = 0;
+        }
         pthread_mutex_lock(&S.mu);
         int go = want && wifi && !running && !failed && !S.down;   /* (going: not started now, share_shutdown is past its stop) */
         if (go) S.tried = 1;
         pthread_mutex_unlock(&S.mu);
         if (go) {
             set_state(UI_SHARE_STARTING);
-            if (start(music, pass) == 0) {
+            full = share_uploads_refused(card_free(music), full);
+            if (start(music, pass, full) == 0) {
                 running = 1;
                 looked_at = clock_ms32();
                 log_pos = 0;

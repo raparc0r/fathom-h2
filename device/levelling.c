@@ -194,8 +194,11 @@ void rg_poll(lv_timer_t *t)
                settings_get_int("sound.levelling", LEVEL_OFF) != LEVEL_OFF;
     if (g_rg_lib && (!want || !g_rg_running)) rg_stop();   /* stopped, or out of tracks */
     else if (want && !g_rg_lib) {
-        static int64_t done_at;             /* nothing left: look again in a while (new music) */
-        int64_t now_s = (int64_t)time(NULL);
+        /* nothing left: look again in a while (new music). By the clock that
+         * only goes forward: the date put back (NTP, or by hand, from a time
+         * far ahead) left it waiting until the date came round again. */
+        static int64_t done_at;
+        int64_t now_s = clock_s() + 1;      /* (never 0: 0 is "not waiting") */
         if (g_rg_later) { g_rg_later = 0; done_at = now_s; }   /* (a song the card didn't give: the same wait) */
         if (done_at && now_s - done_at < 600) return;
         int64_t id;

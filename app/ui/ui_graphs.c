@@ -111,7 +111,10 @@ void battery_row(list_kind_t k, int i, char *main, size_t mn, char *meta, size_t
                 dt_t at;
                 dt_split(tz_to_local(ui_zone(), x->start), &at);
                 size_t l = strlen(main);
-                snprintf(main + l, mn - l, ", %02d:%02d", at.hour, at.min);
+                char hm[24];
+                if (ui_clock_12h()) ui_time_text(at.hour, at.min, 1, hm, sizeof hm);
+                else snprintf(hm, sizeof hm, "%02d:%02d", at.hour % 100, at.min % 100);
+                snprintf(main + l, mn - l, ", %s", hm);
             }
             fmt_dur(d, sizeof d, x->on_s);
             snprintf(m1, sizeof m1, "%d%s%d%%, %s", x->pct_start, dash, x->pct_end, d);
@@ -178,7 +181,10 @@ void battery_labels(void)
         set_text(S.bat_lbl[i], Y[i]);
         lv_obj_set_style_text_align(S.bat_lbl[i], LV_TEXT_ALIGN_RIGHT, 0);
         lv_obj_set_width(S.bat_lbl[i], BAT_GX0 - 1);
-        lv_obj_set_pos(S.bat_lbl[i], 0, BAT_GY0 + i * (BAT_GY1 - BAT_GY0) / 2 - lv_font_get_line_height(S.f->meta) / 2);
+        int y = BAT_GY0 + i * (BAT_GY1 - BAT_GY0) / 2 - lv_font_get_line_height(S.f->meta) / 2, ct, ch;
+        cap_metrics(S.f->meta, &ct, &ch);
+        if (y + ct < 0) y = -ct;              /* (its figures inside the graph: Galmuri's line has little room above them) */
+        lv_obj_set_pos(S.bat_lbl[i], 0, y);
         show(S.bat_lbl[i], 1);
     }
     int64_t t0 = S.bat.t0, t1 = S.bat.t1, span = t1 - t0;
@@ -198,6 +204,9 @@ void battery_labels(void)
         if (S.bat.clock_ok && S.bat_days == 7) {
             static const char *const WD[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
             snprintf(b, sizeof b, "%s", tr(WD[(lt / 86400 + 4) % 7]));   /* (1970-01-01 was a Thursday) */
+        } else if (S.bat.clock_ok && ui_clock_12h()) {   /* (6 AM, 12 PM: the hour alone) */
+            int h = (int)((lt / 3600) % 24);
+            snprintf(b, sizeof b, "%d %s", h % 12 ? h % 12 : 12, tr(h < 12 ? "AM" : "PM"));
         } else if (S.bat.clock_ok) {
             snprintf(b, sizeof b, "%02d:00", (int)((lt / 3600) % 24));
         } else {
@@ -266,6 +275,19 @@ static void bat_graph_draw(lv_event_t *e)
         for (int y = y0; y < y1; y += 4) bat_rect(layer, &d, x0 + S.bat.gap[g], y, x0 + S.bat.gap[g], y + 1);
 }
 
+/* A graph's ground: the list layout's, as behind its rows ([screen] bg); none over its
+ * picture ([screen] image) or its gradient ([screen] bg_to), which show through (the list
+ * behind it has them: a flat bg over a gradient was a band of another colour) */
+static void graph_ground(lv_obj_t *o)
+{
+    if (lay_picture(g_look, g_look->image) || g_look->bg_to.set) {
+        if (lv_obj_get_style_bg_opa(o, 0) != LV_OPA_TRANSP) lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
+        return;
+    }
+    lv_obj_set_style_bg_color(o, C(layout_rgb(g_look->bg, T())), 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+}
+
 /* The Battery screen's graph over the top of the list (graphs_place moves the list down) */
 int battery_place(list_kind_t k)
 {
@@ -277,8 +299,7 @@ int battery_place(list_kind_t k)
     }
     if (S.bat_graph) {
         show(S.bat_graph, on);
-        lv_obj_set_style_bg_color(S.bat_graph, C(T()->bg), 0);
-        lv_obj_set_style_bg_opa(S.bat_graph, LV_OPA_COVER, 0);
+        graph_ground(S.bat_graph);
         if (on) { lv_obj_move_foreground(S.bat_graph); battery_labels(); }
     }
     return on;
@@ -360,6 +381,24 @@ static int eqg_selected(void)
     return -1;
 }
 
+/* At each render of the EQ editor's pages: the curve drawn again only when what
+ * it shows changed (the profile, the band the page is about, the page, the
+ * theme). It was drawn whole at every render, once a second at rest: 29,120
+ * pixels sent to the screen each second for nothing. */
+static struct { int sel, kind, gen; } g_eqg_drawn = {-2, -1, -1};
+void eqg_render(void)
+{
+    if (!S.eq_graph) return;
+    int changed = !(S.eqg_have && same_profile(&S.eqg_for, &S.eqe));
+    eqg_update();
+    int sel = eqg_selected(), kind = (int)S.stack[S.depth - 1].kind;
+    if (changed || sel != g_eqg_drawn.sel || kind != g_eqg_drawn.kind || S.theme_gen != g_eqg_drawn.gen)
+        lv_obj_invalidate(S.eq_graph);
+    g_eqg_drawn.sel = sel;
+    g_eqg_drawn.kind = kind;
+    g_eqg_drawn.gen = S.theme_gen;
+}
+
 /* Drawn whole: the grid (+-6 dB, 100 Hz, 1 kHz, 10 kHz; 0 dB stronger), on a
  * band's page a faint line at its frequency, the curve a column a pixel (each
  * joined to the one before), the bands as dots on it, the selected one bigger
@@ -427,8 +466,7 @@ int eq_place(list_kind_t k)
     }
     if (S.eq_graph) {
         show(S.eq_graph, on);
-        lv_obj_set_style_bg_color(S.eq_graph, C(T()->bg), 0);
-        lv_obj_set_style_bg_opa(S.eq_graph, LV_OPA_COVER, 0);
+        graph_ground(S.eq_graph);
         if (on) {
             static const char *const mark[3] = {"100", "1k", "10k"};
             static const double at[3] = {100, 1000, 10000};
@@ -442,7 +480,7 @@ int eq_place(list_kind_t k)
                 lv_obj_set_pos(S.eq_lbl[i], eqg_x(at[i]) - 20, y > EQG_Y1 + 1 ? EQG_Y1 + 1 : y);
             }
             style_label(S.eq_warn, S.f->meta, T()->warning);
-            lv_obj_set_style_bg_color(S.eq_warn, C(T()->bg), 0);   /* readable over the grid */
+            lv_obj_set_style_bg_color(S.eq_warn, C(layout_rgb(g_look->bg, T())), 0);   /* readable over the grid (in the list's ground) */
             lv_obj_set_style_bg_opa(S.eq_warn, LV_OPA_COVER, 0);
             lv_obj_set_style_pad_hor(S.eq_warn, 3, 0);
             S.eqg_have = 0;                         /* (a profile opened anew, or another theme) */

@@ -103,7 +103,7 @@ if [ -n "$staged_in" ]; then
     mkdir -p "$lic"
     : > "$lic/README.txt"
     while read -r pkg spdx files; do
-        dir=$(ls -d "$BUILD_DIR/$pkg"-[0-9]* 2>/dev/null | head -1)
+        dir=$(ls -d "$BUILD_DIR/$pkg"-[0-9]* 2>/dev/null | sort -V | tail -1)
         [ -n "$dir" ] || { echo "post-build: no build of $pkg for its licence" >&2; exit 1; }
         mkdir -p "$lic/${dir##*/}"
         for f in $files; do cp "$dir/$f" "$lic/${dir##*/}/$(echo "$f" | tr / -)"; done
@@ -123,7 +123,7 @@ sbc GPL-2.0-or-later,LGPL-2.1-or-later COPYING COPYING.LIB
 EOF
     # optional ones, when they're built
     for pkg in libfreeaptx; do
-        dir=$(ls -d "$BUILD_DIR/$pkg"-[0-9]* 2>/dev/null | head -1)
+        dir=$(ls -d "$BUILD_DIR/$pkg"-[0-9]* 2>/dev/null | sort -V | tail -1)
         [ -n "$dir" ] && [ -n "$(staged "$pkg.so.0")" ] || continue
         mkdir -p "$lic/${dir##*/}" && cp "$dir/COPYING" "$lic/${dir##*/}/"
         echo "${dir##*/}: LGPL-2.1-or-later" >> "$lic/README.txt"
@@ -185,7 +185,7 @@ if [ -n "$wprogs_in" ]; then
     mkdir -p "$wl"
     : > "$wl/README.txt"
     while read -r pkg spdx files; do
-        dir=$(ls -d "$BUILD_DIR/$pkg"-[0-9]* 2>/dev/null | head -1)
+        dir=$(ls -d "$BUILD_DIR/$pkg"-[0-9]* 2>/dev/null | sort -V | tail -1)
         [ -n "$dir" ] || continue
         mkdir -p "$wl/${dir##*/}"
         for f in $files; do [ -f "$dir/$f" ] && cp "$dir/$f" "$wl/${dir##*/}/"; done
@@ -244,7 +244,7 @@ if [ -n "$sprogs_in" ]; then
     mkdir -p "$sl"
     : > "$sl/README.txt"
     while read -r pkg spdx files; do
-        dir=$(ls -d "$BUILD_DIR/$pkg"-[0-9]* 2>/dev/null | head -1)
+        dir=$(ls -d "$BUILD_DIR/$pkg"-[0-9]* 2>/dev/null | sort -V | tail -1)
         [ -n "$dir" ] || continue
         mkdir -p "$sl/${dir##*/}"
         for f in $files; do [ -f "$dir/$f" ] && cp "$dir/$f" "$sl/${dir##*/}/"; done
@@ -305,7 +305,7 @@ if [ -n "$src" ]; then
     for n in $(needed "$ssh.new/dropbearmulti"); do
         case "$n" in libc.so|ld-musl*) ;; *) echo "post-build: dropbear needs $n" >&2; exit 1 ;; esac
     done
-    dir=$(ls -d "$BUILD_DIR"/dropbear-[0-9]* | head -1)
+    dir=$(ls -d "$BUILD_DIR"/dropbear-[0-9]* | sort -V | tail -1)
     cp "$dir/LICENSE" "$ssh.new/LICENSES/"
     printf '%s: MIT, BSD-2-Clause, public domain (LICENSE)\n' "${dir##*/}" > "$ssh.new/LICENSES/README.txt"
     rm -rf "$ssh" && mv "$ssh.new" "$ssh"
@@ -328,7 +328,7 @@ for p in usr/bin/tinyplay usr/bin/tinymix usr/bin/tinycap usr/bin/tinypcminfo; d
     done
 done
 if [ -d "$tnew" ]; then
-    dir=$(ls -d "$BUILD_DIR"/tinyalsa-[0-9]* | head -1)
+    dir=$(ls -d "$BUILD_DIR"/tinyalsa-[0-9]* | sort -V | tail -1)
     mkdir -p "$tnew/LICENSES"
     cp "$dir/NOTICE" "$tnew/LICENSES/"
     printf '%s: BSD-3-Clause (NOTICE)\n' "${dir##*/}" > "$tnew/LICENSES/README.txt"

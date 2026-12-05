@@ -26,6 +26,7 @@ font = body
 value_font = value
 color = text
 value_color = text_muted
+artist_color = artist
 icon_color = text_muted
 mark_color = signal
 selected_color = select_fg

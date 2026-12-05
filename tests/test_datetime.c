@@ -44,6 +44,13 @@ int main(void)
     CHECK(is(&d, 2026, 1, 1, 0, 0) && dt_to_time(&d) == DT_START);
     dt_from_time(4200000000LL, &d);
     CHECK(is(&d, 2026, 1, 1, 0, 0));
+    CHECK(DT_END == dt_days_from_civil(DT_YEAR_MAX + 1, 1, 1) * 86400);
+    dt_from_time(DT_END - 60, &d);
+    CHECK(is(&d, DT_YEAR_MAX, 12, 31, 23, 59));
+    dt_from_time(DT_END, &d);
+    CHECK(is(&d, 2026, 1, 1, 0, 0));
+    dt_from_time(2147483648LL, &d);                   /* (past 2038-01-19 03:14:07: a 32-bit time_t's end) */
+    CHECK(is(&d, 2038, 1, 19, 3, 14));
 
     CHECK(dt_days_in_month(2026, 2) == 28 && dt_days_in_month(2028, 2) == 29);
     CHECK(dt_days_in_month(2100, 2) == 28 && dt_days_in_month(2000, 2) == 29);

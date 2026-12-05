@@ -100,5 +100,105 @@ int main(void)
     /* a mistake is named by its line in the file, empty lines counted (they weren't: "line 3" for the fifth) */
     CHECKF(theme_parse("[theme]\nname = A\n\n[color]\nbg = red\n", &u, err, sizeof err) == -1 &&
            strstr(err, "line 5: bg: colour must look like #RRGGBB"), "the line of a mistake: %s", err);
+
+    /* files a theme names: inside its folder, "/" between folders. A font outside is said once, on its
+     * own line (it was said again on every [font] line after it) */
+    {
+        static char ini[8192];
+        const char *colours = strstr(text, "[color]");
+        snprintf(ini, sizeof ini, "[theme]\nname = P\n[font]\nfile = ../a.ttf\nmeta = 16\nbody = 20\nsmall = no\n%s", colours ? colours : "");
+        CHECKF(theme_parse(ini, &u, err, sizeof err) == -1 && strstr(err, "line 4: [font] file = ../a.ttf: font files must be inside the theme's folder"),
+               "a font outside: %s", err);
+        const char *first = strstr(err, "must be inside");
+        CHECKF(first && !strstr(first + 1, "must be inside"), "said once: %s", err);
+        static const struct { const char *ini, *says; } paths[] = {
+            {"[font]\nextra = fonts\\a.ttf\n", "[font] extra = fonts\\a.ttf: use / between folders (no \\ or :)"},
+            {"[font]\nfile_title = C:a.ttf\n", "[font] file_title = C:a.ttf: use / between folders"},
+            {"[font]\nfile = /a.ttf\n", "[font] file = /a.ttf: font files must be inside the theme's folder"},
+            {"[icons]\nplay = icons\\play.png\n", "[icons] play = icons\\play.png: use / between folders (no \\ or :)"},
+            {"[icons]\nwifi = D:wifi.png\n", "[icons] wifi = D:wifi.png: use / between folders"},
+            {"[icons]\npause = a/../../b.png\n", "[icons] pause = a/../../b.png: icon files must be inside the theme's folder"},
+        };
+        for (size_t i = 0; i < sizeof paths / sizeof paths[0]; i++) {
+            snprintf(ini, sizeof ini, "[theme]\nname = P\n%s%s", paths[i].ini, colours ? colours : "");
+            CHECKF(theme_parse(ini, &u, err, sizeof err) == -1 && strstr(err, paths[i].says), "%s: %s", paths[i].says, err);
+        }
+        snprintf(ini, sizeof ini, "[theme]\nname = P\n[font]\nfile = fonts/My Font.ttf\n[icons]\nplay = icons/play.png\n%s", colours ? colours : "");
+        CHECKF(theme_parse(ini, &u, err, sizeof err) == 0, "folders with /: %s", err);
+        CHECK(theme_path_check("a/b.png") == THEME_PATH_OK && theme_path_check("Night....png") == THEME_PATH_OUTSIDE &&
+              theme_path_check("a\\b.png") == THEME_PATH_SEPARATOR && theme_path_check("\\b.png") == THEME_PATH_SEPARATOR);
+
+        /* every value read as written, in the docs' spelling: one Fathom guessed at ("15px" was 15, "big" 0,
+         * "Light" dark, format 2 read as 1) is refused, its line named with what it takes */
+        static const struct { const char *ini, *says; } strict[] = {
+            {"[font]\nbody = 15px\n", "line 4: [font] body = 15px: a size from 6 to 64 px"},
+            {"[font]\ntitle = +22\n", "line 4: [font] title = +22: a size from 6 to 64 px"},
+            {"[font]\nmeta = 5\n", "line 4: [font] meta = 5: a size from 6 to 64 px"},
+            {"[font]\nfamily = Atkinson\n", "line 4: [font] family = Atkinson: atkinson, arkpixel, galmuri or vt323"},
+            {"[font]\nfile =\n", "line 4: [font] file = : a font file in the theme's folder (fonts/MyFont.ttf)"},
+            {"[icons]\nplay =\n", "line 4: [icons] play = : an icon file in the theme's folder (icons/play.png)"},
+            {"[shape]\nradius = big\n", "line 4: [shape] radius = big: 0 to 20 px"},
+            {"[shape]\nradius = 21\n", "line 4: [shape] radius = 21: 0 to 20 px"},
+            {"[shape]\nradius = 10px\n", "line 4: [shape] radius = 10px: 0 to 20 px"},
+            {"[shape]\ncorner = Round\n", "line 4: [shape] corner = Round: round, stepped or square"},
+            {"[shape]\nselection = Bar\n", "line 4: [shape] selection = Bar: pill or bar"},
+            {"[shape]\nplaying = eq\n", "line 4: [shape] playing = eq: dot or equalizer"},
+            {"[decor]\nicons = Pixel\n", "line 4: [decor] icons = Pixel: line or pixel"},
+            {"[theme]\nbase = Light\n", "line 4: [theme] base = Light: dark or light"},
+            {"[theme]\nbase = \n", "line 4: [theme] base = : dark or light"},
+            {"[theme]\nformat = 2\n", "line 4: [theme] format = 2: written for a newer Fathom (theme format 2; this one reads 1)"},
+            {"[theme]\nformat = 1.0\n", "line 4: [theme] format = 1.0: 1"},
+            {"[theme]\nformat = one\n", "line 4: [theme] format = one: 1"},
+            {"[theme]\nformat = 0\n", "line 4: [theme] format = 0: 1"},
+            {"[font] body = 20\n", "line 3: bad section"},
+        };
+        for (size_t i = 0; i < sizeof strict / sizeof strict[0]; i++) {
+            snprintf(ini, sizeof ini, "[theme]\nname = P\n%s%s", strict[i].ini, colours ? colours : "");
+            CHECKF(theme_parse(ini, &u, err, sizeof err) == -1 && strstr(err, strict[i].says), "%s: %s", strict[i].says, err);
+        }
+        /* ...and as the docs write them: read */
+        snprintf(ini, sizeof ini, "[theme]\nname = P\nformat = 1\nbase = light   ; light\n%s[font]\nfamily = vt323\nbody = 6\n"
+                                  "head = 64\nsmall = yes\n[shape]  ; its shapes\nradius = 0\ncorner = stepped\n", colours ? colours : "");
+        CHECKF(theme_parse(ini, &u, err, sizeof err) == 0, "as the docs write them: %s", err);
+        CHECK(u.format == THEME_FORMAT && !u.dark && !strcmp(u.font, "vt323") && u.font_px[THEME_PX_BODY] == 6 &&
+              u.font_px[THEME_PX_HEAD] == 64 && u.radius == 0 && u.corner == THEME_CORNER_STEPPED);
+    }
+
+    /* [theme] preview: the theme list's picture of it, a file inside its folder, written back as read; the file
+     * itself checked by theme_preview_file (a PNG of at most 160 x 120, else a warning: not shown) */
+    {
+        static char ini[8192];
+        const char *colours = strstr(text, "[color]");
+        snprintf(ini, sizeof ini, "[theme]\nname = P\npreview = pictures/preview.png\n%s", colours ? colours : "");
+        CHECKF(theme_parse(ini, &u, err, sizeof err) == 0 && !strcmp(u.preview, "pictures/preview.png"), "preview read: %s", err);
+        static char again[8192];
+        theme_t v;
+        CHECKF(theme_format(&u, again, sizeof again) > 0 && strstr(again, "preview  = pictures/preview.png") &&
+               theme_parse(again, &v, err, sizeof err) == 0 && !strcmp(v.preview, u.preview), "preview written back: %s", again);
+        static const struct { const char *ini, *says; } bad[] = {
+            {"[theme]\npreview =\n", "line 4: [theme] preview = : a PNG file in the theme's folder (preview.png)"},
+            {"[theme]\npreview = ../a.png\n", "line 4: [theme] preview = ../a.png: the preview must be inside the theme's folder"},
+            {"[theme]\npreview = a\\b.png\n", "line 4: [theme] preview = a\\b.png: use / between folders (no \\ or :)"},
+        };
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            snprintf(ini, sizeof ini, "[theme]\nname = P\n%s%s", bad[i].ini, colours ? colours : "");
+            CHECKF(theme_parse(ini, &u, err, sizeof err) == -1 && strstr(err, bad[i].says), "%s: %s", bad[i].says, err);
+        }
+        int w = 0, h = 0;
+        char msg[256];
+        const char *lt = "tests/data/themes/Layout Test/";
+        char p[256];
+        snprintf(p, sizeof p, "%sdot-play.png", lt);
+        CHECKF(theme_preview_file(p, "dot-play.png", &w, &h, msg, sizeof msg) == 0 && w == 12 && h == 12, "a small PNG: %s", msg);
+        snprintf(p, sizeof p, "%sback.png", lt);
+        CHECKF(theme_preview_file(p, "back.png", &w, &h, msg, sizeof msg) == -1 &&
+               !strcmp(msg, "preview back.png is 320x212, over 160x120 (not shown)"), "too large: %s", msg);
+        snprintf(p, sizeof p, "%stheme.ini", lt);
+        CHECKF(theme_preview_file(p, "theme.ini", &w, &h, msg, sizeof msg) == -1 && !strcmp(msg, "preview theme.ini isn't a PNG"),
+               "not a PNG: %s", msg);
+        snprintf(p, sizeof p, "%snone.png", lt);
+        CHECKF(theme_preview_file(p, "none.png", &w, &h, msg, sizeof msg) == -1 && !strcmp(msg, "preview none.png not found"),
+               "not there: %s", msg);
+    }
     return t_result();
 }

@@ -135,7 +135,7 @@ static void round_of(library_t *lib, player_t *p, const char *work, const char *
     TIME("Favourites", list(lib, LIB_FAVOURITES, 0));
     TIME("History", list(lib, LIB_RECENT_PLAYED, 0));
     TIME("Recently added", list(lib, LIB_RECENT_ADDED, 0));
-    TIME("Shuffle all songs (player_shuffle_all)", (player_shuffle_all(p), player_queue_len(p)));
+    TIME("Shuffle all songs (player_shuffle_all)", (player_shuffle_all(p, 0), player_queue_len(p)));
 }
 
 static int rescan(int argc, char **argv)

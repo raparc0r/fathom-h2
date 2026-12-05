@@ -14,6 +14,9 @@
  */
 #include "ui/ui_internal.h"
 #include "core/thread.h"
+#include "core/wifitxt.h"
+
+#include <sys/stat.h>
 
 /* FATHOM_CAPTURE_CHECK set (by hand, in a shell): the screen's snapshots and
  * rows made are timed and checked on stderr. Read once. */
@@ -32,17 +35,19 @@ int capture_check(void)
 const char *const HOME[] = {"Now playing", "Shuffle all songs", "Search", "Albums", "Artists",
                                    "Album artists", "Songs", "Playlists", "Favourites", "Recently added",
                                    "History", "Radio", "Settings", "Genres", "Composers", "Years", "Folders",
-                                   "Podcasts"};
+                                   "Podcasts", "Shuffle all albums"};
 const char *const HOME_ID[] = {"nowplaying", "shuffle", "search", "albums", "artists",
                                       "albumartists", "songs", "playlists", "favourites", "recent",
                                       "history", "radio", "settings", "genres", "composers", "years", "folders",
-                                      "podcasts"};
+                                      "podcasts", "shufflealbums"};
+_Static_assert(sizeof HOME / sizeof HOME[0] == H_N, "a name for each Home item");
+_Static_assert(sizeof HOME_ID / sizeof HOME_ID[0] == H_N, "an id for each Home item");
 /* Hidden until shown in Settings > Interface > Home screen items (fewer people tag them); on a fresh
  * install also Genres and Folders, for a shorter Home (ui_set_new_install) */
 int g_new_install;
 int home_hidden_by_default(int h)
 {
-    return h == H_COMPOSERS || h == H_YEARS || (g_new_install && (h == H_GENRES || h == H_FOLDERS));
+    return h == H_COMPOSERS || h == H_YEARS || h == H_SHUFFLE_ALBUMS || (g_new_install && (h == H_GENRES || h == H_FOLDERS));
 }
 
 void ui_set_new_install(int on) { g_new_install = on; }
@@ -50,12 +55,13 @@ static int g_music_missing;
 void ui_set_music_missing(int missing) { g_music_missing = missing; }
 /* Their icons: Tabler Icons code points (player-play, arrows-shuffle, search,
  * disc, microphone-2, users, music, playlist, heart, clock-plus, history,
- * radio, settings; then category, feather, calendar, folder), and Pixel Pastel's own, drawn on its 10 px grid (pixel_icons.h,
+ * radio, settings; then category, feather, calendar, folder, the podcast's, and Shuffle all albums': the
+ * shuffle's arrows from two albums), and Pixel Pastel's own, drawn on its 10 px grid (pixel_icons.h,
  * from tools/icons/pixel_icons.py), in the same order. */
 const uint32_t HOME_ICON[H_N] = {0xed46, 0xf000, 0xeb1c, 0xea90, 0xef2c, 0xebf2,
                                         0xeafc, 0xeec0, 0xeabe, 0xf7c5, 0xebea, 0xef2d, 0xeb20,
                                         0xf1f6, 0xee8b, 0xea53, 0xeaad,    /* category, feather, calendar, folder */
-                                        PODCAST_ICON};
+                                        PODCAST_ICON, SHUFFLE_ALBUMS_ICON};
 #include "pixel_icons.h"
 
 /* A password's letters (PASS_CHARS, ui_typing.c) in the groups Menu jumps between: a, A, 0, symbols */
@@ -69,13 +75,16 @@ static const char *const SETTINGS[] = {"Sound", "Playback", "Interface", "Wi-Fi"
 static const char *const CTX_LABEL[] = {
     "Play", "Play next", "Add to queue", "Show queue", "Go to album", "Go to artist", "Info",
     "Play now", "Move", "Remove from queue", "Clear queue", "Add to favourites", "Remove from favourites",
-    "Add to playlist", "Remove from playlist", "Move", "Delete playlist", "Rename playlist", "Move",
+    "Add to playlist", "Remove from playlist", "Move", "Delete playlist", "Rename playlist",
     "Forget this device", "Forget this network",
     "Play", "Add to your stations", "Remove from your stations",
     "Check for new episodes", "Unsubscribe", "Download", "Cancel download", "Delete download", "Mark as played",
     "Mark as not played", "Chapters", "Speed", "Find cover", "Remove cover", "Find another cover",
     "Shuffle", "Lyrics", "Favourites",
+    "Shuffle songs", "Shuffle albums", "Shuffle all songs", "Shuffle all albums", "Hide from Home",
+    "Edit home screen",
 };
+_Static_assert(sizeof CTX_LABEL / sizeof CTX_LABEL[0] == CTX_HOME_EDIT + 1, "a label for each menu action");
 
 /* An action's name in the menu: on a whole kind of favourites (Menu on Home >
  * Favourites' rows), "Play all", "Shuffle all"... */
@@ -86,6 +95,8 @@ static const char *ctx_label(ctx_action_t a)
         switch (a) {
         case CTX_PLAY: return "Play all";
         case CTX_SHUFFLE: return "Shuffle all";
+        case CTX_SHUFFLE_SONGS: return "Shuffle all songs";
+        case CTX_SHUFFLE_ALBUMS: return "Shuffle all albums";
         case CTX_PLAY_NEXT: return "Play all next";
         case CTX_ADD_QUEUE: return "Add all to queue";
         case CTX_ADD_PLAYLIST: return "Add all to playlist";
@@ -355,7 +366,7 @@ int list_count(const level_t *l)
     case L_EQ_BAND: return 5;                      /* type, frequency, gain, Q, remove */
     case L_QUICK: return quick_n();
     case L_USB: case L_DISPLAY: case L_INTERFACE: case L_SOUND: case L_PLAYBACK: case L_POWER:
-    case L_POD_SETTINGS: case L_LIBRARY: return setting_rows(l->kind);
+    case L_POD_SETTINGS: case L_LIBRARY: case L_DARK_KEYS: return setting_rows(l->kind);
     case L_PACKS: return packs_rows(NULL);
     case L_UNREAD: return S.lib_unread > 0 ? S.lib_unread : 1;
     case L_SIGNAL: {
@@ -642,7 +653,7 @@ static int rows_shown(list_kind_t k)
 {
     if (!((k == L_BATTERY && S.hooks.battery_report) || k == L_EQ_EDIT || k == L_EQ_BAND || is_theme_page(k))) return ROWS;
     /* below the graph: those that fit (the last one's gap may be past the screen's foot: three of Fathom's own) */
-    int rows = (UI_H - HEADER_H - BAT_GRAPH_H - S.geo.top - S.geo.bottom + ROW_PITCH - ROW_H) / ROW_PITCH;
+    int rows = (AREA_H - BAT_GRAPH_H - S.geo.top - S.geo.bottom + ROW_PITCH - ROW_H) / ROW_PITCH;
     return rows < 1 ? 1 : rows;
 }
 
@@ -656,9 +667,14 @@ void battery_load(void)
     if (S.bat_graph) lv_obj_invalidate(S.bat_graph);
 }
 
+/* Where the last row list_item wrote ends its title, when the artist follows it in main
+ * ("Title · Artist"); 0 when none does: a row may draw that artist apart, as Search's */
+size_t g_row_title_len;
+
 void list_item(const level_t *l, int i, char *main, size_t mn, char *meta, size_t tn, int *playing)
 {
     *playing = 0;
+    g_row_title_len = 0;
     main[0] = meta[0] = '\0';
     if (library_backed(l->kind)) {
         int64_t id = l->items.ids[i];
@@ -667,7 +683,7 @@ void list_item(const level_t *l, int i, char *main, size_t mn, char *meta, size_
             snprintf(meta, tn, "%d", S.smart_n[-id < LIB_SMART_N ? -id : 0]);
             return;
         }
-        if (S.lib) library_row(S.lib, lview(l), id, main, mn, meta, tn);
+        if (S.lib) library_row_split(S.lib, lview(l), id, main, mn, meta, tn, &g_row_title_len);
         if (covers_in(l->kind) && is_album_list(l->kind) &&
             !(album_artists_on() && library_row_shows_artist(lview(l))))
             meta[0] = '\0';   /* (an album's cover takes the year's place; a song keeps its length) */
@@ -707,7 +723,9 @@ void list_item(const level_t *l, int i, char *main, size_t mn, char *meta, size_
         break;
     case L_HOME_EDIT: {
         int h = S.home_order[i];
-        snprintf(main, mn, "%s", HOME[h]);
+        /* (Shuffle all albums by a shorter name here, as in Menu: Side B's rows cut
+         * the whole one; Home's tile keeps it. Translated with the list, ui_text_list) */
+        snprintf(main, mn, "%s", h == H_SHUFFLE_ALBUMS ? "Shuffle albums" : HOME[h]);
         snprintf(meta, tn, "%s", S.moving && i == l->sel ? "Moving" : h == H_SETTINGS ? "Always"
                                  : S.home_hidden[h] ? "Hidden" : "Shown");
         break;
@@ -928,7 +946,7 @@ void list_item(const level_t *l, int i, char *main, size_t mn, char *meta, size_
         break;
     case L_QUEUE: {
         int64_t id = S.player ? player_queue_at(S.player, i) : -1;
-        if (S.lib && id >= 0) library_row(S.lib, LIB_PLAYLIST_TRACKS, id, main, mn, meta, tn);
+        if (S.lib && id >= 0) library_row_split(S.lib, LIB_PLAYLIST_TRACKS, id, main, mn, meta, tn, &g_row_title_len);
         if (S.moving && i == l->sel) snprintf(meta, tn, "%s", tr("Moving"));
         break;
     }
@@ -963,7 +981,7 @@ void list_item(const level_t *l, int i, char *main, size_t mn, char *meta, size_
     case L_THEME_EDIT: the_row(i, main, mn, meta, tn); break;
     case L_THEME_COLOURS: the_colour_row(i, main, mn, meta, tn); break;
     case L_THEMES:
-        if (i >= S.n_themes) { snprintf(main, mn, "%s", tr("New theme")); break; }
+        if (i >= S.n_themes) { snprintf(main, mn, "%s", tr("New basic theme")); break; }   /* (the editor: colours, shapes, font; layouts are written by hand) */
         snprintf(main, mn, "%s", S.themes[i].name);
         if (S.themes[i].status == THEME_ERROR) snprintf(meta, tn, "%s", tr("can't load"));
         else if (S.themes[i].status == THEME_WARN) snprintf(meta, tn, "%s", tr("Has warnings"));
@@ -1027,27 +1045,61 @@ static layout_t *g_kind_layout[LAYOUT_N];   /* [LAYOUT_ALBUMS ...]: NULL, list.l
 int g_home_own;
 const layout_t *g_look = &g_list_layout;
 const lv_font_t *g_row_font, *g_row_vfont;   /* a row's name, and what is at its right */
+const lv_font_t *g_row_bfont;                  /* ...a selected row's name ([selection] bold, size; NULL: as the others) */
 #define LOOK_RGB(what) layout_rgb(g_look->list.what, T())
 
 /* A screen's layout in the theme in use: its folder's, if it has one that can
  * be used. The folder is checked once for the theme's screens (each was
  * checked whole, every file and picture, for each screen made: five times a
  * theme applied, the contrasts worked out each time in soft floating point). */
-static int theme_layout(layout_screen_t screen, layout_t *l)
+static const layout_report_t *theme_report(void)
 {
     static layout_report_t rep;
     static const theme_t *rep_theme;
     static int rep_gen = -1;
     static char rep_dir[300];
     const char *dir = theme_folder(T());
-    if (!dir) return -1;
+    if (!dir) return NULL;
     if (rep_theme != T() || rep_gen != S.theme_gen || strcmp(rep_dir, dir)) {
         layout_check_theme(dir, T(), &rep, NULL, 0);
         rep_theme = T();
         rep_gen = S.theme_gen;
         snprintf(rep_dir, sizeof rep_dir, "%s", dir);
     }
-    return layout_load_checked(dir, screen, &rep, l);
+    return &rep;
+}
+
+static int theme_layout(layout_screen_t screen, layout_t *l)
+{
+    const layout_report_t *rep = theme_report();
+    return rep ? layout_load_checked(theme_folder(T()), screen, rep, l) : -1;
+}
+
+/* The header's place and size, in the theme in use: its header.layout's ([screen] height, place,
+ * show), if it has one that is used; else the standard 28 px at the top. Every screen's area is
+ * what it leaves (AREA_Y, AREA_H): Fathom's own layouts are read for it too (layout_use_header),
+ * and the parts that are always there placed in it. Before the layouts are read (apply_theme). */
+static void geo_set(void)
+{
+    const layout_report_t *rep = theme_report();
+    layout_header_t h = rep ? rep->header : LAYOUT_HEADER_STD;
+    layout_use_header(h);
+    S.hdr_none = h.off;
+    S.hdr_h = h.h;
+    S.hdr_y = h.bottom ? UI_H - h.h : 0;
+    S.area_y = layout_area_y();
+    S.area_h = layout_area_h();
+    if (!S.header) return;                     /* (the parts below: made at ui_init, placed here again) */
+    lv_obj_set_pos(S.header, 0, HDR_Y);
+    lv_obj_set_size(S.header, UI_W, HDR_H);
+    lv_obj_set_pos(S.list, 0, AREA_Y);
+    lv_obj_set_size(S.list, UI_W, AREA_H);
+    lv_obj_set_height(S.rows_win, AREA_H);
+    lv_obj_set_height(S.flow, AREA_H);
+    lv_obj_set_y(S.flow_track, AREA_H - 8);
+    lv_obj_set_pos(S.cf, 0, AREA_Y);
+    lv_obj_set_size(S.cf, UI_W, AREA_H);
+    lv_obj_set_y(S.cf_hint, AREA_H - 30);
 }
 
 /* The theme's own layout of this screen, else Fathom's: 1 if it is the theme's. (Fathom's own
@@ -1094,19 +1146,26 @@ static layout_screen_t kind_screen(list_kind_t k)
     case L_SHARE: case L_SSH: case L_USB: case L_PLAYBACK: case L_POD_SETTINGS: case L_POWER: case L_LIBRARY: case L_ABOUT:
     case L_SIGNAL: case L_CONTEXT: case L_INFO: case L_PICK_PLAYLIST: case L_SEARCH: case L_RENAME: case L_USB_ASK:
     case L_WIFI_ASK: case L_UPDATE: case L_BATTERY: case L_BAT_SPAN: case L_BAT_HISTORY: case L_UNINSTALL: case L_PACKS:
-    case L_UPD_ASK: case L_UNREAD:
+    case L_UPD_ASK: case L_UNREAD: case L_DARK_KEYS:
         return LAYOUT_SETTINGS;
     default:
         return LAYOUT_LIST;
     }
 }
 
-/* (a tiled Home has no rows: the lists' stay made while it shows) */
+/* (a tiled Home has no rows: the lists' stay made while it shows; the albums' grid neither) */
 const layout_t *look_of(list_kind_t k)
 {
     if (k == L_HOME) return g_home_own && !g_home_layout.list.tiles ? &g_home_layout : &g_list_layout;
     layout_screen_t s = kind_screen(k);
-    return s >= LAYOUT_ALBUMS && g_kind_layout[s] ? g_kind_layout[s] : &g_list_layout;
+    return s >= LAYOUT_ALBUMS && g_kind_layout[s] && !g_kind_layout[s]->list.tiles ? g_kind_layout[s] : &g_list_layout;
+}
+
+/* The theme's albums.layout, if it lays the albums out as a grid ([list] tiles = 2, 3 or 4; ui_grid.c) */
+const layout_t *grid_layout(void)
+{
+    const layout_t *l = g_kind_layout[LAYOUT_ALBUMS];
+    return l && l->list.tiles ? l : NULL;
 }
 
 /* The list's measures from its layout: the rows are then made for them (rows_build) */
@@ -1157,17 +1216,31 @@ void posbar_style(lv_obj_t *o, const layout_t *l)
     fill(o, layout_rgb(l->list.sb_color, T()));
     lv_obj_set_style_bg_opa(o, (lv_opa_t)(l->list.sb_opacity * 255 / 100), 0);
     lv_obj_set_style_radius(o, lay_radius(l->list.sb_radius), 0);
-    lv_obj_set_x(o, UI_W - l->list.sb_w - l->list.sb_right);
+    if (l->list.sb_across) {                    /* (across: its top and thickness fixed, its left and length placed) */
+        lv_obj_set_y(o, l->list.sb_y);
+        lv_obj_set_height(o, l->list.sb_w);
+        return;
+    }
+    lv_obj_set_x(o, pane_posbar_x(l));          /* (left of Home's pane, when it is at the right) */
     lv_obj_set_width(o, l->list.sb_w);
 }
 
 /* ...and where it is: as long as the part that shows (shown of all, rows of a list
  * or of tiles), as far down as the selection's (at, of all), in the room down to
- * the list's foot (bottom: a footer's room). Moved only when it changes: an idle
- * list isn't redrawn. */
-void posbar_place(lv_obj_t *o, int shown, int all, int at, int bottom)
+ * the list's foot (bottom: a footer's room); across, along its track, as long as
+ * its thumb or the part that shows. Moved only when it changes: an idle list isn't
+ * redrawn. */
+void posbar_place(lv_obj_t *o, const layout_t *l, int shown, int all, int at, int bottom)
 {
-    int track = UI_H - HEADER_H - bottom - 2 * POSBAR_PAD, h = track * shown / all;
+    if (l->list.sb_across) {
+        int len = l->list.sb_len, w = l->list.sb_thumb ? l->list.sb_thumb : len * shown / all;
+        if (w < POSBAR_MIN && w < len) w = len < POSBAR_MIN ? len : POSBAR_MIN;
+        int x = l->list.sb_x + (int)((int64_t)(len - w) * at / (all - 1));
+        if (x != lv_obj_get_style_x(o, 0)) lv_obj_set_x(o, x);
+        if (w != lv_obj_get_style_width(o, 0)) lv_obj_set_width(o, w);
+        return;
+    }
+    int track = AREA_H - bottom - 2 * POSBAR_PAD, h = track * shown / all;
     if (h < POSBAR_MIN) h = POSBAR_MIN;
     int y = POSBAR_PAD + (int)((int64_t)(track - h) * at / (all - 1));
     if (y != lv_obj_get_style_y(o, 0)) lv_obj_set_y(o, y);
@@ -1196,7 +1269,8 @@ int sel_radius(const layout_t *l, int bar)
 /* ...a line, not a fill: round it (outline), or under it (underline), in the selection's colour */
 int sel_line(const layout_t *l)
 {
-    return l->list.sel_style == LSEL_OUTLINE || l->list.sel_style == LSEL_UNDERLINE;
+    return l->list.sel_style == LSEL_OUTLINE || l->list.sel_style == LSEL_UNDERLINE || l->list.sel_style == LSEL_LINES ||
+           l->list.sel_style == LSEL_NONE;   /* (none: no fill and no line) */
 }
 
 void sel_line_style(lv_obj_t *o, const layout_t *l)
@@ -1204,7 +1278,9 @@ void sel_line_style(lv_obj_t *o, const layout_t *l)
     lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_color(o, C(layout_rgb(l->list.sel_bg, T())), 0);
     lv_obj_set_style_border_opa(o, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_side(o, l->list.sel_style == LSEL_OUTLINE ? LV_BORDER_SIDE_FULL : LV_BORDER_SIDE_BOTTOM, 0);
+    lv_obj_set_style_border_side(o, l->list.sel_style == LSEL_OUTLINE ? LV_BORDER_SIDE_FULL
+                                    : l->list.sel_style == LSEL_LINES ? LV_BORDER_SIDE_TOP | LV_BORDER_SIDE_BOTTOM
+                                    : l->list.sel_style == LSEL_NONE ? LV_BORDER_SIDE_NONE : LV_BORDER_SIDE_BOTTOM, 0);
     lv_obj_set_style_border_post(o, true, 0);   /* (over what the row says, inside its edge) */
 }
 
@@ -1214,14 +1290,16 @@ void rows_style(void)
 {
     const theme_t *t = T();
     /* the selection: a pill inside the margins, or a bar edge to edge (square) */
-    int bar = sel_bar(), pw = bar ? UI_W : ROW_W;
-    lv_obj_set_x(S.pill, bar ? 0 : ROW_MARGIN);
+    int bar = sel_bar(), bx = 0, pw = bar ? UI_W : ROW_W;
+    if (bar) pane_bar_span(g_look, &bx, &pw);   /* (Home's [pane]: the bar beside it, not under it) */
+    lv_obj_set_x(S.pill, bar ? bx : ROW_MARGIN);
     lv_obj_set_width(S.pill, pw);
     lv_obj_set_x(S.pill_notch[1], pw - STEP);
     lv_obj_set_x(S.pill_notch[3], pw - STEP);
     lv_obj_set_style_radius(S.pill, sel_radius(g_look, bar), 0);
     fill(S.pill, LOOK_RGB(sel_bg));
     int line = sel_line(g_look);
+    fill_to(S.pill, g_look->list.sel_bg_to.set && !line, LOOK_RGB(sel_bg_to), g_look->list.sel_grad_h);   /* ([selection] bg_to) */
     lv_obj_set_style_border_width(S.pill, line && !S.pill_img ? g_look->list.sel_line : 0, 0);
     if (line) sel_line_style(S.pill, g_look);
     if (S.pill_img) {
@@ -1248,7 +1326,7 @@ void rows_style(void)
     show(S.pill_cursor, t->cursor_arrow);
     style_label(S.pill_cursor, &lv_font_montserrat_14, LOOK_RGB(selected_color));
     posbar_style(S.posbar, g_look);
-    S.text_x0 = t->cursor_arrow ? 24 : 10;
+    S.text_x0 = g_look->list.text_left != LAYOUT_TEXT_LEFT_STD ? g_look->list.text_left : t->cursor_arrow ? 24 : 10;
 
     for (int r = 0; r < SLOTS; r++) {
         lv_obj_set_style_radius(S.row_dot[r], LV_RADIUS_CIRCLE, 0);
@@ -1347,7 +1425,16 @@ void rows_fonts_bg(void)
 {
     g_row_font = lay_font(g_look->list.font, g_look->list.font_px, g_look->list.face);
     g_row_vfont = lay_font(g_look->list.value_font, g_look->list.value_font_px, g_look->list.face);
+    /* [selection] bold and size: the selected row's name in the font's heavier cut, at its own size
+     * (none to be had: as the others) */
+    g_row_bfont = NULL;
+    if ((g_look->list.sel_bold || g_look->list.sel_size) && S.hooks.font_px) {
+        int role = g_look->list.font, px = role == LFONT_PX ? g_look->list.font_px : role < 5 ? S.f->px[role] : S.f->value_px;
+        if (g_look->list.sel_size) px = g_look->list.sel_size;
+        g_row_bfont = px ? S.hooks.font_px(T(), px, g_look->list.sel_bold ? LFACE_BOLD : g_look->list.face) : NULL;
+    }
     fill(S.list, layout_rgb(g_look->bg, T()));
+    fill_to(S.list, g_look->bg_to.set, layout_rgb(g_look->bg_to, T()), g_look->grad_h);   /* ([screen] bg_to) */
     const lv_image_dsc_t *back = lay_picture(g_look, g_look->image);
     if (back) lv_image_set_src(S.list_bg, back);
     show(S.list_bg, back != NULL);
@@ -1375,19 +1462,30 @@ static layout_t g_hdr_layout;
  * the theme's colours and with its [shape] switches (np_build) */
 layout_t g_np_layout;
 static void lay_common(lay_values_t *v);
+static void np_fill(lay_values_t *v, int quiet);
+static void anim_arm(void);
+/* The header's layout names Now Playing's calls or states ({title}, when = active): it is told
+ * what plays, as the footer is; one that doesn't is told only every screen's (cheaper) */
+static int g_hdr_np;
 
 static void hdr_update(void)
 {
     if (S.hdr_off) return;                 /* (hidden: brought up to date when it shows again, hdr_place) */
     lay_values_t v;
-    memset(&v, 0, sizeof v);
-    v.marker = -1;
-    lay_common(&v);
+    if (g_hdr_np) {
+        np_fill(&v, 1);                    /* (every render: the song, playing or paused, its time each second) */
+    } else {
+        memset(&v, 0, sizeof v);
+        v.marker = -1;
+        lay_common(&v);
+    }
     v.text[LC_screen] = S.hdr_title;
     /* ...and alone, without the back mark ("‹ ") */
     v.text[LC_place] = !strncmp(S.hdr_title, "\xe2\x80\xb9 ", 4) ? S.hdr_title + 4 : S.hdr_title;
     v.icons_w = S.hdr_icons_w;
+    int had = S.hdr_view.n_anim_on;
     lay_update(&S.hdr_view, &v);
+    if (!had != !S.hdr_view.n_anim_on) anim_arm();   /* (a strip shown or hidden by its state: the timer for it, or none) */
 }
 
 /* The header's title */
@@ -1428,11 +1526,50 @@ void ui_test_meter(const uint8_t *bands)
  * meters too: the bands of what is heard (the player measures them only then) */
 static void meter_step(uint32_t ms)
 {
-    if (!S.now_playing_view || !S.np_view.n_meter) return;
+    if (!S.now_playing_view || !S.np_view.n_meter || ui_covered()) return;
     uint8_t b[METER_BANDS];
     int ok = g_meter_fixed ? (S.now.playing && (memcpy(b, g_meter_bands, sizeof b), 1))
                            : S.player && player_meter(S.player, b);
     S.meter_busy = lay_meter(&S.np_view, ok ? b : NULL, METER_BANDS, ms);   /* (still falling, or lit) */
+}
+
+/* The music's level ([progress] source = level, level_left, level_right; a dial's, a strip's), as a
+ * VU meter's needle moves: towards what is heard, by a first-order lag of 65 ms (99 % of a step in
+ * 300 ms, up and down alike), 25 times a second. Paused or between songs, it falls to 0; DSD sent
+ * as DoP has none (the engine doesn't measure it) and shows 0. (The pictures' sample: 72, 76, 66.) */
+static void level_step(uint32_t ms)
+{
+    uint32_t dt = S.level_ms ? ms - S.level_ms : 40;
+    S.level_ms = ms;
+    if (!S.level_on) return;
+    if (dt > 500) dt = 500;
+    uint8_t raw[3] = {0, 0, 0};
+    int ok = g_meter_fixed ? S.now.playing && (raw[0] = 72, raw[1] = 76, raw[2] = 66, 1)
+                           : S.player && player_level(S.player, raw);
+    int shown[3], moved = 0, busy = 0;
+    for (int k = 0; k < 3; k++) {
+        int to = ok ? raw[k] << 8 : 0, q = S.level_q[k];
+        q += (int)((int64_t)(to - q) * (int)dt / ((int)dt + 65));
+        if (abs(to - q) < 128) q = to;             /* (within half a step: there) */
+        moved |= (q >> 8) != (S.level_q[k] >> 8);
+        S.level_q[k] = q;
+        shown[k] = q >> 8;
+        busy |= q > 0;
+    }
+    /* (and while a bar's peak is still falling to its level: peak = yes) */
+    int peak = 0;
+    if ((moved || S.level_peak) && S.now_playing_view && !ui_covered()) peak = lay_levels(&S.np_view, shown, ms);
+    S.level_peak = peak;
+    S.level_busy = busy || peak;
+}
+
+int ui_test_music_level(int k) { return k >= 0 && k < 3 ? S.level_q[k] >> 8 : -1; }
+int ui_test_level_on(void) { return S.level_on; }
+const char *ui_test_lyric_line(int next) { return S.ll_timer ? lyric_line(next) : NULL; }
+int ui_test_backdrop(void)
+{
+    if (!S.np_view.bd) return -1;
+    return !S.np_view.bd_px ? 0 : lv_obj_has_flag(S.np_view.bd_img, LV_OBJ_FLAG_HIDDEN) ? 1 : 2;
 }
 
 /* A spinning cover ([cover] spin = turns a minute): it turns while it plays, as
@@ -1454,32 +1591,55 @@ static void spin_step(uint32_t ms)
     }
 }
 
-/* What the timer is for now: strips of frames showing; a meter while it plays or still falls
- * after; a cover turning while it plays. Paused, with the meter down, it sleeps: 25 wakes a
- * second for nothing to move. */
+/* A screen over everything (Lyrics, About > Clock, What's new, the update's, the scan's,
+ * the uninstall's): the header and Now Playing under it are unseen, and nothing of
+ * theirs moves (Now Playing's strips, meter and cover went on under the lyrics, 25
+ * frames a second drawn for nothing; the player measured the music for the meter) */
+int ui_covered(void) { return S.lyr_ov || S.clk_ov || S.upd_ov || S.scan_ov || S.wn_ov || S.uni_ov; }
+
+/* ...one opened or put away: what is under it stops, or moves again */
+void ui_cover_changed(void)
+{
+    anim_arm();
+    if (!S.asleep) marquee_arm();
+}
+
+/* What the timer is for now: strips of frames showing (those their states show: a strip
+ * with when = playing, paused, had it wake 25 times a second); a meter while it plays or
+ * still falls after; a cover turning while it plays. Paused, with the meter down, it
+ * sleeps: 25 wakes a second for nothing to move. Nothing under a screen over everything. */
 static int anim_wanted(void)
 {
     if (S.asleep) return 0;
     if (S.meter_on && (S.now.playing || S.meter_busy)) return 1;
-    return (S.hdr_view.n_anim && !S.hdr_off) || (S.np_view.n_anim && S.now_playing_view) ||
+    if (S.level_on && (S.now.playing || S.level_busy)) return 1;
+    if (ui_covered()) return 0;
+    return (S.hdr_view.n_anim_on && !S.hdr_off) || (S.np_view.n_anim_on && S.now_playing_view) ||
            (lay_cover(&S.np_view)->spin && S.now_playing_view && S.now.playing);
 }
 
 static void anim_tick(lv_timer_t *t)
 {
     uint32_t ms = lv_tick_get();
-    if (!S.hdr_off) lay_animate(&S.hdr_view, ms);
-    if (S.now_playing_view) lay_animate(&S.np_view, ms);
+    int seen = !ui_covered();
+    if (!S.hdr_off && seen) lay_animate(&S.hdr_view, ms);
+    if (S.now_playing_view && seen) lay_animate(&S.np_view, ms);
     meter_step(ms);
+    level_step(ms);
     spin_step(ms);
     if (!anim_wanted()) lv_timer_pause(t);       /* (a play, a screen: anim_arm wakes it) */
 }
 
 static void anim_arm(void)
 {
-    int meter = !S.asleep && S.np_view.n_meter && S.now_playing_view;
-    if (S.player && meter != S.meter_on) player_meter_on(S.player, meter);   /* (measured only while one shows) */
+    int seen = !S.asleep && S.now_playing_view && !ui_covered();
+    int meter = seen && S.np_view.n_meter, level = seen && S.np_view.n_level;
+    /* (measured only while one shows: the bands, the level, or both; the level alone costs no FFT) */
+    if (S.player && (meter != S.meter_on || level != S.level_on))
+        player_meter_on(S.player, (meter ? METER_WANT_BANDS : 0) | (level ? METER_WANT_LEVEL : 0));
     S.meter_on = meter;
+    if (!level && S.level_on) memset(S.level_q, 0, sizeof S.level_q);   /* (shown again: from 0, rising) */
+    S.level_on = level;
     int want = anim_wanted();
     if (want && !S.anim_timer) S.anim_timer = lv_timer_create(anim_tick, 40, NULL);
     if (S.anim_timer) {
@@ -1491,6 +1651,7 @@ static void anim_arm(void)
 static void hdr_build(void)
 {
     screen_layout(LAYOUT_HEADER, &g_hdr_layout, "the header's");
+    g_hdr_np = layout_names_np(&g_hdr_layout);
     if (S.h_pulse) {                        /* (the icon that pulses is about to go: its pulse goes on, on the new one) */
         S.h_pulse = NULL;
         S.h_pulse_moved = 1;
@@ -1510,12 +1671,15 @@ static void hdr_build(void)
  * hidden and none of it is kept up to date meanwhile (its status icons go in
  * Now Playing's own row, if it has one). On another screen it is there again,
  * as it is now. While Now Playing slides up over a list, that list's header
- * stays under it. */
-static int np_top(void) { return g_np_layout.no_header ? 0 : HEADER_H; }
+ * stays under it. A theme with no header (header.layout's show = no) has it
+ * hidden on every screen: each has the whole screen. */
+static int np_whole(void) { return g_np_layout.no_header || S.hdr_none; }
+static int np_top(void) { return np_whole() ? 0 : AREA_Y; }
+static int np_h(void) { return np_whole() ? UI_H : AREA_H; }
 static void hdr_place(void)
 {
-    int off = S.now_playing_view && g_np_layout.no_header;
-    show(S.header, !off || S.tr == TR_NP_IN);
+    int off = S.hdr_none || (S.now_playing_view && g_np_layout.no_header);
+    show(S.header, !S.hdr_none && (!off || S.tr == TR_NP_IN));
     if (off == S.hdr_off) return;
     S.hdr_off = off;
     if (off) lay_marquee(&S.hdr_view, 0);
@@ -1566,18 +1730,20 @@ void np_art_fresh(void)
     }
     lv_image_cache_drop(&S.art_dsc);            /* same descriptor, new pixels */
     lv_obj_invalidate(S.np_img);
+    lay_backdrop(&S.np_view, S.art_px, LIB_ART_LARGE);   /* (a layout's backdrop: the cover blurred, once per cover) */
 }
 
 /* The footer: a theme's footer.layout at the foot of every list (Home's too),
  * what plays as Now Playing's calls say it, in the room the lists' rows leave
- * there ([list] bottom). Not on Now Playing, the cover flow or Find cover. */
+ * there ([list] bottom: above the header, when that is at the screen's foot).
+ * Not on Now Playing, the cover flow or Find cover. */
 static layout_t g_foot_layout;
 static void np_fill(lay_values_t *v, int quiet);
 static void foot_build(void)
 {
     S.foot_on = screen_layout(LAYOUT_FOOTER, &g_foot_layout, "the footer's");   /* (Fathom's: an empty one, none) */
     int h = g_foot_layout.footer_h;
-    lv_obj_set_pos(S.foot, 0, UI_H - h);
+    lv_obj_set_pos(S.foot, 0, AREA_Y + AREA_H - h);
     lv_obj_set_size(S.foot, UI_W, h);
     lay_build(&S.foot_view, S.foot, &g_foot_layout);
     show(S.foot, 0);                       /* (shown by render, under a list) */
@@ -1587,16 +1753,25 @@ static void foot_update(void)
 {
     lay_values_t v;
     np_fill(&v, 1);
+    /* the screen's name, as the header says it (a theme with no header may show it here) */
+    v.text[LC_screen] = S.hdr_title;
+    v.text[LC_place] = !strncmp(S.hdr_title, "\xe2\x80\xb9 ", 4) ? S.hdr_title + 4 : S.hdr_title;
     lay_update(&S.foot_view, &v);
+}
+
+/* The footer said again, if it shows (a {volume} in it: the volume turned) */
+void foot_refresh(void)
+{
+    if (S.foot_on && S.foot && !S.now_playing_view && !lv_obj_has_flag(S.foot, LV_OBJ_FLAG_HIDDEN)) foot_update();
 }
 
 static void np_build(void)
 {
     /* the theme's own, if its folder has one that can be used; else Fathom's */
     screen_layout(LAYOUT_NOWPLAYING, &g_np_layout, "Now Playing's");
-    /* under the header, or the whole screen */
+    /* beside the header (under it, or above it at the screen's foot), or the whole screen */
     lv_obj_set_pos(S.np, 0, np_top());
-    lv_obj_set_size(S.np, UI_W, UI_H - np_top());
+    lv_obj_set_size(S.np, UI_W, np_h());
     for (int i = 0; i < HDR_SLOTS; i++)
         if (S.h_pulse && (S.h_pulse == S.np_slot_img[i] || S.h_pulse == S.np_slot_sym[i])) {
             S.h_pulse = NULL;                 /* (as the header's: the pulse goes on, on the new icon) */
@@ -1618,6 +1793,11 @@ static void np_build(void)
 static void apply_theme(void)
 {
     const theme_t *t = T();
+    /* (how long each part takes, logged when the whole takes a while: a theme's own fonts and
+     * pictures are read here) */
+    long tt[8];
+    int nt = 0;
+    tt[nt++] = (long)clock_us();
     covers_reset(0);                       /* (the no-cover square takes the theme's colour) */
     covers_shape();                        /* (and the pictures in lists its corners) */
     S.f = &S.fonts[0];
@@ -1627,20 +1807,29 @@ static void apply_theme(void)
         const ui_fonts_t *own = S.hooks.fonts(t);
         if (own) S.f = own;
     }
+    tt[nt++] = (long)clock_us();           /* (1: the fonts) */
 
     S.theme_gen++;
     fill(S.scr, t->bg);
+    geo_set();                             /* the header's place and size: every screen's area is what it leaves */
     lists_load();                          /* the lists: their layout, in this theme, */
     look_set(look_of(S.stack[S.depth > 0 ? S.depth - 1 : 0].kind));   /* ...the shown list's */
     hdr_build();                           /* the header: its layout, in this theme */
     foot_build();                          /* ...and the footer, if it has one */
+    tt[nt++] = (long)clock_us();           /* (2: the lists' layout, the header and footer) */
 
     rows_build();                          /* the lists' rows, in this theme */
     rows_ahead_arm();                      /* (...and the other layout's, made ahead once nothing is pressed) */
     tiles_build();                         /* ...and Home's tiles, if its layout has them */
+    grid_drop();                           /* ...and the albums' grid made again when it shows */
     int radius = t->corner == THEME_CORNER_ROUND && !t->selection_bar ? t->radius : 0;
+    tt[nt++] = (long)clock_us();           /* (3: the rows and tiles) */
 
     np_build();                            /* Now Playing: its layout, in this theme */
+    /* (a line of the lyrics, if a layout in use shows one: followed) */
+    lyric_line_want(layout_names_lyric(&g_np_layout) || layout_names_lyric(&g_hdr_layout) ||
+                    (S.foot_on && layout_names_lyric(&g_foot_layout)));
+    tt[nt++] = (long)clock_us();           /* (4: Now Playing) */
     hdr_place();                           /* ...on the whole screen, or under the header */
     style_label(S.empty, S.f->body, t->text_muted);
 
@@ -1655,7 +1844,7 @@ static void apply_theme(void)
          * a little, the last may lose the foot of its line (capitals have
          * none), and the lines close up by the rest. */
         int lb = lv_font_get_line_height(S.f->body), lv = lv_font_get_line_height(VALUE_FONT), lm = lv_font_get_line_height(S.f->meta);
-        int room = UI_H - HEADER_H - (FLOW_H - 2), over = lb + 1 + lv + lm > room ? lb + 1 + lv + lm - room : 0;
+        int room = AREA_H - (FLOW_H - 2), over = lb + 1 + lv + lm > room ? lb + 1 + lv + lm - room : 0;
         int up = over > 3 ? 3 : over, spill = over - up > 3 ? 3 : over - up, close = (over - up - spill + 1) / 2;
         int ty = FLOW_H - 2 - up, by = ty + lb + 1 - close, ay = by + lv - close;
         lv_obj_set_y(S.flow_title, ty);
@@ -1690,36 +1879,49 @@ static void apply_theme(void)
     style_label(S.cf_meta, S.f->meta, t->album);
     style_label(S.cf_note, S.f->meta, t->info);
     style_label(S.cf_hint, S.f->meta, t->text_muted);
+    popups_restyle();                      /* (a toast or the volume's bar up meanwhile: in this theme's fonts) */
     if (S.hooks.theme_applied) S.hooks.theme_applied(t);   /* (the theme before's own pictures and fonts can go) */
     text_w_forget();                       /* (...and the widths measured in them: another font may come where one was) */
     anim_arm();                           /* (its layouts' strips of frames, if any) */
+    tt[nt++] = (long)clock_us();           /* (5: the rest) */
+    long all = (tt[nt - 1] - tt[0]) / 1000;
+    if (all >= 300)
+        fprintf(stderr, "theme: %s in %ld ms (fonts %ld, lists %ld, rows %ld, now playing %ld, the rest %ld)\n", t->name, all,
+                (tt[1] - tt[0]) / 1000, (tt[2] - tt[1]) / 1000, (tt[3] - tt[2]) / 1000, (tt[4] - tt[3]) / 1000,
+                (tt[5] - tt[4]) / 1000);
 }
 
 /* Colour every row; `sel_slot` is the row the pill is over (text flips as the pill arrives). */
 static void color_slots(int sel_slot)
 {
-    /* the states every screen has, for the layout's boxes, pictures and colours */
-    layout_flags_t common = g_look->n || g_look->list.n_state ? states_now() : 0;
+    /* the states every screen has, for the layout's boxes, pictures and colours (and the
+     * playing mark's picture while paused: a pause of the player's own, at the queue's end,
+     * the headphones out, had the rows' colours kept and the playing picture with them) */
+    layout_flags_t common = g_look->n || g_look->list.n_state || g_look->list.mark_paused ? states_now() : 0;
     /* (coloured again when the selection moved, or a state the rows may follow changed: playing, charging ...) */
     if (sel_slot == S.colored_slot && common == S.colored_common) return;
     S.colored_common = common;
     const theme_t *t = T();
     uint32_t ink = LOOK_RGB(color), val = LOOK_RGB(value_color), ico = LOOK_RGB(icon_color), mark = LOOK_RGB(mark_color),
-             on = LOOK_RGB(selected_color);
+             on = LOOK_RGB(selected_color), art = LOOK_RGB(artist_color);
+    /* (the artist after a name: artist_color, unless the layout said value_color and not it: then that, in its states) */
+    int art_own = g_look->list.artist_said || !g_look->list.value_said;
     for (int j = 0; j < SLOTS; j++) {
         int sel = j == sel_slot, acc = S.slot_accent[j];
         layout_flags_t flags = common | (sel ? LAYOUT_BIT(LF_selected) : 0) | (S.slot_playing[j] ? LAYOUT_BIT(LF_current) : 0) |
-                         ((S.stack[S.depth - 1].top + j - 1) & 1 ? LAYOUT_BIT(LF_odd) : 0);
+                         ((S.stack[S.depth - 1].top + j - 1) & 1 ? LAYOUT_BIT(LF_odd) : 0) |
+                         (S.slot_opens[j] ? LAYOUT_BIT(LF_opens_more) : 0);
         if (g_look->list.n_state) {                  /* the list's colours in this row's states ("color.current = signal") */
             ink = layout_rgb(layout_list_color(g_look, LLC_COLOR, flags), t);
             val = layout_rgb(layout_list_color(g_look, LLC_VALUE, flags), t);
             ico = layout_rgb(layout_list_color(g_look, LLC_ICON, flags), t);
             mark = layout_rgb(layout_list_color(g_look, LLC_MARK, flags), t);
         }
+        row_sel_look(j, sel);                        /* ([selection] bold and indent) */
         set_text_color(S.row_lbl[j], C(sel ? on : acc ? t->signal : ink));
         set_text_color(S.row_meta[j], C(sel ? on : acc ? t->signal : val));
         set_text_color(S.row_lt[j], C(sel ? on : ink));
-        set_text_color(S.row_la[j], C(sel ? on : val));
+        set_text_color(S.row_la[j], C(sel ? on : S.la_artist[j] && art_own ? art : val));
         if (S.row_num[j]) set_text_color(S.row_num[j], C(sel ? on : val));
         set_text_color(S.row_icon[j], C(sel ? on : acc ? t->signal : ico));
         lv_color_t ic = C(sel ? on : acc ? t->signal : ico);
@@ -1770,7 +1972,7 @@ void rows_box_place(void) { lv_obj_set_y(S.rows_box, -ROW_PITCH + S.rows_off); }
  * window goes to the foot: nothing of a row at rest is there. */
 void rows_win_place(list_kind_t k)
 {
-    int room = UI_H - HEADER_H - S.geo.bottom - S.list_y0, h = rows_shown(k) * ROW_PITCH;
+    int room = AREA_H - S.geo.bottom - S.list_y0, h = rows_shown(k) * ROW_PITCH;
     lv_obj_set_y(S.rows_win, S.list_y0);
     lv_obj_set_height(S.rows_win, room - h < ROW_PITCH - ROW_H ? room : h);
 }
@@ -1852,7 +2054,7 @@ static void at_rest(lv_obj_t *o, int y)
 
 static void layers_at_rest(void)
 {
-    at_rest(S.list, HEADER_H);
+    at_rest(S.list, AREA_Y);
     at_rest(S.np, np_top());
     hdr_place();                          /* (Now Playing on the whole screen, up: the list's header under it goes) */
 }
@@ -1948,14 +2150,15 @@ static void anim_transition(void *var, int32_t p)
         lv_obj_set_x(S.list, quantize(-UNDER_SHIFT * (1024 - p) / 1024, 0));
         lv_obj_set_style_opa(S.list, dim_at(1024 - p), 0);
         break;
-    case TR_NP_IN: {   /* Now Playing slides up over the list (on the whole screen: over its header too) */
-        int top = np_top(), h = UI_H - top;
+    case TR_NP_IN: {   /* Now Playing slides up over the list (on the whole screen: over its header too; with the
+                        * header at the screen's foot, out from behind it) */
+        int top = np_top(), h = np_h();
         lv_obj_set_y(S.np, top + quantize(h * (1024 - p) / 1024, 0));
         lv_obj_set_style_opa(S.ghost, dim_at(p), 0);
         break;
     }
-    case TR_NP_OUT: {  /* Now Playing slides down, revealing the list */
-        int top = S.ghost_top, h = UI_H - top;
+    case TR_NP_OUT: {  /* Now Playing slides down, revealing the list (behind the header, when that is at the foot) */
+        int top = S.ghost_top, h = S.ghost_buf ? (int)S.ghost_buf->header.h : UI_H - top;
         lv_obj_set_y(S.ghost, top + quantize(h * p / 1024, h));
         lv_obj_set_style_opa(S.list, dim_at(1024 - p), 0);
         break;
@@ -2038,7 +2241,7 @@ void capture(void)
         S.pending = lv_snapshot_take(what, LV_COLOR_FORMAT_RGB565);
         if (check) fprintf(stderr, "capture: drawn in %ld us (not copied)\n", (long)clock_us() - t1);
     }
-    S.pending_top = S.now_playing_view ? np_top() : HEADER_H;
+    S.pending_top = S.now_playing_view ? np_top() : AREA_Y;
 }
 
 void start_transition(trans_t tr)
@@ -2066,8 +2269,8 @@ void start_transition(trans_t tr)
     }
     lv_obj_move_foreground(S.header);
     /* Now Playing on the whole screen: over the header, sliding up or down */
-    if (tr == TR_NP_IN && !np_top()) lv_obj_move_foreground(S.np);
-    if (tr == TR_NP_OUT && !S.ghost_top) lv_obj_move_foreground(S.ghost);
+    if (tr == TR_NP_IN && np_whole()) lv_obj_move_foreground(S.np);
+    if (tr == TR_NP_OUT && (int)S.ghost_buf->header.h == UI_H) lv_obj_move_foreground(S.ghost);
     hdr_place();                          /* (the list's header under it while it slides up) */
 
     slide_timing_start(tr);
@@ -2180,6 +2383,26 @@ int covers_in(list_kind_t k)
     return (is_album_list(k) && (v & 1)) || ((is_track_list(k) || k == L_QUEUE) && (v & 2));
 }
 
+/* A layout's rows' pictures: px, 0 none ([list] cover = no, or rows too low for one); as cov_px for the look in use */
+static int look_cov_px(const layout_t *l)
+{
+    int w, h;
+    if (l->list.no_covers) return 0;
+    layout_cell(l, &w, &h);
+    return layout_cover_px(l->list.cover, h - l->list.gap);
+}
+
+/* What Settings > Interface > Covers in lists can change in the theme in use:
+ * UI_COVERS_ALBUMS (lists of albums: not when they are a grid, which has its
+ * covers always), UI_COVERS_SONGS, UI_COVERS_STATIONS (Radio's and Podcasts'
+ * pictures); 0, nothing: the theme's lists have no covers, and the setting
+ * says so rather than change what can't be seen */
+int covers_theme_parts(void)
+{
+    return (!grid_layout() && look_cov_px(look_of(L_ALBUMS)) ? UI_COVERS_ALBUMS : 0) |
+           (look_cov_px(look_of(L_TRACKS)) ? UI_COVERS_SONGS : 0) | (look_cov_px(look_of(L_RADIO)) ? UI_COVERS_STATIONS : 0);
+}
+
 /* Podcasts and Radio: each show's or station's picture before its name, the
  * size of an album's cover in a list (one without: the list's icon in its
  * place). Not with Covers in lists off. */
@@ -2247,6 +2470,33 @@ int row_opens(const level_t *l, int i)
     }
 }
 
+int row_opens_more(const level_t *l, int i)
+{
+    if (i < 0) return 0;
+    int64_t id = library_backed(l->kind) && i < l->items.n ? l->items.ids[i] : -1;
+    switch (l->kind) {
+    case L_HOME:                       /* all but Now playing and the two shuffles */
+        if (i >= S.home_n) return 0;
+        return S.home[i] != H_NOWPLAYING && S.home[i] != H_SHUFFLE && S.home[i] != H_SHUFFLE_ALBUMS;
+    case L_ALBUMS: case L_ARTIST_ALBUMS: case L_RECENT_ADDED: case L_GENRE_ALBUMS: case L_YEAR_ALBUMS:
+    case L_GENRES: case L_COMPOSERS: case L_COMPOSER_ALBUMS: case L_YEARS: case L_ALBUM_ARTISTS: case L_ARTISTS:
+    case L_CREDIT_ALBUMS: case L_PLAYLISTS:
+        return i < l->items.n;
+    case L_FOLDER: return id < 0 && i < l->items.n;   /* a folder (a song plays) */
+    case L_HISTORY: case L_FAV_MENU: case L_RDIR_GENRES: return 1;
+    case L_RADIO: return i == 0;       /* Find stations (a station plays) */
+    case L_RDIR: return i != RD_MENU_RANDOM;   /* (a random station plays) */
+    case L_RDIR_COUNTRIES: return i < S.rd_cty_n;
+    case L_PODCASTS: return i <= S.pod_n;   /* Find podcasts, and each show its episodes */
+    case L_SEARCH: {                   /* an artist found, an album found (a song plays) */
+        if (i < 1) return 0;
+        int64_t rid;
+        return search_kind(i - 1, &rid) < 2 && rid >= 0;
+    }
+    default: return row_opens(l, i);   /* Settings' pages: what ends in an arrow */
+    }
+}
+
 /* A page with such rows: the arrow has a column of its own there, kept free
  * on the other rows, so their values end where the arrowed rows' do ("Off"
  * over "Off >", not under its arrow). */
@@ -2259,6 +2509,51 @@ int arrow_page(const level_t *l, int n)
         return 0;
     default: return 0;
     }
+}
+
+/* [icon_images]: the name of each of Fathom's icons (a Home item's number, then the update's, the smart
+ * playlist's and the moving item's, as pixel_icons.h numbers them) */
+_Static_assert(PIXEL_MOVE + 1 == PIXEL_ICON_N, "an [icon_images] name for each icon");
+static const uint8_t ICON_IMAGE_OF[PIXEL_ICON_N] = {
+    [H_NOWPLAYING] = LII_now_playing, [H_SHUFFLE] = LII_shuffle, [H_SEARCH] = LII_search, [H_ALBUMS] = LII_albums,
+    [H_ARTISTS] = LII_artists, [H_ALBUM_ARTISTS] = LII_album_artists, [H_SONGS] = LII_songs, [H_PLAYLISTS] = LII_playlists,
+    [H_FAVOURITES] = LII_favourites, [H_RECENT_ADDED] = LII_recent, [H_HISTORY] = LII_history, [H_RADIO] = LII_radio,
+    [H_SETTINGS] = LII_settings, [H_GENRES] = LII_genres, [H_COMPOSERS] = LII_composers, [H_YEARS] = LII_years,
+    [H_FOLDERS] = LII_folders, [H_PODCASTS] = LII_podcasts, [H_SHUFFLE_ALBUMS] = LII_shuffle_albums,
+    [H_UPDATE] = LII_update, [PIXEL_SMART] = LII_smart_playlist, [PIXEL_MOVE] = LII_moving};
+
+const lv_image_dsc_t *icon_picture(const layout_t *l, int pic)
+{
+    return pic >= 0 && pic < PIXEL_ICON_N ? lay_picture(l, l->icon_image[ICON_IMAGE_OF[pic]]) : NULL;
+}
+
+/* ...a row's: one that fits it (LAYOUT_ICON_IMAGE_W_MAX across, the row's height down), or NULL */
+static const lv_image_dsc_t *row_icon_picture(int pic)
+{
+    const lv_image_dsc_t *d = g_look->list.no_icons ? NULL : icon_picture(g_look, pic);
+    return d && (int)d->header.w <= LAYOUT_ICON_IMAGE_W_MAX && (int)d->header.h <= ROW_H ? d : NULL;
+}
+
+/* The rows' icons' column: ICON_W, or as wide as the layout's widest picture that fits a row (the names
+ * in line, whichever icons have pictures). Worked out once for a layout. */
+static int icon_col(void)
+{
+    static const layout_t *look;
+    static int gen = -1, w = ICON_W;
+    if (look == g_look && gen == S.theme_gen) return w;
+    look = g_look;
+    gen = S.theme_gen;
+    w = ICON_W;
+    for (int k = 0; k < PIXEL_ICON_N; k++) {
+        const lv_image_dsc_t *d = row_icon_picture(k);
+        if (d && (int)d->header.w > w) w = (int)d->header.w;
+    }
+    return w;
+}
+
+static void recolor_opa_if(lv_obj_t *o, lv_opa_t opa)
+{
+    if (lv_obj_get_style_image_recolor_opa(o, 0) != opa) lv_obj_set_style_image_recolor_opa(o, opa, 0);
 }
 
 /* A row's icon column: Home's items (and Settings > Interface > Home screen items)
@@ -2287,16 +2582,19 @@ void slot_icon(const level_t *l, int i, int j, int playing, int blank, int *x)
         pic = i == 0 ? H_SEARCH : kind == 0 ? H_ARTISTS : kind == 1 ? H_ALBUMS : H_SONGS;
         cp = HOME_ICON[pic];
     }
+    if (l->kind == L_HOME_EDIT && S.moving && i == l->sel) { cp = MOVE_ICON; pic = PIXEL_MOVE; }   /* (being moved: arrows up and down) */
     if (blank) {                               /* Podcasts, Radio: a row without a picture: Search's icon to find some, else the list's own */
         pic = i == 0 ? H_SEARCH : l->kind == L_RADIO ? H_RADIO : H_PODCASTS;
         cp = HOME_ICON[pic];
     }
+    /* the layout's own picture for it ([icon_images]), where it fits the row: in place of Fathom's */
+    const lv_image_dsc_t *own = row_icon_picture(pic);
     /* (an icon only in a row as high as it is: a layout's low rows go without) */
     /* ([list] icons = no: rows of text alone) */
-    int pix = pic >= 0 && !g_look->list.no_icons && T()->icons_pixel && PIXEL_ICON_GRID * PIXEL_ICON_SCALE <= ROW_H;
-    int glyph = pic >= 0 && !g_look->list.no_icons && !T()->icons_pixel && S.f->icon && (ROW_H >= 38 || lv_font_get_line_height(S.f->icon) <= ROW_H + 4);
-    int col = pix || glyph || blank;          /* (a picture's place kept, icon or not: the names in line) */
-    int colw = blank ? S.cov_size : ICON_W;   /* (the pictures' column: the icon in its middle) */
+    int pix = !own && pic >= 0 && !g_look->list.no_icons && T()->icons_pixel && PIXEL_ICON_GRID * PIXEL_ICON_SCALE <= ROW_H;
+    int glyph = !own && pic >= 0 && !g_look->list.no_icons && !T()->icons_pixel && S.f->icon && (ROW_H >= 38 || lv_font_get_line_height(S.f->icon) <= ROW_H + 4);
+    int col = pix || glyph || blank || own;   /* (a picture's place kept, icon or not: the names in line) */
+    int colw = blank ? S.cov_size : icon_col();   /* (the pictures' column: the icon in its middle) */
     for (int k = 0; k < 3; k++) {          /* three bars, 11 px across */
         show(S.row_eq[j][k], eq);
         lv_obj_set_x(S.row_eq[j][k], *x + (col ? (colw - 11) / 2 : 0) + k * 4);
@@ -2308,7 +2606,12 @@ void slot_icon(const level_t *l, int i, int j, int playing, int blank, int *x)
         lv_obj_set_pos(S.row_mimg[j], *x + (col ? (colw - iw) / 2 : 0), (ROW_H - ih) / 2);
     }
     show(S.row_icon[j], glyph && !marked);
-    show(S.row_picon[j], pix && !marked);
+    show(S.row_picon[j], (pix || own) && !marked);
+    if (own && !marked) {                      /* (tint = no: as it is; yes: in the icons' colour, color_slots) */
+        if (lv_image_get_src(S.row_picon[j]) != own) lv_image_set_src(S.row_picon[j], own);
+        recolor_opa_if(S.row_picon[j], g_look->icon_tint ? LV_OPA_COVER : LV_OPA_TRANSP);
+        set_x_if(S.row_picon[j], *x + (colw - (int)own->header.w) / 2);
+    }
     if (glyph && !marked) {
         char u[5];
         utf8_of(cp, u);
@@ -2318,6 +2621,7 @@ void slot_icon(const level_t *l, int i, int j, int playing, int blank, int *x)
     if (pix && !marked) {
         const lv_image_dsc_t *img = pixel_icon(pic);
         if (lv_image_get_src(S.row_picon[j]) != img) lv_image_set_src(S.row_picon[j], img);
+        recolor_opa_if(S.row_picon[j], LV_OPA_COVER);
         set_x_if(S.row_picon[j], *x + (colw - PIXEL_ICON_GRID * PIXEL_ICON_SCALE) / 2);
     }
     if (col) *x += colw + ICON_GAP;
@@ -2346,8 +2650,12 @@ static int sig_equal(const struct fill_sig *a, const struct fill_sig *b, int ign
 static void render_list(render_mode_t mode)
 {
     level_t *l = &S.stack[S.depth - 1];
+    int grid = grid_on(l);
+    if (!grid) grid_leave();
+    if (l->kind != L_THEMES) themes_preview_render(l);   /* (a theme's preview: on the theme list alone) */
     if (l->kind == L_HOME && g_tiles.box) { render_tiles(mode); return; }   /* (a theme's Home as tiles) */
     tiles_leave();
+    if (grid) { render_grid(mode); return; }   /* (a theme's albums as a grid) */
     if (look_of(l->kind) != g_look) {      /* a list with rows of its own (a theme's Home): the rows made for it */
         int say = capture_check();
         long tb = ui_timing() || say ? (long)clock_us() : 0;
@@ -2379,12 +2687,9 @@ static void render_list(render_mode_t mode)
     int rows = rows_shown(l->kind);
     if (l->sel >= l->top + rows) l->top = l->sel - rows + 1;
     /* never rows left empty below the last (the owner's report: Home at Settings in Tagged's
-     * tiles, two a row, then Side A's five rows: three items and two empty rows) */
+     * tiles, two a row, then Side B's five rows: three items and two empty rows) */
     if (l->top > n - rows) l->top = n > rows ? n - rows : 0;
-    if (S.eq_graph && (l->kind == L_EQ_EDIT || l->kind == L_EQ_BAND)) {   /* the curve and the selected band */
-        eqg_update();
-        lv_obj_invalidate(S.eq_graph);
-    }
+    if (l->kind == L_EQ_EDIT || l->kind == L_EQ_BAND) eqg_render();   /* the curve and the selected band */
     if (is_theme_page(l->kind)) the_preview();     /* the theme as it is now */
 
     char head[136];   /* "‹ " and a title of up to 127 bytes */
@@ -2430,12 +2735,14 @@ static void render_list(render_mode_t mode)
         if (covers_in(l->kind)) covers_ahead(l, n);
     }
     S.fill_sig = sig;
+    pane_render(l);                            /* (Home's [pane]: what it shows; hidden on the other lists) */
+    if (l->kind == L_THEMES) themes_preview_render(l);   /* (the selected theme's own preview, if it has one) */
     show(S.pill, n > 0);
     /* A list longer than the screen: a thin bar in the right margin (every
      * turn of the wheel moves it). Not on the pages with a graph over their rows. */
     int long_list = rows == ROWS && n > rows && !g_look->list.sb_hide;
     show(S.posbar, long_list);
-    if (long_list) posbar_place(S.posbar, rows, n, l->sel, S.geo.bottom);
+    if (long_list) posbar_place(S.posbar, g_look, rows, n, l->sel, S.geo.bottom);
     /* A typing screen with nothing under its row (nothing typed yet, nothing
      * found, a name or a password being typed): how the wheel types, where
      * the results would be */
@@ -2465,7 +2772,8 @@ static void render_list(render_mode_t mode)
         set_text(S.empty, help);
     }
     if (n == 0) {
-        const char *msg = l->kind == L_QUEUE ? "Nothing queued after this track"
+        /* (a big Shuffle all's order still being made: a few seconds, then its songs) */
+        const char *msg = l->kind == L_QUEUE ? (S.player && player_queue_pending(S.player) ? "Shuffling\xE2\x80\xA6" : "Nothing queued after this track")
                         : l->kind == L_PLAYLISTS ? "No playlists in the music folder"
                         : l->kind == L_PLAYLIST_TRACKS ? "None of these songs are on the card"
                         : l->kind == L_SMART_TRACKS ? "Nothing here now"
@@ -2626,7 +2934,8 @@ static void np_icon(int h)
 /* What Now Playing's layout is told: the texts are kept here until it has drawn them */
 static struct {
     char position[32], remaining[32], length[32], format[48], bits[8], rate[16], output[112], next[300], queue[32],
-         index[12], count[12], track[12], disc[12], year[12], clock[8], battery[8], sleep[40], volume[8];
+         index[12], count[12], track[12], disc[12], year[12], clock[24], battery[8], sleep[40], volume[8], volume_db[12],
+         clock24[8], clock12[24], date[40], weekday[48], percent[8], bitrate[12];
 } NPV;
 #define NP_ON(v, name, on) do { if (on) (v)->flags |= LAYOUT_BIT(LF_##name); } while (0)
 
@@ -2667,27 +2976,39 @@ layout_flags_t states_now(void)
 /* The calls and states every screen has: the time of day, the battery, how it plays */
 static void lay_common(lay_values_t *v)
 {
-    /* the time of day: worked out again only in another minute or time zone (the
-     * zones' offsets and changes are whole minutes: within a minute it reads the same) */
-    static int64_t clock_min = -1;
+    /* the time of day, and the day: worked out again only in another minute or time zone (the
+     * zones' offsets and changes are whole minutes: within a minute it reads the same); said
+     * each time, in the language and kind of clock chosen now */
+    static int64_t clock_min = -1, clock_local;
     static int clock_zone = -1;
+    static dt_t at;
     int64_t now = (int64_t)time(NULL);
     NPV.battery[0] = '\0';
     if (netclock_unset_at(now)) {
-        NPV.clock[0] = '\0';
+        NPV.clock[0] = NPV.clock24[0] = NPV.clock12[0] = NPV.date[0] = NPV.weekday[0] = '\0';
         clock_min = -1;
     } else {
         int z = ui_zone();
         if (now / 60 != clock_min || z != clock_zone) {
-            dt_t at;
-            dt_split(tz_to_local(z, now), &at);
-            snprintf(NPV.clock, sizeof NPV.clock, "%d:%02d", at.hour % 100, at.min % 100);
+            clock_local = tz_to_local(z, now);
+            dt_split(clock_local, &at);
             clock_min = now / 60;
             clock_zone = z;
         }
+        ui_time_text(at.hour, at.min, 0, NPV.clock24, sizeof NPV.clock24);
+        ui_time_text(at.hour, at.min, 1, NPV.clock12, sizeof NPV.clock12);
+        snprintf(NPV.clock, sizeof NPV.clock, "%s", ui_clock_12h() ? NPV.clock12 : NPV.clock24);
+        char d[8];
+        snprintf(d, sizeof d, "%d", at.day % 100);
+        snprintf(NPV.date, sizeof NPV.date, "%s %s", d, ui_month(at.mon));   /* (as About's and the battery's days) */
+        snprintf(NPV.weekday, sizeof NPV.weekday, "%s", ui_weekday(clock_local));
     }
     if (S.battery_pct >= 0) snprintf(NPV.battery, sizeof NPV.battery, "%d%%", S.battery_pct > 100 ? 100 : S.battery_pct);
     v->text[LC_clock] = NPV.clock;
+    v->text[LC_clock24] = NPV.clock24;
+    v->text[LC_clock12] = NPV.clock12;
+    v->text[LC_date] = NPV.date;
+    v->text[LC_weekday] = NPV.weekday;
     v->text[LC_battery] = NPV.battery;
     v->num[LSRC_BATTERY] = S.battery_pct >= 0 ? S.battery_pct : 0;
     v->max[LSRC_BATTERY] = 100;
@@ -2696,6 +3017,13 @@ static void lay_common(lay_values_t *v)
     NPV.volume[0] = '\0';
     if (vol_known) snprintf(NPV.volume, sizeof NPV.volume, "%d", (S.vol_value * 100 + S.vol_max / 2) / S.vol_max);
     v->text[LC_volume] = NPV.volume;
+    NPV.volume_db[0] = '\0';                        /* (in dB: -6, -6.5, 0; whole dBs as they step by one) */
+    if (vol_known && S.vol_cdb != UI_VOLUME_NO_DB) {
+        int a = S.vol_cdb < 0 ? -S.vol_cdb : S.vol_cdb, tenths = (a + 5) / 10;
+        if (tenths % 10) snprintf(NPV.volume_db, sizeof NPV.volume_db, "%s%d.%d", S.vol_cdb < 0 ? "-" : "", tenths / 10, tenths % 10);
+        else snprintf(NPV.volume_db, sizeof NPV.volume_db, "%s%d", S.vol_cdb < 0 && tenths ? "-" : "", tenths / 10);
+    }
+    v->text[LC_volume_db] = NPV.volume_db;
     v->num[LSRC_VOLUME] = vol_known ? S.vol_value : 0;
     v->max[LSRC_VOLUME] = vol_known ? S.vol_max : 0;
     /* the sleep timer: minutes left (rounded up: "1 min" until it stops), or the end of the album */
@@ -2748,6 +3076,75 @@ static void np_format(lay_values_t *v, const lib_track_t *t)
     v->text[LC_rate] = t->sample_rate ? NPV.rate : "";
 }
 
+/* What Now Playing says of a song beyond what the player keeps of it: its album's artist,
+ * genre and composer (the library's), its file's name and folder, its average bitrate.
+ * Read once per song (again after a rescan, and when its length becomes known), not every
+ * second: a query and, for a podcast's file, a stat. */
+static struct {
+    int64_t id;
+    uint32_t seq, len_s;
+    unsigned gen;
+    int set;
+    lib_track_more_t more;
+    char file[256], folder[256], bitrate[12];
+} NPX;
+
+static void np_more(lay_values_t *v, const lib_track_t *t)
+{
+    uint32_t seq = S.player ? player_seq(S.player) : 0, len_s = S.now.len_ms / 1000;
+    if (!NPX.set || NPX.id != t->id || NPX.seq != seq || NPX.gen != S.lib_gen || NPX.len_s != len_s) {
+        NPX.set = 1;
+        NPX.id = t->id;
+        NPX.seq = seq;
+        NPX.gen = S.lib_gen;
+        NPX.len_s = len_s;
+        memset(&NPX.more, 0, sizeof NPX.more);
+        NPX.file[0] = NPX.folder[0] = NPX.bitrate[0] = '\0';
+        int64_t size = 0;
+        int cue = cue_part_suffix(t->path) != NULL;   /* (a CUE sheet's track: a part of its file) */
+        if (!S.now.podcast && S.lib && t->id > 0 && library_track_more(S.lib, t->id, &NPX.more) == 0) size = NPX.more.size;
+        else if (S.now.podcast && strncmp(t->path, "http", 4)) {   /* (a downloaded episode: its file, on the card) */
+            struct stat st;
+            if (!stat(t->path, &st)) size = (int64_t)st.st_size;
+        }
+        if (!S.now.podcast) {          /* the file's name and its folder's (an episode's are the player's own) */
+            char buf[sizeof t->path];
+            const char *f = cue ? cue_part_file(t->path, buf, sizeof buf) : t->path;
+            const char *slash = f ? strrchr(f, '/') : NULL;
+            if (slash) {
+                snprintf(NPX.file, sizeof NPX.file, "%s", slash + 1);
+                const char *up = slash;
+                while (up > f && up[-1] != '/') up--;
+                snprintf(NPX.folder, sizeof NPX.folder, "%.*s", (int)(slash - up), up);
+            }
+        }
+        /* its average: the file's bits over its length (a CUE track's file holds others too: none) */
+        if (size > 0 && S.now.len_ms >= 1000 && !cue)
+            snprintf(NPX.bitrate, sizeof NPX.bitrate, "%lld", (long long)((size * 8 + S.now.len_ms / 2) / S.now.len_ms));
+    }
+    v->text[LC_album_artist] = NPX.more.album_artist;
+    v->text[LC_genre] = NPX.more.genre;
+    v->text[LC_composer] = NPX.more.composer;
+    v->text[LC_file] = NPX.file;
+    v->text[LC_folder] = NPX.folder;
+    /* a stream (an episode played from the internet): the bitrate it says it has */
+    NPV.bitrate[0] = '\0';
+    if (S.now.fmt.kbps && !strncmp(t->path, "http", 4)) snprintf(NPV.bitrate, sizeof NPV.bitrate, "%u", (unsigned)S.now.fmt.kbps);
+    v->text[LC_bitrate] = NPV.bitrate[0] ? NPV.bitrate : NPX.bitrate;
+}
+
+/* The states that say a call has something to show: an empty tag's line hidden ("Disc
+ * {disc}" with when = disc), for what is loaded */
+static void np_tags(lay_values_t *v)
+{
+    static const struct { uint8_t call, flag; } TAGS[] = {
+        {LC_artist, LF_artist}, {LC_album, LF_album}, {LC_track, LF_track}, {LC_disc, LF_disc}, {LC_year, LF_year},
+        {LC_album_artist, LF_album_artist}, {LC_genre, LF_genre}, {LC_composer, LF_composer}, {LC_bitrate, LF_bitrate},
+        {LC_bits, LF_bits}};
+    for (int i = 0; i < COUNT_OF(TAGS); i++)
+        if (v->text[TAGS[i].call] && v->text[TAGS[i].call][0]) v->flags |= LAYOUT_BIT(TAGS[i].flag);
+}
+
 /* Now Playing for a radio station: what it says is playing, the station, the
  * stream's format; time listened and "Live" under the bar, which stays empty. */
 static void render_np_radio(lay_values_t *v, int quiet)
@@ -2773,6 +3170,9 @@ static void render_np_radio(lay_values_t *v, int quiet)
     v->text[LC_album] = song ? t->artist : "";
     np_format(v, t);
     if (!(t->sample_rate && t->codec[0] && live)) v->text[LC_format] = "";
+    NPV.bitrate[0] = '\0';                 /* (the stream's, as it says, while it plays) */
+    if (live && S.now.fmt.kbps) snprintf(NPV.bitrate, sizeof NPV.bitrate, "%u", (unsigned)S.now.fmt.kbps);
+    v->text[LC_bitrate] = NPV.bitrate;
     v->text[LC_state] = tr(S.now.radio_failed ? "Can't reach the station"
                            : !S.now.playing ? "Stopped"
                            : S.now.connecting ? "Connecting\xE2\x80\xA6" : "Live");
@@ -2791,6 +3191,7 @@ static void render_np_radio(lay_values_t *v, int quiet)
     NP_ON(v, next, after != NULL);
     NP_ON(v, live, live);
     NP_ON(v, connecting, S.now.connecting);
+    np_tags(v);
 }
 
 /* The cover's colours as the cover showing now gives them (none: the
@@ -2887,6 +3288,7 @@ static void np_fill(lay_values_t *v, int quiet)
 
     np_format(v, t);
     if (S.now.podcast && !t->sample_rate) v->text[LC_format] = "";   /* (an episode not started yet: no format) */
+    np_more(v, t);
 
     int pos = (int)(S.now.pos_ms / 1000), len = (int)(S.now.len_ms / 1000);
     if (pos > len) pos = len;
@@ -2897,11 +3299,21 @@ static void np_fill(lay_values_t *v, int quiet)
     v->text[LC_position] = NPV.position;
     v->text[LC_remaining] = NPV.remaining;
     v->text[LC_length] = NPV.length;
+    NPV.percent[0] = '\0';                 /* (of the marker's place while seeking, as the times) */
+    if (len > 0) {
+        int pc = (int)((int64_t)(shown < 0 ? 0 : shown) * 100 / len);
+        snprintf(NPV.percent, sizeof NPV.percent, "%d", pc > 100 ? 100 : pc);
+    }
+    v->text[LC_percent] = NPV.percent;
     v->text[LC_state] = tr(S.now.playing ? "Playing" : S.now.stopped ? "Stopped" : "Paused");
     NP_ON(v, scrubbing, S.scrubbing);
     if (S.scrubbing && len > 0) v->marker = S.scrub_s;
     v->num[LSRC_POSITION] = pos;
     v->max[LSRC_POSITION] = len;
+    for (int k = 0; k < 3; k++) {          /* the music's level, as the timer last moved it (level_step) */
+        v->num[LSRC_LEVEL + k] = S.level_q[k] >> 8;
+        v->max[LSRC_LEVEL + k] = 100;
+    }
 
     if (!quiet) show(S.np_pause, lay_cover(&S.np_view)->pause_on && !S.now.playing && !S.now.stopped);
     /* Pure mode, and nothing changes the samples: "Bit-perfect" after the output, in the accent colour */
@@ -2923,24 +3335,49 @@ static void np_fill(lay_values_t *v, int quiet)
             S.next_gen = S.lib_gen;
             if (library_row(S.lib, LIB_PLAYLIST_TRACKS, id, S.next_text, sizeof S.next_text, meta, sizeof meta))
                 S.next_text[0] = '\0';
+            static lib_track_t nt;             /* (its artist and album: ~2 KB, not on the stack) */
+            S.next_artist[0] = S.next_album[0] = '\0';
+            if (S.next_text[0] && library_track(S.lib, id, &nt) == 0) {
+                snprintf(S.next_artist, sizeof S.next_artist, "%s", nt.artist);
+                snprintf(S.next_album, sizeof S.next_album, "%s", nt.album);
+            }
         }
         after = S.next_text;
     }
+    int shuffling = !S.now.podcast && !S.now.radio && S.player && !after[0] && player_queue_pending(S.player);   /* (a big Shuffle all's order: a few seconds) */
+    if (shuffling) after = tr("Shuffling\xE2\x80\xA6");
     if (S.now.podcast) ;
     else if (S.now.stop_after) snprintf(NPV.next, sizeof NPV.next, "%s", tr("Stops after this track"));
+    else if (shuffling) snprintf(NPV.next, sizeof NPV.next, "%s", after);
     else if (after[0]) snprintf(NPV.next, sizeof NPV.next, "%s %s", tr("Next:"), after);
     v->text[LC_next] = NPV.next;
     v->text[LC_next_title] = after;
+    v->text[LC_next_artist] = after == S.next_text ? S.next_artist : "";   /* (not "Shuffling…") */
+    v->text[LC_next_album] = after == S.next_text ? S.next_album : "";
     NP_ON(v, next, after[0]);
     NP_ON(v, cover, !lv_obj_has_flag(S.np_img, LV_OBJ_FLAG_HIDDEN));
+    np_tags(v);
+    v->text[LC_lyric] = lyric_line(0);             /* (a line of the lyrics: "" unless a layout names them) */
+    v->text[LC_lyric_next] = lyric_line(1);
+    NP_ON(v, lyric, v->text[LC_lyric][0]);
     if (!quiet) np_art_colours();
+}
+
+/* The line of the lyrics sung changed: what shows it, said again */
+void np_lyric_moved(void)
+{
+    if (S.now_playing_view) render_np();
+    hdr_update();
+    foot_refresh();
 }
 
 void render_np(void)
 {
     lay_values_t v;
     np_fill(&v, 0);
+    int had = S.np_view.n_anim_on;
     lay_update(&S.np_view, &v);
+    if (!had != !S.np_view.n_anim_on) anim_arm();   /* (a strip shown or hidden by its state: the timer for it, or none) */
     meter_step(lv_tick_get());                 /* (its meters at once: not a tick of the timer later) */
 }
 
@@ -3138,6 +3575,81 @@ int ui_test_np_text(const char *text)
     return 0;
 }
 
+/* Now Playing's part i (in its layout's order): -1 none, 0 hidden, 1 shown; where it is and how wide */
+int ui_test_np_part(int i, int *x, int *w)
+{
+    if (i < 0 || i >= LAYOUT_MAX_ELEMS || !S.np_view.part[i].obj) return -1;
+    lv_obj_t *o = S.np_view.part[i].obj;
+    if (x) *x = lv_obj_get_style_x(o, 0);
+    if (w) *w = lv_obj_get_style_width(o, 0);
+    return !lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN);
+}
+
+int ui_test_np_y(int i)
+{
+    return i >= 0 && i < LAYOUT_MAX_ELEMS && S.np_view.part[i].obj ? lv_obj_get_style_y(S.np_view.part[i].obj, 0) : -1;
+}
+
+int ui_test_foot_text(const char *text)
+{
+    if (!S.foot || lv_obj_has_flag(S.foot, LV_OBJ_FLAG_HIDDEN)) return 0;
+    for (int i = 0; i < LAYOUT_MAX_ELEMS; i++) {
+        lv_obj_t *o = S.foot_view.part[i].obj;
+        if (o && lv_obj_check_type(o, &lv_label_class) && !strcmp(lv_label_get_text(o), text)) return 1;
+    }
+    return 0;
+}
+
+int ui_test_hdr_text(const char *text)
+{
+    if (S.hdr_off) return 0;
+    for (int i = 0; i < LAYOUT_MAX_ELEMS; i++) {
+        lv_obj_t *o = S.hdr_view.part[i].obj;
+        if (o && lv_obj_check_type(o, &lv_label_class) && !lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN) &&
+            !strcmp(lv_label_get_text(o), text)) return 1;
+    }
+    return 0;
+}
+
+int ui_test_anim(void) { return S.anim_timer && !lv_timer_get_paused(S.anim_timer); }
+
+/* The playing mark, on the playing row or tile shown: bits 1 the dot, 2 the layout's picture,
+ * 4 its paused one, 8 the line at its edge; -1 none plays there */
+int ui_test_mark(void)
+{
+    const layout_t *l = g_tiles.on ? &g_home_layout : g_look;
+    const void *play = lay_picture(l, l->list.mark_image), *paused = lay_picture(l, l->list.mark_paused);
+    lv_obj_t *dot = NULL, *img = NULL, *edge = NULL;
+    if (g_tiles.on) {
+        int k = 0;
+        while (k < g_tiles.n && !(g_tiles.shown[k] && g_tiles.playing[k])) k++;
+        if (k == g_tiles.n) return -1;
+        dot = g_tiles.dot, img = g_tiles.mimg, edge = g_tiles.medge;
+    } else {
+        int j = 0;
+        while (j < SLOTS && !(S.slot_shown[j] && S.slot_playing[j])) j++;
+        if (j == SLOTS) return -1;
+        dot = S.row_dot[j], img = S.row_mimg[j], edge = l->list.mark_edge ? S.row_medge[j] : NULL;
+    }
+#define UT_ON(o) ((o) && !lv_obj_has_flag((o), LV_OBJ_FLAG_HIDDEN))
+    const void *src = UT_ON(img) ? lv_image_get_src(img) : NULL;
+    int m = (UT_ON(dot) ? 1 : 0) | (src && src == play ? 2 : 0) | (src && src == paused ? 4 : 0) | (UT_ON(edge) ? 8 : 0);
+#undef UT_ON
+    return m;
+}
+
+/* The graph over the top of the Battery screen or the EQ editor: -1 none shows, 0 nothing
+ * behind it (the list's picture shows through), 1 its ground, in *rgb */
+int ui_test_graph_ground(uint32_t *rgb)
+{
+    lv_obj_t *g = S.bat_graph && !lv_obj_has_flag(S.bat_graph, LV_OBJ_FLAG_HIDDEN) ? S.bat_graph
+                : S.eq_graph && !lv_obj_has_flag(S.eq_graph, LV_OBJ_FLAG_HIDDEN) ? S.eq_graph : NULL;
+    if (!g) return -1;
+    if (lv_obj_get_style_bg_opa(g, 0) == LV_OPA_TRANSP) return 0;
+    if (rgb) *rgb = lv_color_to_u32(lv_obj_get_style_bg_color(g, 0)) & 0xFFFFFF;
+    return 1;
+}
+
 void ui_set_bt_link(int state)
 {
     if (state == S.bt_link) return;
@@ -3168,6 +3680,10 @@ static void say_failed(void)
         snprintf(msg, sizeof msg, "%s", tr(bt ? "Bluetooth can't play these songs' format" : "This output can't play these songs' format"));
     else if (S.now.fail_all)
         snprintf(msg, sizeof msg, "%s", tr("None of these songs could be played"));
+    else if (S.now.fail_cover)                      /* an Ogg Vorbis file with a cover of megabytes in its tags */
+        tr_fill(msg, sizeof msg, S.now.fail_end ? "Not enough memory to open \u201C%s\u201D (its cover picture is very large)"
+                                                : "Not enough memory to open \u201C%s\u201D (its cover picture is very large): skipped",
+                title, NULL);
     else if (S.now.fail_memory)                     /* hours of AAC in one file: its table of frames won't fit */
         tr_fill(msg, sizeof msg, S.now.fail_end ? "\u201C%s\u201D is too long for the player's memory"
                                                 : "\u201C%s\u201D is too long for the player's memory: skipped", title, NULL);
@@ -3179,6 +3695,25 @@ static void say_failed(void)
         tr_fill(msg, sizeof msg, "Couldn't play \u201C%s\u201D", title, NULL);
     else
         tr_fill(msg, sizeof msg, "Couldn't play \u201C%s\u201D: skipped", title, NULL);
+    ui_toast(msg, 3000);
+}
+
+/* A streamed episode that couldn't be started: said once, with why (it
+ * showed as stopped, nothing more: the layouts show Now Playing's state,
+ * where the radio says it can't reach the station, for the radio only) */
+static unsigned g_pod_fail_seen;
+static void say_pod_failed(void)
+{
+    if (!S.now.podcast_failed || S.now.podcast_fail_seq == g_pod_fail_seen || S.asleep) return;
+    g_pod_fail_seen = S.now.podcast_fail_seq;
+    char msg[192];
+    const char *t = S.now.track.title;
+    switch (S.now.podcast_failed) {
+    case PLAYER_STREAM_NO_NET: tr_fill(msg, sizeof msg, "Couldn't play \u201C%s\u201D: no Wi-Fi", t, NULL); break;
+    case PLAYER_STREAM_UNREACHABLE: tr_fill(msg, sizeof msg, "Couldn't play \u201C%s\u201D: can't reach the server", t, NULL); break;
+    case PLAYER_STREAM_REFUSED: tr_fill(msg, sizeof msg, "Couldn't play \u201C%s\u201D: the server refused it", t, NULL); break;
+    default: tr_fill(msg, sizeof msg, "Couldn't play \u201C%s\u201D", t, NULL); break;
+    }
     ui_toast(msg, 3000);
 }
 
@@ -3210,6 +3745,7 @@ void render(render_mode_t mode)
     long th0 = ui_timing() ? (long)clock_us() : 0;
     if (S.player) player_now(S.player, &S.now);
     if (S.player) say_failed();
+    if (S.player) say_pod_failed();
     if (S.asleep) {                 /* drawn when the screen comes on (no animations meanwhile) */
         if (mode != R_CONTENT) S.wake_mode = R_SNAP;
         pending_free();
@@ -3218,6 +3754,10 @@ void render(render_mode_t mode)
     int cfv = !S.now_playing_view && S.stack[S.depth - 1].kind == L_COVER_FIND;
     show(S.list, !S.now_playing_view && !cfv);
     show(S.np, S.now_playing_view);
+    /* Now Playing put away without a key (the cable's question over it): its lines
+     * stop scrolling, as a key has them (hidden, they scrolled on unseen: woken 50
+     * times a second, nothing drawn, till their passes ended) */
+    if (np_changed && !S.now_playing_view) lay_marquee(&S.np_view, 0);
     show(S.cf, cfv);
     hdr_place();
     render_header_status();
@@ -3240,7 +3780,8 @@ void render(render_mode_t mode)
     if (foot && !S.now_playing_view) foot_update();
     S.last_np = S.now_playing_view;
     S.wrapped = 0;                         /* (Home's tiles and the cover flow: theirs said, or not wanted) */
-    if (np_changed || S.anim_timer || S.hdr_view.n_anim || S.np_view.n_anim || S.np_view.n_meter || lay_cover(&S.np_view)->spin)
+    if (np_changed || S.anim_timer || S.hdr_view.n_anim || S.np_view.n_anim || S.np_view.n_meter || S.np_view.n_level ||
+        lay_cover(&S.np_view)->spin)
         anim_arm();   /* (Now Playing's strips move only while it shows) */
     pending_free();   /* the key did not change screens: drop the unused snapshot */
 }
@@ -3315,8 +3856,9 @@ int push_as(list_kind_t kind, const char *title, int64_t parent, int ui, int fav
     l->fav = fav;
     if (kind == L_CREDIT_TRACKS || kind == L_COMPOSER_TRACKS) return 1;   /* push_*_tracks() fills it: the album isn't known here */
     if (kind == L_FAV_MENU) favm_load();
+    if (kind == L_THEMES) themes_rescan();        /* (a theme copied to the card meanwhile: there without a restart) */
     level_load(l);
-    if (kind == L_THEMES) l->sel = S.cur_theme;
+    if (kind == L_THEMES) l->sel = S.cur_theme >= 0 ? S.cur_theme : 0;
     if (kind == L_EQ) {                    /* the profiles on the card, now; the current one selected */
         S.eq_n = S.hooks.eq_list ? S.hooks.eq_list(S.eq_names, 64) : 0;
         for (int i = 0; i < S.eq_n; i++)
@@ -3554,6 +4096,27 @@ static void open_quick(void)
     push_from_here(L_QUICK, "Quick settings", 0, 1);
 }
 
+/* Shuffle all songs, or all albums (each played in order): Home's two items, and Menu on Home's
+ * Songs and Albums. (Nothing to shuffle: said so, not an empty Now Playing.) */
+void shuffle_library(int albums)
+{
+    if (S.lib && library_empty(S.lib)) toast_show(tr("No music found"), 2000, S.f->body);
+    else if (S.player) { player_shuffle_all(S.player, albums); S.now_playing_view = 1; }
+}
+
+void home_edit_open(void)
+{
+    while (S.depth > 1) pop();
+    S.stack[0].sel = home_index(H_SETTINGS);     /* (as Check for updates goes to About: Back walks out through each) */
+    push_ui(L_SETTINGS, "Settings", 0);
+    S.stack[S.depth - 1].sel = SET_INTERFACE;
+    push_ui(L_INTERFACE, "Interface", 0);
+    level_t *l = &S.stack[S.depth - 1];
+    for (int r = 0, n = list_count(l); r < n; r++)
+        if (setting_at(l, r) == ST_HOME_SCREEN) { l->sel = r; break; }
+    open_selected();
+}
+
 static void open_selected(void)
 {
     level_t *l = &S.stack[S.depth - 1];
@@ -3566,9 +4129,8 @@ static void open_selected(void)
         case H_PACKS: push_ui(L_PACKS, "Language packs", 0); break;   /* (its first row: what the library needs) */
         case H_NOWPLAYING: S.now_playing_view = 1; break;
         case H_SHUFFLE:
-            /* (nothing to shuffle: say so, not an empty Now Playing) */
-            if (S.lib && library_empty(S.lib)) toast_show(tr("No music found"), 2000, S.f->body);
-            else if (S.player) { player_shuffle_all(S.player); S.now_playing_view = 1; }
+        case H_SHUFFLE_ALBUMS:
+            shuffle_library(S.home[l->sel] == H_SHUFFLE_ALBUMS);
             break;
         case H_ALBUMS: push_ui(L_ALBUMS, "Albums", 0); break;
         case H_ARTISTS: push_ui(L_ARTISTS, "Artists", 0); break;
@@ -3780,8 +4342,12 @@ static void open_selected(void)
         if (!S.hooks.wifi_do) break;
         int net, row = wifi_row(l->sel, &net);
         if (row == WR_TOGGLE) {
-            S.hooks.wifi_do(UI_WIFI_TOGGLE, NULL, NULL);
-            settings_set_int("wifi.on", !S.wifi_on);
+            /* (what it is now, as the toggle will find it: the list's copy is from its last
+             * refresh, and a start that ended since saved the opposite of what was pressed) */
+            char busy[sizeof S.wifi_busy] = "";
+            int on = S.hooks.wifi_state ? S.hooks.wifi_state(busy, sizeof busy, NULL) : S.wifi_on;
+            S.hooks.wifi_do(UI_WIFI_TOGGLE, NULL, NULL);   /* (while it says Starting: off) */
+            settings_set_int("wifi.on", !on && strcmp(busy, "Starting"));
         } else if (row == WR_LINK) {
             if (S.wifi_st.state == UI_WIFI_CONNECTED) {
                 char t[80];
@@ -4044,10 +4610,26 @@ static void open_selected(void)
         }
         break;
     case L_THEMES: {
-        if (l->sel >= S.n_themes) { the_open(-1); break; }   /* New theme */
+        if (l->sel >= S.n_themes) { the_open(-1); break; }   /* New basic theme */
         const theme_t *th = &S.themes[l->sel];
         if (th->status == THEME_ERROR) { ui_toast(th->note, 4000); break; }
+        /* (a theme with pictures and fonts of its own takes a moment to set up: said while it does,
+         * the toast drawn now, before the work holds up the screen) */
+        int other = l->sel != S.cur_theme;
+        long t0 = (long)clock_us(), t1 = t0;
+        if (other) { ui_toast("Setting theme\xE2\x80\xA6", 60000); lv_refr_now(NULL); t1 = (long)clock_us(); }
         ui_set_theme(l->sel);
+        if (other) {
+            /* the new theme's first picture drawn now, with the toast still over it: its fonts'
+             * letters and its pictures are made the first time they're drawn, and that, not
+             * setting it up, is most of the wait */
+            long t2 = (long)clock_us();
+            lv_refr_now(NULL);
+            long t3 = (long)clock_us();
+            toast_hide(NULL);
+            fprintf(stderr, "theme: %s chosen: %ld ms (the toast %ld, setting up %ld, the first picture %ld)\n", th->name,
+                    (t3 - t0) / 1000, (t1 - t0) / 1000, (t2 - t1) / 1000, (t3 - t2) / 1000);
+        }
         if (th->status == THEME_WARN) ui_toast(th->note, 4000);
         break;
     }
@@ -4374,6 +4956,11 @@ static void key_do(ui_key_t k)
             render(R_ANIMATE);
             return;
         }
+        if (!S.now_playing_view && l->kind == L_HOME_EDIT && !had_help) {   /* Home screen items: the item moves with the wheel, */
+            S.moving = !S.moving;                  /* or is put down (as Play and Back put it down) */
+            render(R_ANIMATE);
+            return;
+        }
         if (!S.now_playing_view && (l->kind == L_CONTEXT || l->kind == L_QUICK)) pop();
         else if (had_help) ;                       /* (Menu again: just put it away) */
         else if (show_help(l)) ;
@@ -4479,11 +5066,16 @@ static void key_do(ui_key_t k)
         case UI_KEY_OK:
             if (S.entry_ch == nl) {                       /* the wheel's end: Results / Search / Join / Done */
                 entry_finish(l);
-            } else if (len + 1 < sizeof S.entry) {
+            } else if (len + 1 < (l->kind == L_WIFI_PASS ? sizeof S.entry : ENTRY_CAP)) {
                 char c = letters[S.entry_ch];
                 /* names: a capital at the start of each word */
                 if (l->kind == L_RENAME && c >= 'a' && c <= 'z' && (cur == 0 || S.entry[cur - 1] == ' ')) c -= 32;
-                if (l->kind == L_WIFI_PASS && len + 1 > 63) { ui_toast("63 characters at most", 1500); break; }
+                if (l->kind == L_WIFI_PASS && len + 1 > 63) {   /* (64: only a router's key, all hexadecimal digits) */
+                    char key[64];
+                    memcpy(key, S.entry, 63);
+                    key[63] = c;
+                    if (wifitxt_pass_ok(key, sizeof key) != 2) { ui_toast("63 characters at most", 1500); break; }
+                }
                 memmove(S.entry + cur + 1, S.entry + cur, len - cur + 1);
                 S.entry[cur] = c;
                 if (l->kind == L_SEARCH) search_run();
@@ -4751,12 +5343,20 @@ void ui_set_theme(int index)
     if (index < 0 || index >= S.n_themes || S.themes[index].status == THEME_ERROR) return;
     finish_transition();
     S.cur_theme = index;
+    S.live_at = !S.live_at;                        /* (the other copy: the one before's sizes given back) */
+    S.live[S.live_at] = S.themes[index];
     settings_set("ui.theme", S.themes[index].name);
     apply_theme();
     render(R_SNAP);
 }
 
 int ui_theme_count(void) { return S.n_themes; }
+
+const char *ui_test_theme(int *index)
+{
+    if (index) *index = S.cur_theme;
+    return T()->name;
+}
 
 int ui_list_state(int *sel, int *n, int *home_edit)
 {
@@ -4840,20 +5440,23 @@ void ui_init(lv_obj_t *screen, const theme_t *themes, int n_themes,
     S.cf_dsc.data = NULL;                          /* (S.cf_px: made when a picture shows) */
     S.cf_dsc.data_size = (uint32_t)LIB_ART_LARGE * LIB_ART_LARGE * sizeof *S.cf_px;
     S.themes = themes; S.n_themes = n_themes;
+    if (n_themes > 0) S.live[0] = themes[0];      /* (in use until ui_set_theme) */
     S.fonts = fonts; S.n_fonts = n_fonts;
     S.battery_pct = -1;
     S.vol_value = -1;
+    S.vol_cdb = UI_VOLUME_NO_DB;
     S.pod_ci = -1;
     S.pod_search = -1;
     if (player) player_set_speed(player, settings_get_int("podcasts.speed", 100));
     S.scr = screen;
     lv_obj_remove_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
 
-    S.header = box(screen, 0, 0, UI_W, HEADER_H);
+    geo_set();                                  /* (the standard header until a theme says other: placed again then) */
+    S.header = box(screen, 0, HDR_Y, UI_W, HDR_H);
     /* (its parts: made from its layout when the theme is applied, hdr_build) */
 
     /* The list clips its children, so the spare rows and sliding content stay inside. */
-    S.list = box(screen, 0, HEADER_H, UI_W, UI_H - HEADER_H);
+    S.list = box(screen, 0, AREA_Y, UI_W, AREA_H);
 
     /* the selection, the place bar and the rows' box: the rows themselves and
      * the selection's parts are made when the theme is applied (rows_build) */
@@ -4868,7 +5471,7 @@ void ui_init(lv_obj_t *screen, const theme_t *themes, int n_themes,
     S.pill = box(S.list, ROW_MARGIN, 0, ROW_W, ROW_H);   /* created first: drawn behind the rows */
     S.posbar = box(S.list, UI_W - POSBAR_W - 1, POSBAR_PAD, POSBAR_W, POSBAR_MIN);
     show(S.posbar, 0);
-    S.rows_win = box(S.list, 0, 0, UI_W, UI_H - HEADER_H);
+    S.rows_win = box(S.list, 0, 0, UI_W, AREA_H);
     S.rows_box = box(S.rows_win, 0, -ROW_PITCH, UI_W, SLOTS * ROW_PITCH);
 
     S.ghost = lv_image_create(screen);
@@ -4881,7 +5484,7 @@ void ui_init(lv_obj_t *screen, const theme_t *themes, int n_themes,
     /* Find cover: a match's picture, as Now Playing's, and what it is */
     /* Albums as cover flow: over the list's rows, in the list's own box (it
      * slides with it when a level opens or closes) */
-    S.flow = box(S.list, 0, 0, UI_W, UI_H - HEADER_H);
+    S.flow = box(S.list, 0, 0, UI_W, AREA_H);
     S.flow_img = lv_image_create(S.flow);
     lv_obj_set_pos(S.flow_img, 0, 0);
     S.flow_title = label(S.flow);
@@ -4904,12 +5507,12 @@ void ui_init(lv_obj_t *screen, const theme_t *themes, int n_themes,
         show(S.flow_az[i], 0);
     }
     S.flow_az_on = -1;
-    S.flow_track = box(S.flow, 12, UI_H - HEADER_H - 8, UI_W - 24, 3);
+    S.flow_track = box(S.flow, 12, AREA_H - 8, UI_W - 24, 3);
     S.flow_thumb = box(S.flow_track, 0, 0, 16, 3);
     S.flow_sel = -1;
     show(S.flow, 0);
 
-    S.cf = box(screen, 0, HEADER_H, UI_W, UI_H - HEADER_H);
+    S.cf = box(screen, 0, AREA_Y, UI_W, AREA_H);
     S.cf_art = box(S.cf, 12, 6, LIB_ART_LARGE, LIB_ART_LARGE);
     lv_obj_set_style_clip_corner(S.cf_art, true, 0);
     S.cf_img = lv_image_create(S.cf_art);
@@ -4932,12 +5535,12 @@ void ui_init(lv_obj_t *screen, const theme_t *themes, int n_themes,
     lv_obj_set_width(S.cf_note, 150);
     lv_label_set_long_mode(S.cf_note, LV_LABEL_LONG_WRAP);
     S.cf_hint = label(S.cf);
-    lv_obj_set_pos(S.cf_hint, 12, UI_H - HEADER_H - 30);
+    lv_obj_set_pos(S.cf_hint, 12, AREA_H - 30);
     lv_obj_set_width(S.cf_hint, UI_W - 24);
     lv_label_set_long_mode(S.cf_hint, LV_LABEL_LONG_DOT);
     show(S.cf, 0);
 
-    S.np = box(screen, 0, HEADER_H, UI_W, UI_H - HEADER_H);
+    S.np = box(screen, 0, AREA_Y, UI_W, AREA_H);
     /* (its parts: made from its layout when the theme is applied, np_build) */
     /* empty lists: one centred line */
     S.empty = label(S.list);

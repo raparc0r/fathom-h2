@@ -1,0 +1,31 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+; Additional terms under GPLv3 section 7: see LICENSE.
+;
+; Pixel Pastel's every list: Fathom's own (assets/layouts/list.layout), but for six rows a
+; screen, not five: Galmuri 7 is as tall as Ark Pixel and narrower, and five rows of it
+; looked sparse (the owner's pick, 2026-12-02).
+[layout]
+format = 1
+
+[screen]
+bg = bg
+
+[list]
+rows = 6
+gap = 4
+margin = 6
+font = body
+value_font = value
+color = text
+value_color = text_muted
+artist_color = artist
+icon_color = text_muted
+mark_color = signal
+selected_color = select_fg
+
+; The highlight on the selected row: as the theme's [shape] says (a pill inside
+; the margins, or a bar from edge to edge), in the theme's colours
+[selection]
+style = theme
+bg = select_bg
+radius = theme

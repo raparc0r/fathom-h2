@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Additional terms under GPLv3 section 7: see LICENSE.
+#
 # Off-device test of fathom-bt's device lists (scan, paired) and of its start, with stand-ins
 # for bluetoothctl, the daemons and the chip; and of fathom-bluetooth's wait for the chip.
 #   sh tests/test_fathom_bt.sh         (in the build container too: docker/run.sh sh tests/test_fathom_bt.sh)
@@ -203,6 +206,14 @@ health; check "stop and start after that: well again" '[ $rc = 0 ] && alive dbus
 if [ -r /proc/$$/cmdline ]; then                   # (where a pid can be asked what it is)
     kill $(cat $T/run/bluealsa.pid); sleep 300 & X=$!; echo $X > $T/run/bluealsa.pid
     health; check "health: a pid that's some other program's by now counts as gone" '[ $rc = 3 ] && [ "$out" = bluealsa ]'
+    # ...and stop, and a start after bluetoothd died, leave that other program alone
+    $T/fathom-bt stop >/dev/null 2>&1
+    check "stop: a pid that's some other program's by now isn't stopped" 'kill -0 $X 2>/dev/null'
+    : > $T/hci0-bt; begin; $T/fathom-bt start >/dev/null 2>&1; sleep 0.2
+    kill $(cat $T/run/bluetoothd.pid) $(cat $T/run/avrcp.pid); echo $X > $T/run/avrcp.pid; sleep 0.2
+    out=$($T/fathom-bt start 2>/dev/null); sleep 0.2
+    check "start after bluetoothd died: a pid that's some other program's by now isn't stopped" '[ "$out" = on ] && kill -0 $X 2>/dev/null'
+    health; check "...and the rest started again" '[ $rc = 0 ] && alive dbus bluetoothd bluealsa avrcp'
     kill $X
 fi
 # no helper on the card: none started, none missed

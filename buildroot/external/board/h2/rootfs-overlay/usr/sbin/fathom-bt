@@ -28,7 +28,8 @@ SETTINGS=/mnt/sd/fathom/settings.ini
 HCI=/sys/class/bluetooth/hci0
 nl='
 '
-setting() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" $SETTINGS 2>/dev/null | tail -1 | tr -d '\r' | sed 's/[[:space:]]*$//'; }
+# (a value in quotes, as the player saves one that starts or ends with a space: without them)
+setting() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" $SETTINGS 2>/dev/null | tail -1 | tr -d '\r' | sed 's/[[:space:]]*$//; s/^"\(.*\)"$/\1/'; }
 export LD_LIBRARY_PATH=$BT/usr/lib:$BT/lib
 export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/var/run/dbus/system_bus_socket
 
@@ -48,6 +49,8 @@ is_proc() {
     case "$c" in *"$2"*) return 0 ;; esac
     return 1
 }
+# the program each pid file names ($1: dbus bluetoothd bluealsa avrcp)
+prog() { case $1 in dbus) echo dbus-daemon ;; avrcp) echo fathom-avrcp ;; *) echo $1 ;; esac; }
 # pid $1 hasn't ended yet (one that has, and only waits for its parent to
 # collect it, has no command line and holds nothing open)
 alive() {
@@ -184,9 +187,12 @@ start)
     [ -x $BT/usr/libexec/bluetooth/bluetoothd ] || { say "not on the card ($BT)"; exit 1; }
     # What an earlier start left without its bluetoothd (it died; the player
     # started again): gone first, or a second bus, bluealsa and AVRCP would run
-    # beside them
+    # beside them. Only a pid that is still that program: the file may be
+    # older than its number's next use (the one gone's number given to
+    # another program, the player itself even, which was then stopped).
     for d in avrcp bluealsa bluetoothd dbus; do
-        [ -f $RUN/$d.pid ] && kill "$(cat $RUN/$d.pid)" 2>/dev/null
+        p=; read -r p 2>/dev/null < $RUN/$d.pid
+        is_proc "$p" $(prog $d) && kill "$p" 2>/dev/null
         rm -f $RUN/$d.pid
     done
     rm -f /var/run/dbus/system_bus_socket
@@ -260,7 +266,7 @@ stop)
     pids=
     for d in avrcp bluealsa bluetoothd dbus; do
         p=; read -r p 2>/dev/null < $RUN/$d.pid
-        [ -n "$p" ] && kill "$p" 2>/dev/null && pids="$pids $p"
+        is_proc "$p" $(prog $d) && kill "$p" 2>/dev/null && pids="$pids $p"   # (as at start: still that program)
         rm -f $RUN/$d.pid
     done
     wait_gone 20
@@ -284,9 +290,8 @@ health)
     gone=
     for d in dbus bluetoothd bluealsa avrcp; do
         [ $d = avrcp ] && [ ! -f $RUN/avrcp.pid ] && continue   # (no helper on the card: none was started)
-        case $d in dbus) name=dbus-daemon ;; avrcp) name=fathom-avrcp ;; *) name=$d ;; esac
         p=; read -r p 2>/dev/null < $RUN/$d.pid
-        is_proc "$p" $name || gone="$gone $d"
+        is_proc "$p" $(prog $d) || gone="$gone $d"
     done
     [ -e $HCI ] || gone="$gone hci0"
     [ -z "$gone" ] && exit 0

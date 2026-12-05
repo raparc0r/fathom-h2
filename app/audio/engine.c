@@ -48,6 +48,11 @@ struct engine {
     pending_t cmd_play;
     pending_t next[ENGINE_AHEAD];   /* lined up to follow, in order */
     int n_next;
+    /* The one that was to follow and couldn't be opened, taken off next[]:
+     * the track that's on plays out first, then it is reported as failed.
+     * Kept here, not on the stack, as the end comes round again while the
+     * queue plays down (an output that fades: the H2's DAC). */
+    pending_t bad;
     /* The one to follow, opened ahead while the output plays out what the
      * track that's on left queued (preopen): its decoder (NULL: it didn't
      * open, or wasn't tried), for which file and how, and its format. */
@@ -70,7 +75,7 @@ struct engine {
     uint32_t tag;              /* the current track's, as lined up (engine_queue_ahead) */
     uint32_t seq;
     uint64_t pos_frames;       /* frames of the current track written */
-    int ended, error, error_output, error_memory;
+    int ended, error, error_output, error_why;   /* (error_why: decoder_open_why()'s, for a track not opened) */
     unsigned stop_seq;         /* +1 each time playback stops by itself (ended, or a track failed) */
     int rewind;                /* paused, and the output dropped what it had: at the resume, */
     uint64_t rewind_to;        /* ...the decoder goes back here (what was heard) */
@@ -86,16 +91,19 @@ struct engine {
     /* The spectrum meter (engine_meter_on): fed what is written while it's on;
      * out_written counts the frames written to the output, the meter's clock */
     meter_t *meter;
-    int meter_on;
+    int meter_on;              /* what is measured: METER_WANT_* (1: the bands, as before) */
     int meter_reset_due;       /* turned on again: the playback thread empties it before its next feed */
     uint8_t meter_last[METER_BANDS];   /* the bands last given out, again while the lock is busy */
     int meter_last_ok;
+    uint8_t level_last[3];     /* ...and the level */
+    int level_last_ok;
     uint64_t out_written;
     int opening;               /* a play command taken up, its file being opened without mu: still
                                 * "starting" (the status, a pause); a stop clears it (the open is dropped) */
     uint32_t open_start_ms;    /* ...and where it starts from, for the status meanwhile */
     int seeking;               /* a seek under way: where to (seek_to), for the status meanwhile */
     int draining;              /* the output plays out its queue (the end of the last track) */
+    int pause_fade;            /* paused on an output that fades: the engine's thread fades it, then pauses it */
     uint32_t seek_to;
     int hold;                  /* engine_switch_output() in progress: no new writes */
     int out_lost;              /* a write failed (device gone): paused */
@@ -109,7 +117,7 @@ struct engine {
     int eq_in_out;             /* the output runs the EQ itself (set_eq) */
     int xf_level;              /* crossfeed wanted (engine_set_crossfeed): XF_OFF.. */
     int width;                 /* stereo width wanted (engine_set_width), percent: 100 = as recorded */
-    int depth_dirty;           /* (under mu) the width or the gain changed: the output may have to open deeper */
+    int depth_dirty;           /* (under mu) the width, the gain or the balance changed: the output may have to open deeper */
     crossfeed_t *xf;           /* ...its filter for the current track (engine thread only) */
     int dop;                   /* DSD goes out as DoP (engine_set_dop) */
     char path[1024];           /* the current track's */
@@ -118,7 +126,7 @@ struct engine {
     int connecting;            /* a stream is being opened, without mu */
     int decoded;               /* something of the track that's on has been decoded (or it was jumped in, or carries on a CUE file) */
     int dec_net;               /* the current track is a stream */
-    volatile uint32_t net_read_ms;  /* a stream read under way since (monotonic ms, 0 = none) */
+    uint32_t net_read_ms;    /* a stream read under way since (monotonic ms, 0 = none) */
     unsigned meta_seq, dec_meta;  /* ours (for eng_status_t), and the decoder's last seen */
     char meta[256], meta_url[512];
 
@@ -326,7 +334,7 @@ static void failed(engine_t *e, int output)
     e->state = ENG_STOPPED;
     e->error = 1;
     e->error_output = output;
-    e->error_memory = 0;
+    e->error_why = 0;
     e->ended = 1;
     e->stop_seq++;
 }
@@ -340,7 +348,7 @@ static void track_failed(engine_t *e, const pending_t *p)
     e->tag = p->tag;
     e->seq++;
     failed(e, 0);
-    e->error_memory = decoder_open_why() == DECODER_WHY_MEMORY;   /* (the last open on this thread: this track's) */
+    e->error_why = decoder_open_why();   /* (the last open on this thread: this track's) */
 }
 
 /* Called with mu held. How a file is opened now: DSD as DoP only while nothing
@@ -371,7 +379,7 @@ static int start_track(engine_t *e, const pending_t *p, int gapless, decoder_t *
             e->out_open && e->out_fmt.rate ? queued * 1000 / (long)e->out_fmt.rate : 0);
     }
     if (!d || f.channels == 0 || f.channels > MAX_CH) {
-        e->error_memory = !d && decoder_open_why() == DECODER_WHY_MEMORY;
+        e->error_why = d ? 0 : decoder_open_why();
         if (d && d != e->dec) decoder_close(d);
         e->error = 1;
         return -1;
@@ -395,7 +403,7 @@ static int start_track(engine_t *e, const pending_t *p, int gapless, decoder_t *
     e->rewind = 0;
     e->tempo_dirty = 1;
     e->seq++;
-    e->error = e->error_memory = 0;
+    e->error = e->error_why = 0;
     e->ended = 0;
 
     audio_format_t of = out_format(e, &f);
@@ -627,9 +635,10 @@ static void *run(void *arg)
             int flushed = 0, opened = 1;
             if (decoder_is_stream(p.path)) {
                 /* Connecting takes seconds: not with mu held. Whatever is playing
-                 * stops meanwhile (a stream's connection is dropped). */
+                 * stops meanwhile (a stream's connection is dropped), faded as
+                 * for a skip to a file (dropped mid-waveform, it clicked). */
                 if (e->dec) {
-                    if (e->out_open) e->out.flush(e->out.ctx);
+                    if (e->out_open) out_flush_soft(e);
                     decoder_close(e->dec);
                     e->dec = NULL;
                     e->dec_net = 0;
@@ -655,6 +664,7 @@ static void *run(void *arg)
                 }
                 if (!nd) {
                     e->error = 1;
+                    e->error_why = decoder_open_why();   /* (no internet, the server's answer: decoder_open_ex was on this thread) */
                     e->state = ENG_STOPPED;
                     e->start_paused = 0;
                     continue;
@@ -761,6 +771,30 @@ static void *run(void *arg)
             }
             continue;
         }
+        if (e->pause_fade) {
+            /* Paused on an output that fades (engine_pause): what's queued
+             * taken back but a period, and the 8 ms after it faded out
+             * (flush_soft); that played, then the output paused, holding
+             * silence. A resume meanwhile: it plays on from what was heard
+             * (the rewind), the fade's few ms again. */
+            e->pause_fade = 0;
+            if (e->state != ENG_PAUSED || !e->out_open) continue;
+            long before = e->out.delay(e->out.ctx);
+            out_flush_soft(e);
+            long left = e->out.delay(e->out.ctx);
+            if (left < 0) left = 0;
+            rewind_dropped(e, before - left, before);
+            uint32_t rate = e->out_fmt.rate ? e->out_fmt.rate : 44100;
+            long ms = left * 1000 / (long)rate + 10;   /* (and a little more: the DMA reads ahead) */
+            while (ms > 0 && e->state == ENG_PAUSED && !e->cmd_play.valid && !e->cmd_seek && !e->quit) {
+                pthread_mutex_unlock(&e->mu);
+                usleep((ms > 10 ? 10 : ms) * 1000);
+                pthread_mutex_lock(&e->mu);
+                ms -= 10;
+            }
+            if (e->state == ENG_PAUSED && e->out_open && !e->cmd_play.valid && !e->quit) e->out.pause(e->out.ctx, 1);
+            continue;
+        }
         if (e->spared == SPARE_DUE && e->state == ENG_PAUSED && !e->hold) {
             /* a long pause (engine_tick dropped the queue): the output's memory for it given back,
              * here, where no write is under way */
@@ -778,7 +812,7 @@ static void *run(void *arg)
         }
 
         eq_sync(e, 1);                               /* the EQ changed meanwhile */
-        if (e->depth_dirty) {                        /* ...or the width or the gain: a 16-bit output opens at 24 */
+        if (e->depth_dirty) {                        /* ...or the width, gain or balance: a 16-bit output opens at 24 */
             e->depth_dirty = 0;
             audio_format_t wo = out_format(e, &e->fmt);
             if (e->out_open && !same_out_format(&e->out_fmt, &wo)) out_deepen(e, &wo, 1);
@@ -837,9 +871,9 @@ static void *run(void *arg)
         int net = e->dec_net;
         decoder_set_next(dec, e->n_next && !decoder_is_stream(e->next[0].path) ? e->next[0].path : NULL);
         unlocked_begin(e);
-        if (net) e->net_read_ms = clock_ms32_set();
+        if (net) __atomic_store_n(&e->net_read_ms, clock_ms32_set(), __ATOMIC_RELAXED);
         long n = decoder_read(dec, e->buf, CHUNK_FRAMES);
-        e->net_read_ms = 0;
+        __atomic_store_n(&e->net_read_ms, 0, __ATOMIC_RELAXED);   /* (read by engine_status without the lock) */
         if (n > 0) {
             if (width != WIDTH_NORMAL) {             /* the width first: the balance is of what comes out of it */
                 int32_t ka, kb;
@@ -903,19 +937,25 @@ static void *run(void *arg)
          * with repeat one it was lined up and "played" some 300 times a
          * second, for ever (and with one to follow, passed over unsaid). */
         int empty = !e->decoded && !e->dec_net;
+        /* A seek asked for while the end was read, or while the next file
+         * was opened ahead (below, without mu: tens of ms, more on a busy
+         * card): it is the track that's on's, taken at the top. Left to
+         * after the change of track, it moved the next one instead (where
+         * the queue isn't let play down first: a USB DAC, Bluetooth). */
+        if (e->cmd_seek) continue;
         /* The end of the track, with one to follow: that one's file is
          * opened now (preopen), and the change itself not yet, while the
          * output has more queued than it needs (the end comes round again:
          * commands are taken meanwhile, and the decoder says 0 again). */
-        if (e->n_next && !e->cmd_play.valid && !empty) {
+        if (e->n_next && !e->cmd_play.valid && !empty && !e->bad.valid) {
             preopen(e);
-            if (dec != e->dec || e->quit || e->cmd_play.valid || e->state != ENG_PLAYING) continue;   /* (changed while it opened) */
+            if (dec != e->dec || e->quit || e->cmd_play.valid || e->cmd_seek || e->state != ENG_PLAYING)
+                continue;                            /* (changed while it opened) */
         }
-        if (e->n_next && !e->cmd_play.valid && !empty && queue_over(e) && nap(e)) continue;
+        if (e->n_next && !e->cmd_play.valid && !empty && !e->bad.valid && queue_over(e) && nap(e)) continue;
         e->nap_since = 0;
         /* end of track: gapless successor, or stop (a play asked for meanwhile comes first) */
-        pending_t bad = {.valid = 0};
-        if (e->n_next && !e->cmd_play.valid && !empty) {
+        if (e->n_next && !e->cmd_play.valid && !empty && !e->bad.valid) {
             pending_t p = e->next[0];
             audio_format_t cf;
             memmove(&e->next[0], &e->next[1], (size_t)--e->n_next * sizeof e->next[0]);
@@ -933,7 +973,7 @@ static void *run(void *arg)
                 pre_drop(e);
                 if (start_track(e, &p, 1, pd, pd ? &pf : NULL, 0) == 0) continue;
             }
-            bad = p;                                 /* it can't be played: this one plays out first */
+            e->bad = p;                              /* it can't be played: this one plays out first */
         }
         /* (another asked for meanwhile, as when a station is left: that one
          * now, at the top, not after what's queued has played out) */
@@ -959,16 +999,17 @@ static void *run(void *arg)
          * started the song over. Nor is a seek asked meanwhile (scrubbing
          * back, Prev in an episode): it was lost, and playback stopped. */
         if (dec == e->dec && !e->cmd_play.valid && e->state != ENG_STOPPED && (e->rewind || e->cmd_seek) &&
-            !bad.valid && !empty)
+            !empty)
             continue;
         if (dec == e->dec && !e->cmd_play.valid && e->state != ENG_STOPPED) {
             /* A next track queued while it drained: on to it (the end comes
              * round again). A track shorter than the output's buffer ends
              * before the player has queued its successor: on the H2's one
              * core this thread (real-time) gets there first, and it stopped. */
-            if (!bad.valid && !empty && e->n_next) continue;
-            if (bad.valid) {
-                track_failed(e, &bad);
+            if (!e->bad.valid && !empty && e->n_next) continue;
+            if (e->bad.valid) {
+                e->bad.valid = 0;
+                track_failed(e, &e->bad);
             } else if (empty) {
                 fprintf(stderr, "engine: nothing to play in %s\n", e->path);
                 e->n_next = 0;
@@ -1065,9 +1106,10 @@ void engine_play_at(engine_t *e, const char *path, int64_t id, float gain, uint3
     unblock(e);        /* (paused: the thread may be waiting in a write; playing, it
                         * ends within a chunk, and the new track's fade follows) */
     cut_drain(e);      /* (or the end of the last track playing out) */
-    e->ended = e->error = e->error_memory = 0;   /* (they were the last track's) */
+    e->ended = e->error = e->error_why = 0;   /* (they were the last track's) */
     e->start_paused = !!paused;   /* (with the command, under the one lock: the thread can't start it playing first) */
     e->n_next = 0;
+    e->bad.valid = 0;
     e->cmd_seek = 0;   /* (a seek still pending was for the old track; a resume seeks after this) */
     if (e->connecting || e->dec_net) e->net_abort = 1;   /* stop waiting on the network */
     pthread_cond_signal(&e->cv);
@@ -1086,6 +1128,7 @@ void engine_queue_ahead(engine_t *e, const engine_track_t *t, int n)
     pthread_mutex_lock(&e->mu);
     for (int i = 0; i < n; i++) set_pending(&e->next[i], t[i].path, t[i].id, t[i].gain, t[i].tag);
     e->n_next = n;
+    e->bad.valid = 0;                   /* (what failed is tried again if it is still lined up) */
     pthread_mutex_unlock(&e->mu);
 }
 
@@ -1100,6 +1143,21 @@ void engine_pause(engine_t *e, int on)
         e->start_paused = 1;            /* the track about to start starts paused */
     } else if (!on && starting) {
         e->start_paused = 0;
+    } else if (on && e->state == ENG_PLAYING && e->out_open && e->out.flush_soft && e->out.pause_fades &&
+               e->out.pause_fades(e->out.ctx) && !e->fmt.dop && !e->draining && e->dec && !e->dec_net &&
+               ahead_frames(e, e->out.delay(e->out.ctx)) <= (int64_t)e->pos_frames) {
+        /* An output that fades (the H2's DAC): faded to silence before it
+         * pauses, on the engine's thread, between writes (the loop: the
+         * pause_fade branch). The H2's I2S repeats its last sample to a DAC
+         * that stays unmuted while paused: stopped mid-waveform, a level was
+         * held that each volume step (the DAC's own) moved, with a click.
+         * What's taken back is played again at the resume: so not a stream
+         * (its place can't be gone back to), nor just after a gapless change
+         * (the queue still holds the last track's end, which would be lost). */
+        e->state = ENG_PAUSED;
+        e->paused_since = 0;
+        e->pause_fade = 1;
+        pthread_cond_signal(&e->cv);
     } else if (on && e->state == ENG_PLAYING) {
         e->state = ENG_PAUSED;
         e->paused_since = 0;            /* (counted from the next engine_tick) */
@@ -1112,6 +1170,7 @@ void engine_pause(engine_t *e, int on)
         rewind_dropped(e, before - after, before);
     } else if (!on && e->state == ENG_PAUSED) {
         e->state = ENG_PLAYING;
+        e->pause_fade = 0;              /* (resumed before the fade: nothing was taken back, it plays on) */
         e->out_lost = 0;                /* (tried again: lost again, it says so again) */
         e->out.pause(e->out.ctx, 0);
         pthread_cond_signal(&e->cv);
@@ -1134,13 +1193,14 @@ void engine_tick(engine_t *e)
     else if (!e->paused_since) e->paused_since = now ? now : 1;
     /* Paused this long, on a file (a stream's place can't be gone back to), with
      * nothing else under way (a command, a seek, the end being played out, the
-     * output being changed or lost), and not already dropped (an output
-     * without a pause of its own, Bluetooth): what's queued is dropped as such
-     * an output does at the pause, and the resume goes back to what was heard.
+     * output being changed or lost), on an output with memory to give back
+     * (not Bluetooth): what's queued is dropped as such an output does at the
+     * pause, and the resume goes back to what was heard. (A pause that faded
+     * dropped it already, the way back set then: only the memory goes.)
      * Not when the queue reaches into the track before (just after a gapless
      * change: its last moments would be lost). */
     if (e->paused_since && !e->spared && now - e->paused_since >= e->spare_ms && e->out_open && e->dec &&
-        !e->dec_net && !e->rewind && !e->out_lost && !e->hold && !e->seeking && !e->draining && !e->cmd_play.valid &&
+        !e->dec_net && !e->out_lost && !e->hold && !e->seeking && !e->draining && !e->cmd_play.valid &&
         !e->cmd_seek && !e->opening && !e->connecting && e->out.idle && e->out.idle(e->out.ctx, OUT_IDLE_ASK)) {
         long queued = e->out.delay(e->out.ctx);
         if (ahead_frames(e, queued) <= (int64_t)e->pos_frames) {
@@ -1158,6 +1218,7 @@ void engine_stop(engine_t *e)
 {
     pthread_mutex_lock(&e->mu);
     e->n_next = 0;
+    e->bad.valid = 0;
     e->cmd_play.valid = 0;
     e->opening = 0;                     /* (a file being opened for a play command: dropped, as the command) */
     if (e->connecting || e->dec_net) e->net_abort = 1;
@@ -1210,7 +1271,11 @@ void engine_set_balance(engine_t *e, float left, float right)
 {
     pthread_mutex_lock(&e->mu);
     float l = left < 0 ? 0 : left > 1 ? 1 : left, r = right < 0 ? 0 : right > 1 ? 1 : right;
-    if (l != e->bal[0] || r != e->bal[1]) sound_changed(e);
+    if (l != e->bal[0] || r != e->bal[1]) {
+        sound_changed(e);
+        e->depth_dirty = 1;             /* (a gain on one side: a 16-bit output opens at 24, as for the volume) */
+        pthread_cond_signal(&e->cv);
+    }
     e->bal[0] = l;
     e->bal[1] = r;
     pthread_mutex_unlock(&e->mu);
@@ -1349,7 +1414,9 @@ static void status_locked(engine_t *e, eng_status_t *st)
     st->ended = e->ended;
     st->error = e->error;
     st->error_output = e->error && e->error_output;
-    st->error_memory = e->error && e->error_memory;
+    st->error_memory = e->error && e->error_why == DECODER_WHY_MEMORY;
+    st->error_why = e->error ? e->error_why : 0;
+    st->error_cover = e->error && e->error_why == DECODER_WHY_COVER;
     st->stop_seq = e->stop_seq;
     st->output_lost = e->out_lost;
     st->starting = e->cmd_play.valid || e->opening;
@@ -1358,7 +1425,7 @@ static void status_locked(engine_t *e, eng_status_t *st)
     st->crossfeed = e->xf_level != XF_OFF && !e->fmt.dop && e->fmt.channels == 2 ? e->xf_level : XF_OFF;
     st->width = !e->fmt.dop && e->fmt.channels == 2 ? e->width : WIDTH_NORMAL;
     st->stream = e->connecting || e->dec_net;
-    uint32_t since = e->net_read_ms;
+    uint32_t since = __atomic_load_n(&e->net_read_ms, __ATOMIC_RELAXED);
     st->connecting = e->connecting || (e->dec_net && since && clock_ms32_set() - since > STALL_MS);
     st->starting |= e->connecting;
     st->meta_seq = e->meta_seq;
@@ -1412,9 +1479,38 @@ void engine_meter_on(engine_t *e, int on)
     pthread_mutex_lock(&e->mu);
     if (made) e->meter = made;                       /* (kept once made: 21 KB) */
     if (on && !e->meter_on && e->meter) e->meter_reset_due = 1;   /* (the playback thread does it: see run) */
-    e->meter_on = on && e->meter;
-    e->meter_last_ok = 0;
+    e->meter_on = e->meter ? on : 0;
+    if (e->meter && on) meter_want(e->meter, on);    /* (the level alone: no FFT) */
+    e->meter_last_ok = e->level_last_ok = 0;
     pthread_mutex_unlock(&e->mu);
+}
+
+/* The output's frame being heard now, and the meter if it measures (NULL: none); with the lock
+ * busy, -1 */
+static int heard_now(engine_t *e, meter_t **m, uint64_t *heard)
+{
+    if (pthread_mutex_trylock(&e->mu) != 0) return -1;
+    *m = e->meter_on && e->state == ENG_PLAYING ? e->meter : NULL;
+    long delay = *m && e->out_open ? e->out.delay(e->out.ctx) : 0;
+    uint64_t queued = delay > 0 ? (uint64_t)delay : 0;
+    *heard = e->out_written > queued ? e->out_written - queued : 0;
+    pthread_mutex_unlock(&e->mu);
+    return 0;
+}
+
+int engine_level(engine_t *e, uint8_t out[3])
+{
+    meter_t *m;
+    uint64_t heard;
+    if (heard_now(e, &m, &heard)) {                  /* (the lock busy: the last again, as engine_meter) */
+        if (!e->level_last_ok) return 0;
+        memcpy(out, e->level_last, 3);
+        return 1;
+    }
+    int ok = m && (e->meter_on & METER_WANT_LEVEL) ? meter_levels(m, heard, out) : 0;
+    if (ok) memcpy(e->level_last, out, 3);
+    e->level_last_ok = ok;
+    return ok;
 }
 
 /* The UI asks 25 times a second while Now Playing shows a meter. With the
@@ -1424,17 +1520,14 @@ void engine_meter_on(engine_t *e, int on)
  * review of 2026-11-30). */
 int engine_meter(engine_t *e, uint8_t *out)
 {
-    if (pthread_mutex_trylock(&e->mu) != 0) {
+    meter_t *m;
+    uint64_t heard;
+    if (heard_now(e, &m, &heard)) {
         if (!e->meter_last_ok) return 0;             /* (a racy read of a flag only the UI's thread sets) */
         memcpy(out, e->meter_last, METER_BANDS);
         return 1;
     }
-    meter_t *m = e->meter_on && e->state == ENG_PLAYING ? e->meter : NULL;
-    long delay = m && e->out_open ? e->out.delay(e->out.ctx) : 0;
-    uint64_t queued = delay > 0 ? (uint64_t)delay : 0;
-    uint64_t heard = e->out_written > queued ? e->out_written - queued : 0;
-    pthread_mutex_unlock(&e->mu);
-    int ok = m ? meter_bands(m, heard, out) : 0;
+    int ok = m && (e->meter_on & METER_WANT_BANDS) ? meter_bands(m, heard, out) : 0;
     if (ok) memcpy(e->meter_last, out, METER_BANDS);
     e->meter_last_ok = ok;
     return ok;

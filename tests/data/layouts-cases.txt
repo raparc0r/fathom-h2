@@ -12,8 +12,11 @@
 ; warning is with the Studio Mint theme. A name that ends in "@header" is a
 ; header's layout (header.layout), in "@list" a list's (list.layout), in
 ; "@home" Home's (home.layout), in "@albums", "@songs", "@settings", "@artists"
-; or "@stations" that file's; the others are Now Playing's. Lines before the first case are not
-; read.
+; or "@stations" that file's; the others are Now Playing's. A name with "^40"
+; in it is read under a header of 40 px at the top (a theme's header.layout's
+; height), "^20bottom" one of 20 px at the screen's foot, "^none" no header
+; (show = no); the others under the standard one. Lines before the first case
+; are not read.
 === no-layout-format | refused | no [layout] format
 [text a]
 x = 1
@@ -24,7 +27,7 @@ text = a
 format = 2
 [whatever x]
 q = 1
-=== txt-not-a-kind-of-element-box-text-i | refused | line 3: [txt]: not a kind of element (box, text, image, cover, progress, icons, meter, dial)
+=== txt-not-a-kind-of-element-box-text-i | refused | line 3: [txt]: not a kind of element (box, text, image, cover, progress, icons, meter, dial, backdrop)
 [layout]
 format = 1
 [txt a]
@@ -222,7 +225,7 @@ format = 1
 x = 1
 y = 1
 w = 100
-=== source-speed-position-battery-volume | refused | source = speed: position, battery, volume
+=== source-speed-position-battery-volume | refused | source = speed: position, battery, volume, level, level_left, level_right
 [layout]
 format = 1
 [progress a]
@@ -277,7 +280,7 @@ y = 1
 [cover b]
 x = 150
 y = 1
-=== screen-has-no-background-it-has-bg-i | refused | [screen] has no background (it has: bg, image, header, volume)
+=== screen-has-no-background-it-has-bg-i | refused | [screen] has no background (it has: bg, bg_to, gradient, image, header, volume)
 [layout]
 format = 1
 [screen]
@@ -468,6 +471,25 @@ color.charging = info
 bg = surface
 radius = 4
 knob = art/knob.PNG
+=== a-seek-marker-as-a-square | ok
+[layout]
+format = 1
+[progress a]
+x = 20
+y = 195
+w = 280
+h = 5
+marker = square
+marker_color = text
+=== a-seek-marker-of-no-shape-known | refused | line 8: [progress a] marker = round: yes, no or square
+[layout]
+format = 1
+[progress a]
+x = 20
+y = 195
+w = 280
+h = 5
+marker = round
 === pictures-and-states | ok
 [layout]
 format = 1
@@ -697,13 +719,25 @@ w = 100
 h = sub
 text = a
 wrap = yes
-=== a-picture-on-another-drive | refused | file = C:a.png: a file inside the theme's folder
+=== a-picture-on-another-drive | refused | file = C:a.png: use / between folders (no \ or :)
 [layout]
 format = 1
 [image a]
 x = 1
 y = 1
 file = C:a.png
+=== a-picture-in-a-folder-with-a-backslash | refused | file = img\wood.png: use / between folders (no \ or :)
+[layout]
+format = 1
+[image a]
+x = 1
+y = 1
+file = img\wood.png
+=== a-picture-from-a-backslash@list | refused | [selection] image = \a.png: use / between folders
+[layout]
+format = 1
+[selection]
+image = \a.png
 === a-call-s-name-too-long | refused | a "{" opens a call
 [layout]
 format = 1
@@ -773,7 +807,7 @@ w = 150
 lines = 2
 text = {title}
 font = title
-=== lines-and-h | refused | [text a]: lines works out its height, from y down; leave h, bottom and between out
+=== lines-and-h | refused | [text a]: lines works out its height, from y down (or from bottom up); leave h and between out
 [layout]
 format = 1
 [text a]
@@ -783,15 +817,73 @@ w = 150
 h = 60
 lines = 2
 text = {title}
-=== lines-from-the-bottom | refused | lines works out its height, from y down
+=== lines-from-the-bottom | ok
 [layout]
 format = 1
 [text a]
 x = 1
-bottom = 1
+bottom = 100
 w = 150
 lines = 2
 text = {title}
+=== lines-from-y-and-bottom | refused | [text a]: lines works out its height, from y down (or from bottom up); leave h and between out, and give y or bottom, not both
+[layout]
+format = 1
+[text a]
+x = 1
+y = 10
+bottom = 100
+w = 150
+lines = 2
+text = {title}
+=== level-with-a-text | ok
+[layout]
+format = 1
+[text a]
+x = 40
+bottom = 100
+w = 150
+lines = 2
+text = {title}
+[image b]
+x = 10
+level_with = a
+file = a.png
+when = favourite
+=== level-with-a-text-after-it | refused | [image b] level_with: the name of a text before it in this layout
+[layout]
+format = 1
+[image b]
+x = 10
+level_with = a
+file = a.png
+[text a]
+x = 40
+y = 10
+text = {title}
+=== level-with-and-y | refused | [image b]: level_with places it down the screen; leave y, bottom, below and right_of out
+[layout]
+format = 1
+[text a]
+x = 40
+y = 10
+text = {title}
+[image b]
+x = 10
+y = 10
+level_with = a
+file = a.png
+=== level-with-a-text-only | refused | [text b]: a text has no level_with
+[layout]
+format = 1
+[text a]
+x = 40
+y = 10
+text = {title}
+[text b]
+x = 10
+level_with = a
+text = {artist}
 === lines-without-a-width | refused | [text a]: a text of several lines needs its width (w)
 [layout]
 format = 1
@@ -988,7 +1080,7 @@ header = hide
 format = 1
 [screen]
 header = hide
-=== whole-screen-no-background-in-the-header @header | refused | line 4: [screen] has no background (it has: bg, image)
+=== whole-screen-no-background-in-the-header @header | refused | line 4: [screen] has no background (it has: bg, bg_to, gradient, image, height, place, show)
 [layout]
 format = 1
 [screen]
@@ -1047,7 +1139,7 @@ y = 230
 w = 320
 h = 20
 bg = surface
-=== a-song-s-call-in-the-header @header | refused | {title} isn't known on this screen (the header)
+=== a-song-s-call-in-the-header @header | ok
 [layout]
 format = 1
 [text a]
@@ -1061,7 +1153,7 @@ format = 1
 x = 1
 y = 1
 text = {screen}
-=== a-song-s-state-in-the-header @header | refused | the state "radio" isn't known on this screen (the header)
+=== a-song-s-state-in-the-header @header | ok
 [layout]
 format = 1
 [text a]
@@ -1069,7 +1161,127 @@ x = 1
 y = 1
 text = {screen}
 when = radio
-=== the-song-s-bar-in-the-header @header | refused | [progress a]: in the header a bar shows the battery (source = battery)
+=== the-song-s-tags-and-times-in-the-header @header | ok
+[layout]
+format = 1
+[text a]
+x = 1
+y = 1
+w = 150
+text = {artist} {album_artist} {percent}% {bitrate} {date} {weekday} {clock12}
+text.radio = {title}
+color.active = signal
+when = active, !stopped
+=== a-song-s-cover-in-the-header-still-no @header | refused | [cover a]: the cover is Now Playing's
+[layout]
+format = 1
+[cover a]
+x = 1
+y = 1
+size = 20
+=== the-new-calls-on-now-playing | ok
+[layout]
+format = 1
+[cover art]
+x = 10
+y = 10
+size = 100
+[text a]
+x = 120
+y = 10
+w = 190
+text = {album_artist} / {genre} / {composer}
+[text b]
+x = 120
+y = 40
+w = 190
+text = {bitrate} kbps {file} {folder}
+[text c]
+x = 120
+y = 70
+w = 190
+text = {date} {weekday} {clock} {clock24} {clock12}
+[text d]
+x = 120
+y = 100
+w = 190
+text = {next_artist} - {next_album} {percent}%
+=== the-tags-states-hide-an-empty-tag | ok
+[layout]
+format = 1
+[cover art]
+x = 10
+y = 10
+size = 100
+[text disc]
+x = 120
+y = 10
+w = 190
+text = Disc {disc}
+when = disc
+[text more]
+x = 120
+y = 40
+w = 190
+text = {year}
+when = year, track, !genre
+text.composer = {composer}
+color.album_artist = signal
+[text rate]
+x = 120
+y = 70
+w = 190
+text = {bits}/{rate}
+when = bits, bitrate, artist, album
+=== the-tags-states-in-the-footer @footer | ok
+[layout]
+format = 1
+[text a]
+x = 4
+y = 4
+w = 300
+text = {title}, {year}
+when = year
+=== opens-more-in-a-list-s-rows @list | ok
+[layout]
+format = 1
+[list]
+color.opens_more = info
+[image more]
+right = 6
+y = 8
+file = more.png
+when = opens_more, !selected
+=== opens-more-on-home-s-tiles @home | ok
+[layout]
+format = 1
+[list]
+tiles = 3
+[box more]
+x = 2
+y = 2
+w = 4
+h = 4
+bg = signal
+when = opens_more
+=== opens-more-is-a-row-s-state | refused | the state "opens_more" isn't known on this screen (Now Playing)
+[layout]
+format = 1
+[text a]
+x = 1
+y = 1
+text = {title}
+when = opens_more
+=== a-tag-s-state-in-a-list-no @list | refused | the state "disc" isn't known on this screen (a list)
+[layout]
+format = 1
+[box a]
+x = 1
+y = 1
+w = 4
+h = 4
+when = disc
+=== the-song-s-bar-in-the-header @header | refused | [progress a]: in the header a bar shows the battery or the volume (source = battery or volume)
 [layout]
 format = 1
 [progress a]
@@ -1157,11 +1369,11 @@ format = 1
 rows = 3
 margin = 10
 margin_left = 44
-=== a-margin-too-wide @list | refused | line 4: [list] margin_right = 81: a whole number from 0 to 80
+=== a-margin-too-wide @list | refused | line 4: [list] margin_right = 241: a whole number from 0 to 240
 [layout]
 format = 1
 [list]
-margin_right = 81
+margin_right = 241
 === fathoms-own @list | ok
 [layout]
 format = 1
@@ -1265,7 +1477,7 @@ format = 1
 [list]
 rows = 16
 gap = 6
-=== a-key-the-list-has-not @list | refused | line 4: [list] has no height (it has: rows, gap, margin, margin_left, margin_right, top, bottom, detail, font, value_font, face, color, value_color, icon_color, mark_color, selected_color, cover, number, icons, mark, mark_image, mark_paused, mark_edge, mark_edge_w, text_right)
+=== a-key-the-list-has-not @list | refused | line 4: [list] has no height (it has: rows, gap, margin, margin_left, margin_right, top, bottom, detail, font, value_font, face, color, value_color, artist_color, icon_color, mark_color, selected_color, cover, number, icons, mark, mark_image, mark_paused, mark_edge, mark_edge_w, text_right, text_left)
 [layout]
 format = 1
 [list]
@@ -1275,7 +1487,7 @@ height = 30
 format = 1
 [selection]
 style = box
-=== a-key-the-selection-has-not @list | refused | [selection] has no color (it has: style, bg, radius, image, slice, line, edge, edge_w, edge_color)
+=== a-key-the-selection-has-not @list | refused | [selection] has no color (it has: style, bg, bg_to, gradient, radius, image, slice, line, edge, edge_w, edge_color, bold, indent, size)
 [layout]
 format = 1
 [selection]
@@ -1630,7 +1842,12 @@ rows = 7
 color.current = signal
 value_color.current = signal
 color.odd = text_muted
-mark_color.selected = select_fg
+mark_color.!selected = signal
+=== a-lists-colour-for-the-selected-row @list | warn | [list] color.selected: the selected row is drawn in selected_color: give that instead
+[layout]
+format = 1
+[list]
+color.selected = select_fg
 === a-lists-state-on-another-key @list | refused | line 4: [list] font.odd: a row's state can change color, value_color, icon_color and mark_color
 [layout]
 format = 1
@@ -1789,7 +2006,7 @@ format = 1
 [list]
 tiles = 0
 rows = 5
-=== tiles-in-a-list @list | refused | line 4: [list] tiles: Home's alone (home.layout); the other lists are rows
+=== tiles-in-a-list @list | refused | line 4: [list] tiles: Home's and the albums' alone (home.layout, albums.layout); the other lists are rows
 [layout]
 format = 1
 [list]
@@ -1832,7 +2049,7 @@ tiles = 3
 gap = 12
 margin_left = 80
 margin_right = 80
-=== a-key-home-has-not @home | refused | line 4: [list] has no height (it has: rows, gap, margin, margin_left, margin_right, top, bottom, detail, font, value_font, face, color, value_color, icon_color, mark_color, selected_color, cover, number, icons, mark, mark_image, mark_paused, mark_edge, mark_edge_w, text_right, tiles, tile_icon, tile_top, tile_pad, tile_wrap, tile_line_space)
+=== a-key-home-has-not @home | refused | line 4: [list] has no height (it has: rows, gap, margin, margin_left, margin_right, top, bottom, detail, font, value_font, face, color, value_color, artist_color, icon_color, mark_color, selected_color, cover, number, icons, mark, mark_image, mark_paused, mark_edge, mark_edge_w, text_right, text_left, tiles, tile_icon, tile_top, tile_pad, tile_wrap, tile_line_space)
 [layout]
 format = 1
 [list]
@@ -2003,7 +2220,7 @@ format = 1
 rows = 16
 gap = 4
 cover = 40
-=== tiles-on-albums @albums | refused | [list] tiles: Home's alone (home.layout); the other lists are rows
+=== tiles-on-songs @songs | refused | [list] tiles: Home's and the albums' alone (home.layout, albums.layout); the other lists are rows
 [layout]
 format = 1
 [list]
@@ -2020,7 +2237,7 @@ h = 4
 [layout]
 format = 1
 [list]
-color.selected = select_fg
+color.odd = text
 [box shade]
 x = 0
 y = 0
@@ -2462,12 +2679,12 @@ h = 20
 format = 1
 [screen]
 height = 90
-=== only-a-footer-has-a-height | refused | [screen] has no height (it has: bg, image, header, volume)
+=== only-a-footer-has-a-height | refused | [screen] has no height (it has: bg, bg_to, gradient, image, header, volume)
 [layout]
 format = 1
 [screen]
 height = 40
-=== a-footer-has-no-screen-name @footer | refused | {screen} isn't known on this screen (the footer)
+=== a-footer-may-say-the-screens-name @footer | ok
 [layout]
 format = 1
 [text t]
@@ -2568,11 +2785,78 @@ show = no
 format = 1
 [scrollbar]
 w = 13
-=== a-scrollbar-has-no-bg @list | refused | [scrollbar] has no bg (it has: color, opacity, w, right, radius, show)
+=== a-scrollbar-has-no-bg @list | refused | [scrollbar] has no bg (it has: color, opacity, w, right, radius, show, direction, x, y, length, thumb)
 [layout]
 format = 1
 [scrollbar]
 bg = text
+=== a-list-says-where-its-words-start @list | ok
+[layout]
+format = 1
+[list]
+text_left = 1
+=== a-list-words-start-too-far-in @list | refused | line 4: [list] text_left = 41: a whole number from 0 to 40
+[layout]
+format = 1
+[list]
+text_left = 41
+=== a-scrollbar-across @list | ok
+[layout]
+format = 1
+[list]
+top = 30
+[scrollbar]
+direction = horizontal
+x = 20
+y = 12
+length = 280
+w = 5
+thumb = 23
+color = text
+opacity = 100
+radius = 0
+=== a-scrollbar-across-its-own-length @home | ok
+[layout]
+format = 1
+[scrollbar]
+direction = horizontal
+y = 2
+=== a-scrollbar-across-past-the-side @list | refused | [scrollbar]: x = 100 and length = 280 end past the screen's 320 px
+[layout]
+format = 1
+[scrollbar]
+direction = horizontal
+x = 100
+length = 280
+=== a-scrollbar-across-past-the-foot @list | refused | [scrollbar]: y = 210 and w = 3 end below the area's 212 px
+[layout]
+format = 1
+[scrollbar]
+direction = horizontal
+y = 210
+=== a-scrollbar-thumb-longer-than-its-track @list | refused | [scrollbar]: a thumb of 120 px on a track of 100
+[layout]
+format = 1
+[scrollbar]
+direction = horizontal
+length = 100
+thumb = 120
+=== a-scrollbar-across-has-no-right @list | refused | [scrollbar]: right is for a bar down the side
+[layout]
+format = 1
+[scrollbar]
+direction = horizontal
+right = 3
+=== a-scrollbar-down-has-no-x @list | refused | [scrollbar]: x, y, length and thumb are for a bar across
+[layout]
+format = 1
+[scrollbar]
+x = 20
+=== a-scrollbar-direction-diagonal @list | refused | [scrollbar] direction = diagonal: vertical or horizontal
+[layout]
+format = 1
+[scrollbar]
+direction = diagonal
 === a-scrollbar-is-a-lists | refused | [scrollbar]: not a kind of element
 [layout]
 format = 1
@@ -2741,7 +3025,101 @@ selected_color = text
 [selection]
 style = underline
 bg = signal
-=== selection-style-unknown@list | refused | [selection] style = frame: theme, pill, bar, outline, underline
+=== list-artist-color@list | ok
+[layout]
+format = 1
+[list]
+value_color = text_muted
+artist_color = signal
+=== list-artist-color-faint@list | warn | [list] artist_color on the list's background
+[layout]
+format = 1
+[list]
+artist_color = #202020
+=== list-artist-color-has-no-states@list | refused | a row's state can change color, value_color, icon_color and mark_color
+[layout]
+format = 1
+[list]
+artist_color.current = signal
+=== between-one-below-it @nowplaying | refused | [text a] between: two texts that have a place of their own (y or bottom), not between or below others
+[layout]
+format = 1
+[text a]
+x = 10
+between = b, c
+h = 20
+text = {title}
+[text b]
+x = 10
+below = a
+text = {artist}
+[text c]
+x = 10
+y = 150
+text = {album}
+=== meter-between-its-edges @nowplaying | ok
+[layout]
+format = 1
+[meter m]
+x = 10
+right = 10
+y = 10
+h = 40
+=== meter-between-its-edges-too-narrow @nowplaying | refused | [meter m]: 32 bars 2 px apart need 94 px across; it is 90
+[layout]
+format = 1
+[meter m]
+x = 115
+right = 115
+y = 10
+h = 40
+bars = 32
+=== selection-lines@list | ok
+[layout]
+format = 1
+[list]
+rows = 5
+selected_color = select_bg
+[selection]
+style = lines
+bg = select_bg
+line = 2
+=== selection-bold-indent-none@list | ok
+[layout]
+format = 1
+[list]
+rows = 5
+selected_color = signal
+[selection]
+style = none
+bold = yes
+indent = 12
+=== selection-size@list | ok
+[layout]
+format = 1
+[list]
+rows = 5
+[selection]
+size = 24
+bold = yes
+=== selection-size-in-low-rows@list | warn | [selection] size is 40 px, in rows of
+[layout]
+format = 1
+[list]
+rows = 8
+[selection]
+size = 40
+=== selection-indent-too-far@list | refused | [selection] indent = 60: a whole number from 0 to 40
+[layout]
+format = 1
+[selection]
+indent = 60
+=== selection-bold-maybe@list | refused | [selection] bold = maybe: yes or no
+[layout]
+format = 1
+[selection]
+bold = maybe
+=== selection-style-unknown@list | refused | [selection] style = frame: theme, pill, bar, outline, underline, lines, none
 [layout]
 format = 1
 [list]
@@ -2878,3 +3256,1132 @@ format = 1
 tiles = 2
 rows = 2
 tile_line_space = -9
+=== gradients-a-box-a-chip-a-bar-the-screen | ok
+[layout]
+format = 1
+[screen]
+bg = bg
+bg_to = #000000
+[box panel]
+x = 0
+y = 0
+w = 320
+h = 40
+bg = surface
+bg_to = bg
+gradient = horizontal
+[text chip]
+x = 10
+y = 60
+text = {format}
+bg = #000000
+bg_to = surface
+[progress bar]
+x = 10
+y = 100
+w = 300
+h = 6
+bg = surface
+bg_to = #000000
+color = signal
+color_to = #22A0D4
+gradient = horizontal
+=== gradient-a-bars-done-part-alone | ok
+[layout]
+format = 1
+[progress bar]
+x = 10
+y = 100
+w = 300
+h = 6
+color_to = #22A0D4
+=== bg-to-without-bg | refused | line 3: [box panel]: bg_to is where its bg runs to: give it bg too
+[layout]
+format = 1
+[box panel]
+x = 0
+y = 0
+w = 320
+h = 40
+border = 1
+bg_to = surface
+=== bg-to-on-a-bar-without-its-bg | refused | [progress bar]: bg_to is where its bg runs to: give it bg too
+[layout]
+format = 1
+[progress bar]
+x = 10
+y = 100
+w = 300
+h = 6
+bg_to = #000000
+=== gradient-alone | refused | [text chip]: gradient is for a fill that runs from one colour to another (bg_to)
+[layout]
+format = 1
+[text chip]
+x = 10
+y = 60
+text = {format}
+bg = surface
+gradient = horizontal
+=== gradient-a-word | refused | [box panel] gradient = diagonal: vertical, horizontal
+[layout]
+format = 1
+[box panel]
+x = 0
+y = 0
+w = 320
+h = 40
+bg = surface
+bg_to = bg
+gradient = diagonal
+=== gradient-not-a-covers | refused | [cover art]: the cover has no bg_to (it has:
+[layout]
+format = 1
+[cover art]
+x = 0
+y = 0
+bg_to = bg
+=== a-bar-in-characters-has-no-gradient | refused | [progress bar]: a bar in characters is in its two colours: color_to, bg_to and gradient are a drawn bar's
+[layout]
+format = 1
+[progress bar]
+x = 10
+y = 100
+w = 300
+style = text
+color_to = #22A0D4
+=== screen-bg-to-without-bg | refused | line 4: [screen] bg_to is where its bg runs to: give it bg too
+[layout]
+format = 1
+[screen]
+bg_to = #000000
+=== header-bg-none-and-bg-to @header | refused | line 5: [screen] bg_to is where its bg runs to: give it bg too
+[layout]
+format = 1
+[screen]
+bg = none
+bg_to = #000000
+=== screen-gradient-alone @header | refused | line 5: [screen] gradient is for a bg that runs to bg_to
+[layout]
+format = 1
+[screen]
+bg = surface
+gradient = horizontal
+=== a-lists-screen-and-selection-run @list | ok
+[layout]
+format = 1
+[screen]
+bg = bg
+bg_to = #000000
+gradient = vertical
+[selection]
+style = pill
+bg = select_bg
+bg_to = #7FF2C4
+gradient = horizontal
+=== a-selection-that-is-a-line-has-no-fill @list | refused | line 6: [selection] bg_to: style = outline has no fill (a gradient is for theme, pill and bar)
+[layout]
+format = 1
+[selection]
+style = outline
+bg = select_bg
+bg_to = #7FF2C4
+=== selection-bg-to-without-bg @list | refused | [selection] bg_to is where its bg runs to: give it bg too
+[layout]
+format = 1
+[selection]
+bg_to = #7FF2C4
+=== selection-gradient-alone @home | refused | [selection] gradient is for a bg that runs to bg_to
+[layout]
+format = 1
+[selection]
+gradient = horizontal
+=== a-chip-measured-at-its-worse-end | warn | [text chip] text on what is behind it: 1.
+[layout]
+format = 1
+[text chip]
+x = 10
+y = 60
+text = {format}
+bg = #000000
+bg_to = #EEF5F2
+=== the-screen-measured-at-its-worse-end | warn | [text title] text on what is behind it: 1.
+[layout]
+format = 1
+[screen]
+bg = bg
+bg_to = #FFFFFF
+[text title]
+x = 10
+y = 60
+text = {title}
+=== a-lists-words-on-its-worse-end @list | warn | [list] color on the list's background: 1.
+[layout]
+format = 1
+[screen]
+bg = bg
+bg_to = #FFFFFF
+=== the-selected-words-on-the-selections-worse-end @list | warn | [list] selected_color on the selection: 1.
+[layout]
+format = 1
+[selection]
+bg = select_bg
+bg_to = #04251A
+=== a-bar-of-pictures-takes-their-size | ok
+[layout]
+format = 1
+[progress p]
+x = 20
+y = 180
+image = bar-done.png
+bg_image = bar-track.png
+=== a-bar-of-pictures-that-fills-up | ok
+[layout]
+format = 1
+[progress p]
+x = 300
+y = 40
+image = tube-full.png
+direction = up
+knob = bubble.png
+=== segments-that-fill-down | ok
+[layout]
+format = 1
+[progress p]
+x = 300
+y = 40
+w = 10
+h = 120
+style = segments
+segments = 12
+direction = down
+=== a-bar-that-fills-leftwards | ok
+[layout]
+format = 1
+[progress p]
+right = 20
+y = 180
+w = 200
+h = 6
+direction = left
+color = signal
+color_to = info
+gradient = horizontal
+=== a-bar-of-only-a-track-picture | ok
+[layout]
+format = 1
+[progress p]
+x = 20
+y = 180
+bg_image = groove.png
+color = signal
+=== a-bar-in-colours-still-needs-its-size | refused | line 3: [progress p]: a progress bar needs its size (w and h)
+[layout]
+format = 1
+[progress p]
+x = 20
+y = 180
+color = signal
+=== segments-of-pictures | refused | line 3: [progress p]: a bar of pictures (image, bg_image) is cut where it has got to: style = segments has none
+[layout]
+format = 1
+[progress p]
+x = 20
+y = 180
+image = a.png
+style = segments
+=== characters-of-pictures | refused | style = text has none
+[layout]
+format = 1
+[progress p]
+x = 20
+y = 180
+w = 100
+image = a.png
+style = text
+=== characters-fill-rightwards-only | refused | line 3: [progress p]: a bar in characters fills towards the right (direction = right)
+[layout]
+format = 1
+[progress p]
+x = 20
+y = 180
+w = 100
+style = text
+direction = left
+=== color-to-with-a-done-picture | refused | line 3: [progress p]: color_to is for a part done in colours: image draws it
+[layout]
+format = 1
+[progress p]
+x = 20
+y = 180
+image = a.png
+color_to = signal
+=== bg-to-with-a-track-picture | refused | line 3: [progress p]: bg_to is for a track in colours: bg_image draws it
+[layout]
+format = 1
+[progress p]
+x = 20
+y = 180
+bg_image = a.png
+bg = surface
+bg_to = signal
+=== a-direction-that-isnt-one | refused | line 8: [progress p] direction = sideways
+[layout]
+format = 1
+[progress p]
+x = 20
+y = 180
+w = 100
+h = 6
+direction = sideways
+=== a-bar-picture-not-a-png | refused | line 6: [progress p] image = bar.jpg: a PNG picture (.png)
+[layout]
+format = 1
+[progress p]
+x = 20
+y = 180
+image = bar.jpg
+=== a-box-has-no-image | refused | image
+[layout]
+format = 1
+[box b]
+x = 20
+y = 180
+w = 10
+h = 10
+bg = signal
+image = a.png
+=== the-musics-level-on-now-playing | ok
+[layout]
+format = 1
+[progress vu]
+x = 20
+y = 180
+w = 280
+h = 6
+source = level
+[dial left]
+x = 40
+y = 40
+size = 60
+source = level_left
+[image right]
+x = 200
+y = 40
+file = needle.png
+frames = 8
+source = level_right
+=== a-level-bar-holds-its-peak | ok
+[layout]
+format = 1
+[progress left]
+x = 60
+y = 160
+w = 216
+h = 5
+style = segments
+segments = 24
+source = level_left
+peak = yes
+peak_color = #FFFFFF
+[progress right]
+x = 60
+y = 176
+w = 216
+h = 6
+style = bar
+source = level_right
+peak = yes
+[progress up]
+x = 300
+y = 40
+w = 8
+h = 100
+direction = up
+source = level
+peak = yes
+=== a-peak-on-the-songs-bar | refused | line 3: [progress bar]: peak is for a bar of the music's level (source = level, level_left or level_right)
+[layout]
+format = 1
+[progress bar]
+x = 20
+y = 180
+w = 280
+h = 6
+peak = yes
+=== a-peak-on-a-bar-in-characters | refused | line 3: [progress vu]: peak is for a drawn bar: a bar in characters has none
+[layout]
+format = 1
+[progress vu]
+x = 20
+y = 180
+w = 280
+style = text
+source = level
+peak = yes
+=== a-peak-on-a-bar-of-pictures | refused | line 3: [progress vu]: peak is for a bar in colours: a bar of pictures has none
+[layout]
+format = 1
+[progress vu]
+x = 20
+y = 180
+source = level
+image = a.png
+peak = yes
+=== the-level-in-the-header @header | refused | line 3: [progress vu]: source = level is Now Playing's alone (the music's level is measured there)
+[layout]
+format = 1
+[progress vu]
+x = 20
+y = 4
+w = 80
+h = 6
+source = level
+=== the-level-in-the-footer @footer | refused | source = level_left is Now Playing's alone
+[layout]
+format = 1
+[screen]
+height = 20
+[dial vu]
+x = 20
+y = 2
+size = 16
+source = level_left
+=== a-strip-following-the-level-in-a-list @list | refused | line 3: [image lamp]: source = level_right is Now Playing's alone (the music's level is measured there)
+[layout]
+format = 1
+[image lamp]
+x = 2
+y = 2
+file = lamp.png
+frames = 4
+source = level_right
+=== a-backdrop-of-the-whole-screen | ok
+[layout]
+format = 1
+[backdrop blur]
+[text title]
+x = 10
+y = 180
+w = 300
+color = #000000
+text = {title}
+=== a-backdrop-in-a-box-with-all-it-has | ok
+[layout]
+format = 1
+[cover art]
+x = 92
+y = 20
+[backdrop glow]
+x = 20
+y = 10
+w = 280
+h = 160
+blur = 10
+dim = 0
+bg = surface
+radius = 12
+when = playing
+opacity = 80
+=== a-backdrop-down-to-its-bottom | ok
+[layout]
+format = 1
+[backdrop top]
+bottom = 60
+=== two-backdrops | refused | line 5: [backdrop b]: a layout has one backdrop ([backdrop a] is it)
+[layout]
+format = 1
+[backdrop a]
+blur = 3
+[backdrop b]
+dim = 50
+=== a-backdrop-in-the-header @header | refused | line 3: [backdrop b]: a backdrop is Now Playing's
+[layout]
+format = 1
+[backdrop b]
+=== a-backdrop-in-a-list @list | refused | line 3: [backdrop b]: a list's layout has boxes and pictures
+[layout]
+format = 1
+[backdrop b]
+=== a-backdrop-blurred-too-much | refused | line 4: [backdrop b] blur = 11: a whole number from 1 to 10
+[layout]
+format = 1
+[backdrop b]
+blur = 11
+=== a-backdrop-dimmed-too-much | refused | line 4: [backdrop b] dim = 95: a whole number from 0 to 90
+[layout]
+format = 1
+[backdrop b]
+dim = 95
+=== a-box-is-not-blurred | refused | line 8: [box b]: a box has no blur (it has:
+[layout]
+format = 1
+[box b]
+x = 0
+y = 0
+w = 10
+h = 10
+blur = 3
+bg = text
+=== a-backdrop-has-no-color | refused | line 4: [backdrop b]: a backdrop has no color (it has: x, y, w, h, right, bottom, when, opacity, bg, radius, blur, dim)
+[layout]
+format = 1
+[backdrop b]
+color = text
+=== a-line-of-the-lyrics | ok
+[layout]
+format = 1
+[text sung]
+x = 10
+y = 150
+w = 300
+text = {lyric}
+align = center
+when = lyric
+[text coming]
+x = 10
+y = 176
+w = 300
+text = {lyric_next}
+color = text_muted
+align = center
+[text title]
+x = 10
+y = 150
+w = 300
+text = {title}
+when = !lyric
+=== a-line-of-the-lyrics-in-the-header @header | ok
+[layout]
+format = 1
+[text l]
+x = 6
+y = 4
+w = 200
+text = {lyric}
+=== the-lyrics-state-in-a-list @list | refused | line 9: the state "lyric" isn't known on this screen (a list)
+[layout]
+format = 1
+[box b]
+x = 0
+y = 0
+w = 10
+h = 10
+bg = text
+when = lyric
+=== lyrics-is-not-a-call | refused | line 6: {lyrics} is not a call
+[layout]
+format = 1
+[text t]
+x = 0
+y = 0
+text = {lyrics}
+=== icon-images-on-home@home | ok
+[layout]
+format = 1
+[icon_images]
+tint = yes
+now_playing = icons/now.png
+albums = icons/disc.png
+shuffle_albums = icons/two-discs.png
+moving = icons/arrows.png
+=== icon-images-on-a-tiled-home@home | ok
+[layout]
+format = 1
+[list]
+tiles = 3
+[icon_images]
+settings = gear.png
+=== icon-images-in-every-list@settings | ok
+[layout]
+format = 1
+[icon_images]
+search = lens.png
+=== icon-images-a-name-not-an-icon@list | warn | [icon_images] vinyl: not an icon (the icons: now_playing, shuffle, search,
+[layout]
+format = 1
+[icon_images]
+vinyl = vinyl.png
+albums = disc.png
+=== icon-images-many-names-not-icons@stations | warn | [icon_images]: 2 more names that aren't icons
+[layout]
+format = 1
+[icon_images]
+a = a.png
+b = b.png
+c = c.png
+d = d.png
+e = e.png
+f = f.png
+=== icon-images-not-a-png@home | refused | line 4: [icon_images] albums = disc.jpg: a PNG picture (.png)
+[layout]
+format = 1
+[icon_images]
+albums = disc.jpg
+=== icon-images-outside-the-folder@artists | refused | line 4: [icon_images] folders = ../folder.png: a file inside the theme's folder
+[layout]
+format = 1
+[icon_images]
+folders = ../folder.png
+=== icon-images-tint-yes-or-no@home | refused | line 4: [icon_images] tint = maybe: yes or no
+[layout]
+format = 1
+[icon_images]
+tint = maybe
+=== icon-images-are-a-list-s@nowplaying | refused | line 3: [icon_images]: not a kind of element
+[layout]
+format = 1
+[icon_images]
+albums = disc.png
+=== pane-ipod-classic@home | ok
+[layout]
+format = 1
+[list]
+rows = 6
+margin_left = 4
+margin_right = 152
+[pane]
+x = 172
+y = 8
+w = 144
+h = 196
+show = playing
+size = 120
+radius = 6
+bg = surface
+border = 1
+border_color = text_muted
+name = yes
+font = 16
+color = text
+=== pane-the-selected-item-s-icon@home | ok
+[layout]
+format = 1
+[list]
+margin_left = 120
+[pane]
+x = 0
+y = 0
+w = 116
+h = 212
+show = selected
+=== pane-alone-on-home@list | refused | line 3: [pane]: Home's alone (home.layout)
+[layout]
+format = 1
+[pane]
+x = 0
+=== pane-placed@home | refused | line 5: [pane]: its place in Home's 320 x 212 (x, y, w and h, in px)
+[layout]
+format = 1
+[list]
+margin_right = 150
+[pane]
+x = 170
+y = 0
+w = 150
+=== pane-not-with-tiles@home | refused | line 5: [pane]: beside Home's rows, not its tiles
+[layout]
+format = 1
+[list]
+tiles = 3
+[pane]
+x = 0
+y = 0
+w = 100
+h = 100
+=== pane-too-small@home | refused | line 5: [pane] w = 40 and h = 100 (border = 2) hold a picture of 28 px: at least 34
+[layout]
+format = 1
+[list]
+margin_left = 50
+[pane]
+x = 0
+y = 0
+w = 40
+h = 100
+border = 2
+=== pane-shows-playing-or-selected@home | refused | line 10: [pane] show = cover: playing or selected
+[layout]
+format = 1
+[list]
+margin_right = 150
+[pane]
+x = 170
+y = 0
+w = 150
+h = 150
+show = cover
+=== pane-size-from-34@home | refused | line 10: [pane] size = 20: a whole number from 34 to 200
+[layout]
+format = 1
+[list]
+margin_right = 150
+[pane]
+x = 170
+y = 0
+w = 150
+h = 150
+size = 20
+=== pane-has-no-key@home | refused | line 10: [pane] has no cover (it has: x, y, w, h, show, size, radius, bg, border, border_color, name, font, color)
+[layout]
+format = 1
+[list]
+margin_right = 150
+[pane]
+x = 170
+y = 0
+w = 150
+h = 150
+cover = 120
+=== pane-over-the-rows@home | warn | [pane] is over the rows (from 6 to 314 px across): give it margin_left or margin_right
+[layout]
+format = 1
+[pane]
+x = 170
+y = 0
+w = 150
+h = 150
+=== pane-outside-home@home | warn | [pane] reaches outside Home's 320 x 212
+[layout]
+format = 1
+[list]
+margin_right = 150
+[pane]
+x = 170
+y = 100
+w = 150
+h = 150
+=== pane-size-larger-than-it-holds@home | warn | [pane] size = 160: it holds a picture of 142 px (drawn so)
+[layout]
+format = 1
+[list]
+margin_right = 150
+[pane]
+x = 170
+y = 0
+w = 150
+h = 150
+size = 160
+=== pane-into-the-footer-s-room@home | warn | [pane] reaches into [list] bottom's room (the footer's lines)
+[layout]
+format = 1
+[list]
+margin_right = 150
+bottom = 40
+[pane]
+x = 170
+y = 0
+w = 150
+h = 212
+=== pane-name-small@home | warn | [pane] font is 10 px, under 15 px
+[layout]
+format = 1
+[list]
+margin_right = 150
+[pane]
+x = 170
+y = 0
+w = 150
+h = 150
+name = yes
+font = 10
+=== pane-name-faint@home | warn | [pane] color on its bg: 1.0 < 4.5
+[layout]
+format = 1
+[list]
+margin_right = 150
+[pane]
+x = 170
+y = 0
+w = 150
+h = 150
+bg = surface
+name = yes
+color = surface
+=== rows-narrow-to-read@songs | warn | [list] margin_left and margin_right leave 80 px between them (100 at least, to read the rows)
+[layout]
+format = 1
+[list]
+margin_left = 200
+margin_right = 40
+=== rows-too-narrow@artists | refused | [list] margin_left = 240 and margin_right = 50 leave 30 px between them: at least 40
+[layout]
+format = 1
+[list]
+margin_left = 240
+margin_right = 50
+=== albums-grid-four-across@albums | ok
+[layout]
+format = 1
+[list]
+tiles = 4
+rows = 4
+tile_top = 2
+tile_pad = 2
+tile_wrap = yes
+tile_line_space = -2
+=== albums-grid-covers-alone@albums | ok
+[layout]
+format = 1
+[list]
+tiles = 3
+rows = 2
+tile_name = no
+=== albums-grid-five-across@albums | refused | line 4: [list] tiles = 5: 2, 3 or 4 (covers across), or 0 (rows)
+[layout]
+format = 1
+[list]
+tiles = 5
+=== four-tiles-across-on-home@home | refused | line 4: [list] tiles = 4: 2 or 3 (tiles across), or 0 (rows)
+[layout]
+format = 1
+[list]
+tiles = 4
+=== tile-name-is-the-albums@home | refused | line 5: [list] tile_name: the albums' grid alone (albums.layout, with tiles)
+[layout]
+format = 1
+[list]
+tiles = 2
+tile_name = no
+=== tile-name-yes-or-no@albums | refused | line 5: [list] tile_name = maybe: yes or no
+[layout]
+format = 1
+[list]
+tiles = 2
+tile_name = maybe
+=== tile-icon-not-the-albums@albums | refused | line 5: [list] tile_icon: Home's tiles alone (home.layout, with tiles): the albums' covers are as large as their tiles hold
+[layout]
+format = 1
+[list]
+tiles = 2
+tile_icon = 40
+=== tile-top-not-the-songs@songs | refused | line 4: [list] tile_top: Home's tiles alone (home.layout, with tiles)
+[layout]
+format = 1
+[list]
+tile_top = 4
+=== albums-grid-five-rows@albums | refused | line 4: [list] rows = 5 with tiles: a whole number from 2 to 4
+[layout]
+format = 1
+[list]
+rows = 5
+tiles = 3
+=== albums-two-rows-without-tiles@albums | refused | line 4: [list] rows = 2: a whole number from 3 to 16 (2 to 4 with tiles)
+[layout]
+format = 1
+[list]
+rows = 2
+=== albums-grid-cover-said@albums | warn | [list] cover = 40: the grid's covers are as large as its tiles hold (cover is the rows')
+[layout]
+format = 1
+[list]
+tiles = 3
+cover = 40
+=== albums-grid-font-leaves-no-cover@albums | warn | [list] font is 26 px: tiles 49 px high have no room for a cover over the name (it shows alone)
+[layout]
+format = 1
+[list]
+tiles = 4
+rows = 4
+font = 26
+=== albums-grid-tiles-too-narrow@albums | refused | [list] tiles = 4 and rows = 3 leave tiles of 31 x 58 px: at least 48 x 40
+[layout]
+format = 1
+[list]
+tiles = 4
+gap = 12
+margin_left = 80
+margin_right = 80
+=== albums-a-key-it-has-not@albums | refused | line 4: [list] has no tile_size (it has: rows, gap, margin, margin_left, margin_right, top, bottom, detail, font, value_font, face, color, value_color, artist_color, icon_color, mark_color, selected_color, cover, number, icons, mark, mark_image, mark_paused, mark_edge, mark_edge_w, text_right, text_left, tiles, tile_top, tile_pad, tile_wrap, tile_line_space, tile_name)
+[layout]
+format = 1
+[list]
+tile_size = 3
+=== header-a-height-and-a-place @header | ok
+[layout]
+format = 1
+[screen]
+height = 20
+place = bottom
+[text title]
+x = 8
+y = 0
+h = 20
+valign = middle
+text = {screen}
+font = meta
+color = text
+=== header-shown-with-its-height @header | ok
+[layout]
+format = 1
+[screen]
+show = yes
+height = 40
+place = top
+[text title]
+x = 8
+y = 0
+h = 40
+valign = middle
+text = {place}
+font = head
+color = text
+=== header-height-from-16 @header | refused | line 4: [screen] height = 12: a whole number from 16 to 40
+[layout]
+format = 1
+[screen]
+height = 12
+=== header-height-to-40 @header | refused | line 4: [screen] height = 41: a whole number from 16 to 40
+[layout]
+format = 1
+[screen]
+height = 41
+=== header-place-top-or-bottom @header | refused | line 4: [screen] place = left: top or bottom
+[layout]
+format = 1
+[screen]
+place = left
+=== header-show-yes-or-no @header | refused | line 4: [screen] show = hidden: yes or no
+[layout]
+format = 1
+[screen]
+show = hidden
+=== header-none-has-no-height @header | refused | line 4: [screen] height: the header has show = no (none on any screen): leave height out
+[layout]
+format = 1
+[screen]
+height = 20
+show = no
+=== header-none-has-no-place @header | refused | line 5: [screen] place: the header has show = no (none on any screen): leave place out
+[layout]
+format = 1
+[screen]
+show = no
+place = bottom
+=== header-none @header | ok
+[layout]
+format = 1
+[screen]
+show = no
+=== header-text-outside-a-low-header @header | warn | [text t] reaches outside the screen's 320 x 16
+[layout]
+format = 1
+[screen]
+height = 16
+[text t]
+x = 0
+y = 0
+h = 28
+text = {screen}
+=== now-playing-has-no-height | refused | line 4: [screen] has no height (it has: bg, bg_to, gradient, image, header, volume)
+[layout]
+format = 1
+[screen]
+height = 20
+=== a-footer-has-no-place-key @footer | refused | line 4: [screen] has no place (it has: bg, bg_to, gradient, image, height)
+[layout]
+format = 1
+[screen]
+place = bottom
+=== a-list-has-no-show-key @list | refused | line 4: [screen] has no show (it has: bg, bg_to, gradient, image)
+[layout]
+format = 1
+[screen]
+show = no
+=== a-footer-may-say-the-place @footer | ok
+[layout]
+format = 1
+[text t]
+x = 8
+y = 4
+text = {place}
+=== now-playing-under-a-tall-header ^40 | warn | [box b] reaches outside the screen's 320 x 200
+[layout]
+format = 1
+[box b]
+x = 0
+y = 195
+w = 320
+h = 10
+bg = surface
+=== now-playing-under-the-standard-header | ok
+[layout]
+format = 1
+[box b]
+x = 0
+y = 195
+w = 320
+h = 10
+bg = surface
+=== now-playing-above-a-header-at-the-foot ^20bottom | warn | [box b] reaches outside the screen's 320 x 220
+[layout]
+format = 1
+[box b]
+x = 0
+y = 215
+w = 320
+h = 10
+bg = surface
+=== now-playing-with-no-header ^none | ok
+[layout]
+format = 1
+[box b]
+x = 0
+y = 230
+w = 320
+h = 10
+bg = surface
+=== now-playing-hiding-a-header-there-is-none-of ^none | ok
+[layout]
+format = 1
+[screen]
+header = hide
+[text b]
+right = 8
+y = 4
+text = {battery}
+=== rows-under-a-tall-header ^40 @list | refused | [list] rows = 16 and gap = 4 leave rows of 8 px: at least 9
+[layout]
+format = 1
+[list]
+rows = 16
+gap = 4
+=== rows-under-the-standard-header @list | ok
+[layout]
+format = 1
+[list]
+rows = 16
+gap = 4
+=== rows-with-no-header ^none @list | ok
+[layout]
+format = 1
+[list]
+rows = 16
+gap = 5
+=== rows-of-a-gap-5-under-the-standard-header @list | refused | [list] rows = 16 and gap = 5 leave rows of 8 px: at least 9
+[layout]
+format = 1
+[list]
+rows = 16
+gap = 5
+=== home-tiles-under-a-tall-header ^40 @home | refused | [list] tiles = 3 and rows = 4 leave tiles of 100 x 38 px: at least 48 x 40
+[layout]
+format = 1
+[list]
+tiles = 3
+rows = 4
+top = 30
+=== home-tiles-under-the-standard-header @home | ok
+[layout]
+format = 1
+[list]
+tiles = 3
+rows = 4
+top = 30
+=== pane-in-a-shorter-home ^40 @home | refused | line 9: [pane] h = 212: a whole number from 1 to 200
+[layout]
+format = 1
+[list]
+margin_left = 120
+[pane]
+x = 0
+y = 0
+w = 116
+h = 212
+show = selected
+=== pane-reaching-out-of-a-shorter-home ^40 @home | warn | [pane] reaches outside Home's 320 x 200
+[layout]
+format = 1
+[list]
+margin_left = 120
+[pane]
+x = 0
+y = 10
+w = 116
+h = 195
+show = selected
+=== pane-in-a-taller-home ^none @home | ok
+[layout]
+format = 1
+[list]
+margin_left = 120
+[pane]
+x = 0
+y = 0
+w = 116
+h = 240
+show = selected
+=== a-backdrop-not-blurred-at-0 | refused | line 4: [backdrop b] blur = 0: a whole number from 1 to 10
+[layout]
+format = 1
+[backdrop b]
+blur = 0
+=== a-backdrop-dimmed-to-90 | ok
+[layout]
+format = 1
+[backdrop b]
+dim = 90
+=== a-backdrop-dimmed-below-0 | refused | line 4: [backdrop b] dim = -1: a whole number from 0 to 90
+[layout]
+format = 1
+[backdrop b]
+dim = -1
+=== the-place-on-now-playing | refused | {place} isn't known on this screen (Now Playing)
+[layout]
+format = 1
+[text a]
+x = 4
+y = 4
+w = 200
+text = {place}
+=== pane-size-to-200@home | refused | line 10: [pane] size = 201: a whole number from 34 to 200
+[layout]
+format = 1
+[list]
+margin_right = 150
+[pane]
+x = 170
+y = 0
+w = 150
+h = 150
+size = 201
+=== pane-border-to-8@home | refused | line 10: [pane] border = 9: a whole number from 0 to 8
+[layout]
+format = 1
+[list]
+margin_right = 150
+[pane]
+x = 170
+y = 0
+w = 150
+h = 150
+border = 9
+=== albums-grid-under-a-tall-header ^40 @albums | ok
+[layout]
+format = 1
+[list]
+tiles = 3
+rows = 2
+=== albums-grid-with-no-header ^none @albums | ok
+[layout]
+format = 1
+[list]
+tiles = 4
+rows = 3
+=== albums-grid-with-gradients@albums | ok
+[layout]
+format = 1
+[screen]
+bg = surface
+bg_to = bg
+gradient = horizontal
+[list]
+tiles = 3
+[selection]
+bg = signal
+bg_to = select_bg
+=== tile-name-without-tiles@albums | ok
+[layout]
+format = 1
+[list]
+tile_name = no

@@ -36,6 +36,11 @@ int file_replace(const char *tmp, const char *path);
  * The folder must exist. (Leftovers of a cut are swept by their ".tmp".) */
 int file_write_whole(const char *path, const void *a, size_t an, const void *b, size_t bn);
 
+/* path's ".tmp" name, the one the writers here use, into out (cap bytes).
+ * -1 when it doesn't fit: cut short it was another file's name, or path's
+ * own (opened to write, path was emptied before anything was replaced). */
+int file_tmp_name(char *out, size_t cap, const char *path);
+
 /* The end of the same for a file written a line at a time: f, open on tmp, is
  * flushed, put on the card and closed, then tmp takes path's place. ok: what
  * the caller's own writing came to (0: nothing is replaced). 0; or -1 with

@@ -4,9 +4,9 @@
 #include "ui/ui_internal.h"
 
 /* ---------- two sets of rows kept ----------
- * A theme with a Home of its own (Hifi system, Nocturne, Shell, Side A and B) or a list's
+ * A theme with a Home of its own (Hifi system, Nocturne, Shell, Side B) or a list's
  * own layout has rows of another shape there: every move between Home and a list made
- * every row again (35-150 ms on the H2 in Side A, 2026-12-01). The set made last for
+ * every row again (35-150 ms on the H2 in a cassette theme, 2026-12-01). The set made last for
  * the other layout is kept, hidden (its rows' box and selection, every per-slot object
  * and value): going back to it shows it again. Two at most (~100 KB of objects); a
  * theme applied makes them afresh. */
@@ -144,9 +144,11 @@ void rows_build(void)
         S.row_mimg[j] = lv_image_create(row);
         lv_obj_remove_flag(S.row_mimg[j], LV_OBJ_FLAG_CLICKABLE);
         show(S.row_mimg[j], 0);
-        S.row_eq[j][0] = box(row, 10, ROW_Y0 + 22, 3, 6);
-        S.row_eq[j][1] = box(row, 14, ROW_Y0 + 16, 3, 12);
-        S.row_eq[j][2] = box(row, 18, ROW_Y0 + 20, 3, 8);
+        /* (the three bars on one foot, the tallest's middle the row's: centred in it; they sat
+         * 3 px low, on the text's baseline: the owner's ask) */
+        S.row_eq[j][0] = box(row, 10, ROW_Y0 + 19, 3, 6);
+        S.row_eq[j][1] = box(row, 14, ROW_Y0 + 13, 3, 12);
+        S.row_eq[j][2] = box(row, 18, ROW_Y0 + 17, 3, 8);
         S.row_icon[j] = lv_label_create(row);
         lv_label_set_text(S.row_icon[j], "");   /* not LVGL's "Text": the icon font has only icons */
         lv_obj_remove_flag(S.row_icon[j], LV_OBJ_FLAG_CLICKABLE);
@@ -192,7 +194,7 @@ void rows_build(void)
         lv_obj_set_flex_flow(S.row_wheel[j], LV_FLEX_FLOW_ROW);
         lv_obj_set_flex_align(S.row_wheel[j], LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_set_style_pad_column(S.row_wheel[j], 2, 0);
-        lv_obj_align(S.row_wheel[j], LV_ALIGN_RIGHT_MID, -8, 0);
+        lv_obj_align(S.row_wheel[j], LV_ALIGN_RIGHT_MID, -8 - g_look->list.text_right, 0);   /* ([list] text_right: clear of it too) */
         for (int w = 0; w < 3; w++) {
             S.row_ch[j][w] = lv_label_create(S.row_wheel[j]);
             lv_obj_set_style_text_align(S.row_ch[j][w], LV_TEXT_ALIGN_CENTER, 0);
@@ -216,7 +218,7 @@ void rows_build(void)
 
 /* ---------- the other set made ahead ----------
  * The first move from Home to a list (or back) in such a theme still made its
- * set: ~200 ms on the H2 (Side A), the first time after a start or a theme. Once
+ * set: ~200 ms on the H2 (a cassette theme), the first time after a start or a theme. Once
  * nothing has been pressed for ROWS_AHEAD_MS, the set for the other layout (the
  * lists' from Home, Home's from a list) is made and kept hidden: made as a move
  * there would, then the shown one shown again, all between two frames. */
@@ -293,7 +295,7 @@ static void rows_set_shown(void)
 
 #define LINE_GAP 8   /* between the title and the artist */
 
-static int line_width(int j) { return lv_obj_get_style_width(S.row_line[j], 0); }
+static int line_width(int j) { return lv_obj_get_style_width(S.row_line[j], 0) - lv_obj_get_style_pad_left(S.row_line[j], 0); }
 
 /* A list layout's "detail = below": what follows a row's name on a line of
  * its own under it, in rows high enough for both lines */
@@ -348,6 +350,52 @@ static int32_t scroll_path(const lv_anim_t *a)
     if (a->act_time >= a->duration) return a->end_value;
     int32_t v = lv_anim_path_linear(a);
     return a->start_value + (v - a->start_value) / 2 * 2;
+}
+
+/* A one-line row's title and what follows it, placed for the title's font f: on one baseline (or
+ * one under the other, "detail = below") in the row's middle, as rows_style does for the list's */
+static void line_place(int j, const lv_font_t *f)
+{
+    int lt = lv_font_get_line_height(f), la = lv_font_get_line_height(ROW_VFONT);
+    lv_obj_set_height(S.row_lt[j], lt);
+    if (two_lines()) {
+        int yt = (ROW_H - lt - la) / 2;
+        lv_obj_set_y(S.row_lt[j], yt);
+        lv_obj_set_y(S.row_la[j], yt + lt);
+    } else {
+        int yt = (ROW_H - lt) / 2, base = yt + lt - f->base_line;
+        lv_obj_set_y(S.row_lt[j], yt);
+        lv_obj_set_y(S.row_la[j], base - (la - ROW_VFONT->base_line));
+    }
+}
+
+/* [selection] bold, size and indent: the selected row's name in its own font, its words moved right
+ * (inside the room they have, so a name cut with "..." is cut sooner, not pushed past its
+ * value); the others as the list has them. Changed only where they differ. */
+void row_sel_look(int j, int sel)
+{
+    int pad = sel ? g_look->list.sel_indent : 0;
+    const lv_font_t *f = sel && g_row_bfont ? g_row_bfont : ROW_FONT;
+    int again = 0;
+    /* (a row of one name: its room laid out again too, in the font it now draws: fill_slot keeps a
+     * narrower room the name fitted, measured in the other font, and a bold name was cut in it) */
+    if (lv_obj_get_style_pad_left(S.row_lbl[j], 0) != pad) { lv_obj_set_style_pad_left(S.row_lbl[j], pad, 0); again = 1; }
+    if (lv_obj_get_style_text_font(S.row_lbl[j], 0) != f) { lv_obj_set_style_text_font(S.row_lbl[j], f, 0); again = 1; }
+    if (lv_obj_get_style_pad_left(S.row_line[j], 0) != pad) { lv_obj_set_style_pad_left(S.row_line[j], pad, 0); again = 1; }
+    if (lv_obj_get_style_text_font(S.row_lt[j], 0) != f) {
+        lv_obj_set_style_text_font(S.row_lt[j], f, 0);
+        line_place(j, f);                         /* (another size: placed again in the row) */
+        again = 1;
+    }
+    if (again && S.slot_shown[j] && S.depth > 0) {
+        /* (laid out again from the row's words: the label's own text may be cut short with "..."
+         * already, and measured so it would shrink each time) */
+        const level_t *l = &S.stack[S.depth - 1];
+        int n = list_count(l);
+        struct page_ctx c;
+        page_ctx_of(l, n, &c);
+        fill_slot(l, n, j, &c);
+    }
 }
 
 void line_scroll_cb(void *var, int32_t v)
@@ -542,6 +590,50 @@ void ui_test_rows_dump(char *out, size_t cap)
     }
 }
 
+/* The icon of the row on show that says `text`: *cp its glyph's code point and *ink whether
+ * the icon font has a drawing for it (0, 0: none shown), *pic its picture (a pixel theme's;
+ * NULL: none shown). 0: no such row (tests) */
+int ui_test_row_icon(const char *text, uint32_t *cp, int *ink, const void **pic)
+{
+    for (int j = 0; j < SLOTS; j++) {
+        if (!S.slot_shown[j] || strcmp(lbl_text(S.row_lbl[j]), text)) continue;
+        *cp = 0;
+        *ink = 0;
+        *pic = NULL;
+        if (S.row_icon[j] && strcmp(lbl_text(S.row_icon[j]), "~")) {
+            const unsigned char *u = (const unsigned char *)lv_label_get_text(S.row_icon[j]);
+            lv_font_glyph_dsc_t g;
+            *cp = u[0] < 0x80 ? u[0] : u[0] < 0xe0 ? (uint32_t)(u[0] & 0x1f) << 6 | (u[1] & 0x3f)
+                : u[0] < 0xf0 ? (uint32_t)(u[0] & 0x0f) << 12 | (uint32_t)(u[1] & 0x3f) << 6 | (u[2] & 0x3f)
+                : (uint32_t)(u[0] & 0x07) << 18 | (uint32_t)(u[1] & 0x3f) << 12 | (uint32_t)(u[2] & 0x3f) << 6 | (u[3] & 0x3f);
+            *ink = lv_font_get_glyph_dsc(lv_obj_get_style_text_font(S.row_icon[j], 0), &g, *cp, 0) && g.box_w > 0;
+        }
+        if (S.row_picon[j] && !lv_obj_has_flag(S.row_picon[j], LV_OBJ_FLAG_HIDDEN)) *pic = lv_image_get_src(S.row_picon[j]);
+        return 1;
+    }
+    return 0;
+}
+
+int ui_test_row_opa(const char *text)
+{
+    for (int j = 0; j < SLOTS; j++)
+        if (S.slot_shown[j] && !strcmp(lbl_text(S.row_lbl[j]), text)) return lv_obj_get_style_opa(S.row[j], 0);
+    return -1;
+}
+
+int ui_test_row_ink(const char *text, uint32_t *rgb)
+{
+    for (int j = 0; j < SLOTS; j++) {
+        if (!S.slot_shown[j]) continue;
+        lv_obj_t *o = !strcmp(lbl_text(S.row_lbl[j]), text) ? S.row_lbl[j] : !strcmp(lbl_text(S.row_lt[j]), text) ? S.row_lt[j] : NULL;
+        if (o) {
+            *rgb = lv_color_to_u32(lv_obj_get_style_text_color(o, 0)) & 0xffffff;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 void page_ctx_of(const level_t *l, int n, struct page_ctx *c)
 {
     memset(c, 0, sizeof *c);
@@ -562,14 +654,20 @@ void fill_slot(const level_t *l, int n, int j, const struct page_ctx *c)
     S.slot_playing[j] = 0;
     S.slot_accent[j] = visible && l->kind == L_HOME && (S.home[i] == H_UPDATE || S.home[i] == H_PACKS);
     S.slot_mark[j] = visible && l->kind == L_POD_SHOW && i < S.pod_ne && S.pod_on_card[i];
+    S.slot_opens[j] = (unsigned char)(visible && row_opens_more(l, i));
     show(S.row[j], visible);
     S.slot_shown[j] = (unsigned char)visible;
     show(S.row_mark[j], 0);
     if (!visible) return;
+    /* Home screen items: the item being moved stands out, the others dimmed */
+    lv_opa_t opa = S.moving && l->kind == L_HOME_EDIT && i != l->sel ? LV_OPA_50 : LV_OPA_COVER;
+    if (lv_obj_get_style_opa(S.row[j], 0) != opa) lv_obj_set_style_opa(S.row[j], opa, 0);
     char main[256], meta[128];
     int playing;
     long tw = g_scroll.on ? (long)clock_us() : 0;
     row_words(l, i, main, sizeof main, meta, sizeof meta, &playing, ui_text_list(l->kind));
+    size_t title_len = g_row_title_len;      /* (a song by one of several artists: its artist after the title) */
+    if (title_len >= strlen(main) || strncmp(main + title_len, " \xC2\xB7 ", 4)) title_len = 0;
     if (tw) g_scroll.words_us += (long)clock_us() - tw;
     S.slot_playing[j] = playing;
     int opens = row_opens(l, i);
@@ -662,6 +760,16 @@ void fill_slot(const level_t *l, int n, int j, const struct page_ctx *c)
             line = 1;
         }
     }
+    /* a list of songs by several artists (a playlist, the queue, favourites ...): the
+     * same, the artist after the title in the smaller size and the artist's colour */
+    if (title_len && !typing) {
+        snprintf(by, sizeof by, "%s", main + title_len + 4);
+        main[title_len] = '\0';
+        after = by;
+        keep_meta = meta[0] != '\0';
+        line = 1;
+    }
+    int is_artist = line;                      /* (an album's artist or a song's, so far: not Home's song, nor About's value) */
     /* Home: the song (station, episode) that's on after "Now playing" */
     if (l->kind == L_HOME && S.home[i] == H_NOWPLAYING && S.now.active && S.now.track.title[0]) {
         snprintf(by, sizeof by, "%s", S.now.track.title);
@@ -676,16 +784,18 @@ void fill_slot(const level_t *l, int n, int j, const struct page_ctx *c)
         if (text_w_kept(main, ROW_FONT) > ROW_W - x - (meta_w ? meta_w : 10 + tr)) line = 1;
     }
     S.line_on[j] = line;
+    S.la_artist[j] = is_artist;
     show(S.row_line[j], line);
     show(S.row_lbl[j], !line);
     show(S.row_meta[j], !line || keep_meta);
     if (line) {   /* an album: its title and artist on one line */
         int lw = ROW_W - x - (keep_meta ? meta_w : 10 + tr);
         int same = text_is(S.row_lt[j], main) && text_is(S.row_la[j], after) &&
-                   lv_obj_get_style_x(S.row_line[j], 0) == x && line_width(j) == lw;
+                   lv_obj_get_style_x(S.row_line[j], 0) == x && lv_obj_get_style_width(S.row_line[j], 0) == lw;   /* (its box's, as set
+                                             below: line_width is the room inside an indent, never lw with one) */
         if (keep_meta) set_text(S.row_meta[j], meta);
         if (!same || !lv_anim_get(S.row_line[j], line_scroll_cb)) {   /* (a scrolling one left to scroll) */
-            S.line_tw[j] = text_w_kept(main, ROW_FONT);
+            S.line_tw[j] = text_w_kept(main, lv_obj_get_style_text_font(S.row_lt[j], 0));   /* (the selected row's may be bold) */
             S.line_aw[j] = after[0] ? text_w_kept(after, ROW_VFONT) : 0;
             set_pos_width(S.row_line[j], x, 0, lw);
             set_text(S.row_lt[j], main);
@@ -702,8 +812,11 @@ void fill_slot(const level_t *l, int n, int j, const struct page_ctx *c)
      * width of its length, laid its title out three times at each turn of the
      * wheel. A text narrower than the room it has and the room it would have is
      * drawn the same in either (left-aligned, on one line), and keeps its room. */
-    int lw = ROW_W - x - (typing ? WHEEL_W + 10 : meta[0] ? meta_w : 10 + tr), had = lv_obj_get_style_width(S.row_lbl[j], 0);
-    if (had != lw && had > 0 && text_w_kept(main, ROW_FONT) < LV_MIN(had, lw)) lw = had;
+    int lw = ROW_W - x - (typing ? WHEEL_W + 10 + tr : meta[0] ? meta_w : 10 + tr), had = lv_obj_get_style_width(S.row_lbl[j], 0);
+    /* (measured as the label draws it: the selected row's may be bold, bigger or indented, [selection]) */
+    if (had != lw && had > 0 &&
+        text_w_kept(main, lv_obj_get_style_text_font(S.row_lbl[j], 0)) + lv_obj_get_style_pad_left(S.row_lbl[j], 0) < LV_MIN(had, lw))
+        lw = had;
     set_pos_width(S.row_lbl[j], x, 0, lw);
     set_text(S.row_lbl[j], main);
     set_text(S.row_meta[j], meta);

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 config BR2_PACKAGE_FATHOM_SYSTEM
 	bool "fathom-system"
 	help

@@ -36,7 +36,8 @@ LOCK=/var/run/fathom-ssh.lock
 
 say() { echo "ssh: $1" >&2; }
 alive() { [ -f $PID ] && kill -0 "$(cat $PID)" 2>/dev/null; }
-setting() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" $SETTINGS 2>/dev/null | tail -1 | tr -d '\r' | sed 's/[[:space:]]*$//'; }
+# (a value in quotes, as the player saves one that starts or ends with a space: without them)
+setting() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" $SETTINGS 2>/dev/null | tail -1 | tr -d '\r' | sed 's/[[:space:]]*$//; s/^"\(.*\)"$/\1/'; }
 
 # One call at a time (a folder as the lock: mkdir makes it or doesn't). At
 # start-up S90fathom's "boot" and the player's own "on" come close together,

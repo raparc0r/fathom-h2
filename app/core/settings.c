@@ -5,6 +5,7 @@
 #include "core/fsafe.h"
 
 #include <errno.h>
+#include <limits.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,6 +39,27 @@ static char *trim(char *s)
     size_t l = strlen(s);
     while (l && (s[l - 1] == ' ' || s[l - 1] == '\t' || s[l - 1] == '\r' || s[l - 1] == '\n')) s[--l] = '\0';
     return s;
+}
+
+/* A value that starts or ends with what a read trims (an EQ file named
+ * "My EQ .txt"), or that is itself in quotes, is written in quotes, and read
+ * back without them; every other value as it is (the file as it always was). */
+static int needs_quotes(const char *v)
+{
+    size_t l = strlen(v);
+    if (!l) return 0;
+    if (v[0] == ' ' || v[0] == '\t') return 1;
+    char e = v[l - 1];
+    if (e == ' ' || e == '\t' || e == '\r' || e == '\n') return 1;
+    return l >= 2 && v[0] == '"' && e == '"';
+}
+
+static char *unquote(char *v)
+{
+    size_t l = strlen(v);
+    if (l < 2 || v[0] != '"' || v[l - 1] != '"') return v;
+    v[l - 1] = '\0';
+    return v + 1;
 }
 
 static int find(const char *key)
@@ -109,7 +131,7 @@ static int read_file(const char *path, int merge)
         char *eq = strchr(s, '=');
         if (!eq) continue;
         *eq = '\0';
-        char *k = trim(s), *v = trim(eq + 1);
+        char *k = trim(s), *v = unquote(trim(eq + 1));
         if (!*k || (merge && find(k) >= 0)) continue;
         if (put(k, v)) got = SHORT_READ;
     }
@@ -156,13 +178,20 @@ const char *settings_get(const char *key, const char *def)
     return i >= 0 ? g_e[i].value : def;
 }
 
-int settings_get_int(const char *key, int def)
+long long settings_get_i64(const char *key, long long def)
 {
     const char *v = settings_get(key, NULL);
     if (!v || !*v) return def;
     char *end;
-    long n = strtol(v, &end, 10);
-    return *end ? def : (int)n;
+    errno = 0;
+    long long n = strtoll(v, &end, 10);
+    return *end || errno ? def : n;
+}
+
+int settings_get_int(const char *key, int def)
+{
+    long long n = settings_get_i64(key, def);
+    return n >= INT_MIN && n <= INT_MAX ? (int)n : def;
 }
 
 void settings_set(const char *key, const char *value)
@@ -193,10 +222,12 @@ int settings_replace(const char *prefix, const char *from, const char *to)
     return changed;
 }
 
-void settings_set_int(const char *key, int value)
+void settings_set_int(const char *key, int value) { settings_set_i64(key, value); }
+
+void settings_set_i64(const char *key, long long value)
 {
-    char v[16];
-    snprintf(v, sizeof v, "%d", value);
+    char v[24];
+    snprintf(v, sizeof v, "%lld", value);
     settings_set(key, v);
 }
 
@@ -205,11 +236,12 @@ int settings_save(void)
     if (!g_dirty || !g_path[0]) return 0;
     if (read_again()) return -1;
     char tmp[600];
-    snprintf(tmp, sizeof tmp, "%s.tmp", g_path);
+    if (file_tmp_name(tmp, sizeof tmp, g_path)) return -1;
     FILE *f = fopen(tmp, "we");
     if (!f) return -1;
     fprintf(f, "; Fathom settings. Edit with the player off; unknown keys are kept.\n");
-    for (int i = 0; i < g_n; i++) fprintf(f, "%s = %s\n", g_e[i].key, g_e[i].value);
+    for (int i = 0; i < g_n; i++)
+        fprintf(f, needs_quotes(g_e[i].value) ? "%s = \"%s\"\n" : "%s = %s\n", g_e[i].key, g_e[i].value);
     if (file_commit(f, 1, tmp, g_path)) return -1;
     g_dirty = 0;
     g_retry_ms = 0;

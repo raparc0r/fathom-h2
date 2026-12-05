@@ -88,7 +88,10 @@ static int xr_tag(xr_t *x, char *name, size_t cap, const char **attrs, const cha
 static void put_utf8(char *out, size_t cap, size_t *n, unsigned long c)
 {
     char b[4];
-    if (c >= 0x110000) return;
+    /* (a character reference to half a surrogate pair, &#xD800;, or past
+     * Unicode: no character, so U+FFFD; as one it was text no font or
+     * comparison could read) */
+    if (c >= 0x110000 || (c >= 0xD800 && c <= 0xDFFF)) c = 0xFFFD;
     size_t k = utf8_encode((uint32_t)c, b);
     if (*n + k < cap) { memcpy(out + *n, b, k); *n += k; }
 }

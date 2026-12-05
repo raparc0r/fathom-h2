@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Additional terms under GPLv3 section 7: see LICENSE.
+#
 # Builds tools/fuzz/fuzz against the libraries compiled with coverage hooks and
 # ASan/UBSan (macOS: Apple's clang, no libFuzzer). Usage: tools/fuzz/build.sh [BUILD_DIR]
 set -e

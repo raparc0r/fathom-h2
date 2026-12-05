@@ -111,6 +111,17 @@ static void test_timed(void)
     CHECK(parse("[offset: -250]\n[00:02.00]b\n", &l) == 0);
     CHECK(l.n == 1 && l.line[0].ms == 2250);
     lyrics_free(&l);
+    /* an offset past any song's length (a broken file's): the words come at
+     * the end of time, not at a time gone round to before the start */
+    CHECK(parse("[offset:-3000000000]\n[00:02.00]b\n[00:03.00]c\n", &l) == 0);
+    CHECK(l.n == 2 && l.line[0].ms == INT32_MAX && l.line[1].ms == INT32_MAX);
+    lyrics_free(&l);
+    CHECK(parse("[offset:-99999999999999999999]\n[00:02.00]b\n", &l) == 0);
+    CHECK(l.n == 1 && l.line[0].ms == INT32_MAX);
+    lyrics_free(&l);
+    CHECK(parse("[offset:99999999999999999999]\n[00:02.00]b\n", &l) == 0);
+    CHECK(l.n == 1 && l.line[0].ms == 0);
+    lyrics_free(&l);
 
     /* times word by word are dropped; a line with no time is sung with the one before */
     CHECK(parse("[00:01.00]<00:01.00>Word <00:01.40>by <00:01.80>word\nand its second half\n\n[00:04.00]Next\n", &l) == 0);
@@ -331,6 +342,24 @@ static const char ANSWER[] =
 static const char NO_WORDS[] =
     "{\"id\":2,\"trackName\":\"A song\",\"artistName\":\"Somebody\",\"duration\":180,\"instrumental\":true,"
     "\"plainLyrics\":null,\"syncedLyrics\":null}";
+/* LRCLIB's search: other recordings; the one timed for a length within three seconds, nearest */
+static const char SEARCH[] =
+    "[{\"id\":3,\"trackName\":\"A song\",\"artistName\":\"Somebody\",\"duration\":150,\"plainLyrics\":\"Far\",\"syncedLyrics\":\"[00:01.00] Far\"},"
+    "{\"id\":4,\"trackName\":\"A Song - Remastered 2003\",\"artistName\":\"SOMEBODY\",\"duration\":202,\"plainLyrics\":\"Near\",\"syncedLyrics\":\"[00:01.00] Near\"},"
+    "{\"id\":5,\"trackName\":\"A song\",\"artistName\":\"Somebody\",\"duration\":200,\"plainLyrics\":\"Plain\",\"syncedLyrics\":null},"
+    "{\"id\":6,\"trackName\":\"A song (Live)\",\"artistName\":\"Somebody & Co\",\"duration\":199.4,\"plainLyrics\":\"Nearest\",\"syncedLyrics\":\"[00:01.00] Nearest\"},"
+    "{\"id\":7,\"trackName\":\"A song\",\"artistName\":\"Somebody\",\"duration\":201,\"plainLyrics\":\"x\",\"syncedLyrics\":\"no times in it\"},"
+    /* (other songs a search for its words gives: another title, another artist, none said) */
+    "{\"id\":8,\"trackName\":\"A song for you\",\"artistName\":\"Somebody\",\"duration\":200,\"syncedLyrics\":\"[00:01.00] Another title\"},"
+    "{\"id\":9,\"trackName\":\"A song\",\"artistName\":\"Somebody Else\",\"duration\":200,\"syncedLyrics\":\"[00:01.00] Another artist\"},"
+    "{\"id\":10,\"trackName\":\"A song\",\"duration\":200,\"syncedLyrics\":\"[00:01.00] No artist\"},"
+    "{\"id\":11,\"trackName\":\"Song\",\"artistName\":\"Somebody\",\"duration\":200,\"syncedLyrics\":\"[00:01.00] A word less\"},"
+    "{\"id\":12,\"trackName\":\"A song\",\"artistName\":\"Some\",\"duration\":200,\"syncedLyrics\":\"[00:01.00] Part of a word\"},"
+    "{\"id\":14,\"trackName\":\"A song\",\"artistName\":\"Somebody feat. Other\",\"duration\":195,\"syncedLyrics\":\"[00:01.00] Joined\"},"
+    "{\"id\":15,\"trackName\":\"Don\xe2\x80\x99t stop\",\"artistName\":\"Somebody\",\"duration\":300,\"syncedLyrics\":\"[00:01.00] Apostrophe\"}]";
+/* (a length LRCLIB gives in tenths: rounded, 203.6 is 204: four seconds from 200) */
+static const char SEARCH_ROUND[] =
+    "[{\"id\":13,\"trackName\":\"A song\",\"artistName\":\"Somebody\",\"duration\":203.6,\"syncedLyrics\":\"[00:01.00] Four off\"}]";
 static const char MISSING[] = "{\"message\":\"Failed to find specified track\",\"name\":\"TrackNotFound\",\"statusCode\":404}";
 
 static void test_answers(void)
@@ -375,15 +404,80 @@ static void test_answers(void)
     free(text);
     CHECK(lf_parse(ANSWER, 60, 180, &text, &len) == -1 || !text);      /* (cut short) */
     free(text);
+
+    /* the search: every recording by artist and title; the nearest timed one within three seconds */
+    snprintf(s.album, sizeof s.album, "An album");
+    lf_search_url(&s, url, sizeof url);
+    CHECK_STR(url, "https://lrclib.net/api/search?artist_name=Somebody+%26+Co&track_name=A+song+%28live%29%3F");
+    s.duration_s = 200;
+    CHECK(lf_pick_timed(SEARCH, sizeof SEARCH - 1, &s, &text, &len) == 1);
+    if (text) CHECK_STR(text, "[00:01.00] Nearest");
+    free(text);
+    s.duration_s = 202;                            /* (its title less " - Remastered 2003", its artist in capitals) */
+    CHECK(lf_pick_timed(SEARCH, sizeof SEARCH - 1, &s, &text, &len) == 1);
+    if (text) CHECK_STR(text, "[00:01.00] Near");
+    free(text);
+    s.duration_s = 151;
+    CHECK(lf_pick_timed(SEARCH, sizeof SEARCH - 1, &s, &text, &len) == 1);
+    if (text) CHECK_STR(text, "[00:01.00] Far");
+    free(text);
+    s.duration_s = 170;
+    CHECK(lf_pick_timed(SEARCH, sizeof SEARCH - 1, &s, &text, &len) == 0 && !text);   /* (none near enough) */
+    s.duration_s = 0;
+    CHECK(lf_pick_timed(SEARCH, sizeof SEARCH - 1, &s, &text, &len) == 0 && !text);   /* (our length not known) */
+    s.duration_s = 200;
+    CHECK(lf_pick_timed("[]", 2, &s, &text, &len) == 0 && !text);
+    CHECK(lf_pick_timed(ANSWER, sizeof ANSWER - 1, &s, &text, &len) == -1 && !text);  /* (not a list) */
+    CHECK(lf_pick_timed(SEARCH, 100, &s, &text, &len) <= 0 && !text);                 /* (cut short) */
+    CHECK(lf_pick_timed(SEARCH_ROUND, sizeof SEARCH_ROUND - 1, &s, &text, &len) == 0 && !text);
+    s.duration_s = 201;
+    CHECK(lf_pick_timed(SEARCH_ROUND, sizeof SEARCH_ROUND - 1, &s, &text, &len) == 1);
+    free(text);
+    /* only the other songs there: none taken, whatever their lengths */
+    lf_song_t other = s;
+    snprintf(other.title, sizeof other.title, "Another");
+    other.duration_s = 200;
+    CHECK(lf_pick_timed(SEARCH, sizeof SEARCH - 1, &other, &text, &len) == 0 && !text);
+    s.duration_s = 196;                            /* ("Somebody feat. Other": ours, with another joined) */
+    CHECK(lf_pick_timed(SEARCH, sizeof SEARCH - 1, &s, &text, &len) == 1);
+    if (text) CHECK_STR(text, "[00:01.00] Joined");
+    free(text);
+    other = s;
+    snprintf(other.artist, sizeof other.artist, "Somebody, Else & Co");
+    other.duration_s = 196;
+    CHECK(lf_pick_timed(SEARCH, sizeof SEARCH - 1, &other, &text, &len) == 1);   /* (theirs, ours less what's joined) */
+    free(text);
+    other = s;
+    snprintf(other.title, sizeof other.title, "Dont Stop!");
+    other.duration_s = 300;
+    CHECK(lf_pick_timed(SEARCH, sizeof SEARCH - 1, &other, &text, &len) == 1);   /* (Don’t, Dont: one word) */
+    free(text);
+    snprintf(other.title, sizeof other.title, "Don't stop");
+    CHECK(lf_pick_timed(SEARCH, sizeof SEARCH - 1, &other, &text, &len) == 1);
+    free(text);
+    other = s;
+    other.artist[0] = '\0';
+    CHECK(lf_pick_timed(SEARCH, sizeof SEARCH - 1, &other, &text, &len) == 0 && !text);   /* (no artist of ours: none) */
 }
 
 static int g_asked, g_with_album, g_without, g_hold;
 static const char *g_first, *g_second;       /* the answers with the album, and without (NULL: "not there") */
+static const char *g_search;                 /* the search's answer (NULL: "not there") */
+static int g_searched, g_hold_search;
 static long g_fail;                          /* what the fetch returns instead, if not 0 */
 
 static long fake_fetch(const char *url, char *buf, size_t cap, const volatile int *abort)
 {
     g_asked++;
+    if (strstr(url, "/api/search?")) {
+        g_searched++;
+        while (g_hold_search && !*abort) t_sleep_ms(5);
+        if (*abort) return -1;
+        if (g_fail) return g_fail;
+        if (!g_search) return -3;
+        snprintf(buf, cap, "%s", g_search);
+        return (long)strlen(buf);
+    }
     int with = strstr(url, "&album_name=") != NULL;
     if (with) g_with_album++;
     else g_without++;
@@ -405,13 +499,14 @@ static int settled(int64_t *track, int *online, int *tried)
 
 static void test_worker(const char *dir)
 {
-    char store[700], path[1100], none[1100];
+    char store[700], path[1100], none[1100], plain[1100];
     snprintf(store, sizeof store, "%s/found", dir);
     lf_song_t s = {.track = 7, .artist = "Somebody", .title = "A song", .album = "An album", .duration_s = 180};
     snprintf(s.path, sizeof s.path, "%s/no such file.flac", dir);
     lyrics_song_t ls = {s.path, s.artist, s.title, s.album};
     lyrics_store_path(store, &ls, "lrc", path, sizeof path);
     lyrics_store_path(store, &ls, "none", none, sizeof none);
+    lyrics_store_path(store, &ls, "plain", plain, sizeof plain);
     lyrics_t l;
     int64_t track = 0;
     int online = -1, tried = -1, from = 0;
@@ -444,6 +539,115 @@ static void test_worker(const char *dir)
     CHECK(lf_take(&l, &from) == 0 && from == LYRICS_FROM_STORE);
     lyrics_free(&l);
     remove(path);
+
+    /* its words alone for our length (timed for another cut): another recording's timed ones,
+     * kept; none of ours: the words alone, kept; timed for ours at once: no search */
+    g_first = ANSWER;
+    g_search = SEARCH;
+    g_searched = 0;
+    s.duration_s = 200;
+    CHECK(lf_ask(&s, 1) == 0);
+    CHECK(settled(NULL, NULL, NULL) == LF_FOUND && g_searched == 1);
+    CHECK(lf_take(&l, &from) == 0 && l.synced && l.n == 1);
+    if (l.n == 1) CHECK_STR(lyrics_line(&l, 0), "Nearest");
+    lyrics_free(&l);
+    CHECK(t_file_size(path) == (long)strlen("[00:01.00] Nearest"));
+    remove(path);
+    s.duration_s = 170;
+    CHECK(lf_ask(&s, 1) == 0);
+    CHECK(settled(NULL, NULL, NULL) == LF_FOUND && g_searched == 2);
+    CHECK(lf_take(&l, &from) == 0 && !l.synced && l.n == 2);
+    lyrics_free(&l);
+    CHECK(t_file_size(path) == (long)strlen("Plain first\nPlain second"));
+    CHECK(t_file_size(plain) == 1);                /* (none timed then: noted) */
+    remove(path);
+    remove(plain);
+    g_search = NULL;                               /* (the search not there: the words alone) */
+    CHECK(lf_ask(&s, 1) == 0);
+    CHECK(settled(NULL, NULL, NULL) == LF_FOUND && g_searched == 3);
+    CHECK(lf_take(&l, &from) == 0 && !l.synced);
+    lyrics_free(&l);
+    remove(path);
+    remove(plain);
+    s.duration_s = 180;
+    CHECK(lf_ask(&s, 1) == 0);
+    CHECK(settled(NULL, NULL, NULL) == LF_FOUND && g_searched == 3);
+    CHECK(lf_take(&l, &from) == 0 && l.synced);
+    lyrics_free(&l);
+    remove(path);
+
+    /* words alone kept before (found online, searched for nothing timed then, or
+     * before there was a search): shown at once; with a network, the search asked
+     * in the background; timed ones found are kept and come after the words */
+    static const char WORDS[] = "Plain first\nPlain second";
+    CHECK(lyrics_store_save(store, &ls, WORDS, sizeof WORDS - 1) == 0);
+    g_search = SEARCH;
+    g_searched = g_asked = 0;
+    s.duration_s = 200;
+    CHECK(lf_ask(&s, 0) == 0);                     /* (no network: no search) */
+    CHECK(settled(NULL, NULL, NULL) == LF_FOUND && lf_take(&l, &from) == 0 && !l.synced);
+    lyrics_free(&l);
+    CHECK(lf_stop_wait(2000) == 1 && g_asked == 0);
+    g_hold_search = 1;
+    CHECK(lf_ask(&s, LF_ASK_TIMED) == 0);
+    CHECK(settled(&track, &online, NULL) == LF_FOUND && track == 7 && online == 0);
+    CHECK(lf_take(&l, &from) == 0 && from == LYRICS_FROM_STORE && !l.synced && l.n == 2);
+    lyrics_free(&l);
+    CHECK(lf_take_timed(7, &l) == -1);             /* (the search not answered yet) */
+    g_hold_search = 0;
+    CHECK(lf_stop_wait(2000) == 1);
+    CHECK(g_searched == 1 && g_asked == 1);        /* (the search alone: not its answer for the song again) */
+    CHECK(lf_take_timed(8, &l) == -1);             /* (another song's: not these) */
+    CHECK(lf_take_timed(7, &l) == 0 && l.synced && l.n == 1);
+    if (l.n == 1) CHECK_STR(lyrics_line(&l, 0), "Nearest");
+    lyrics_free(&l);
+    CHECK(lf_take_timed(7, &l) == -1);             /* (handed over once) */
+    CHECK(t_file_size(path) == (long)strlen("[00:01.00] Nearest"));
+    CHECK(lf_ask(&s, LF_ASK_TIMED) == 0);          /* (timed now: no search) */
+    CHECK(settled(NULL, NULL, NULL) == LF_FOUND && lf_take(&l, &from) == 0 && l.synced);
+    lyrics_free(&l);
+    CHECK(lf_stop_wait(2000) == 1 && g_searched == 1);
+    /* none timed near ours: noted, and not asked again for a month */
+    CHECK(lyrics_store_save(store, &ls, WORDS, sizeof WORDS - 1) == 0);
+    s.duration_s = 170;
+    CHECK(lf_ask(&s, LF_ASK_TIMED) == 0);
+    CHECK(settled(NULL, NULL, NULL) == LF_FOUND && lf_take(&l, &from) == 0 && !l.synced);
+    lyrics_free(&l);
+    CHECK(lf_stop_wait(2000) == 1 && g_searched == 2 && t_file_size(plain) == 1);
+    CHECK(lf_take_timed(7, &l) == -1);
+    CHECK(lf_ask(&s, LF_ASK_TIMED) == 0);
+    CHECK(settled(NULL, NULL, NULL) == LF_FOUND && lf_stop_wait(2000) == 1 && g_searched == 2);
+    CHECK(lf_take(&l, &from) == 0 && !l.synced);
+    lyrics_free(&l);
+    /* the search couldn't be asked (no network): not noted, asked next time */
+    remove(plain);
+    g_fail = -1;
+    CHECK(lf_ask(&s, LF_ASK_TIMED) == 0);
+    CHECK(settled(NULL, NULL, NULL) == LF_FOUND && lf_stop_wait(2000) == 1 && g_searched == 3);
+    CHECK(t_file_size(plain) < 0 && t_file_size(path) == (long)strlen(WORDS));
+    g_fail = 0;
+    lf_take(&l, &from);
+    lyrics_free(&l);
+    /* a new ask while the search is out: it is given up, nothing kept or handed over */
+    s.duration_s = 200;
+    g_hold_search = 1;
+    CHECK(lf_ask(&s, LF_ASK_TIMED) == 0);
+    for (int i = 0; i < 400 && g_searched < 4; i++) t_sleep_ms(5);
+    CHECK(g_searched == 4);
+    CHECK(lf_ask(&s, 0) == 0);
+    g_hold_search = 0;
+    CHECK(settled(NULL, NULL, NULL) == LF_FOUND && lf_stop_wait(2000) == 1);
+    CHECK(lf_take(&l, &from) == 0 && !l.synced);
+    lyrics_free(&l);
+    CHECK(lf_take_timed(7, &l) == -1 && t_file_size(path) == (long)strlen(WORDS) && t_file_size(plain) < 0);
+    /* found but not taken yet when the timed ones come: lf_take hands over the timed ones */
+    CHECK(lf_ask(&s, LF_ASK_TIMED) == 0);
+    CHECK(lf_stop_wait(2000) == 1 && g_searched == 5);
+    CHECK(lf_take(&l, &from) == 0 && l.synced && l.n == 1);
+    lyrics_free(&l);
+    CHECK(lf_take_timed(7, &l) == -1);
+    remove(path);
+    s.duration_s = 180;
 
     /* not there at all: said, and noted for next time */
     g_first = g_second = NULL;

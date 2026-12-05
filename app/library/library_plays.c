@@ -7,69 +7,90 @@
 #define _DARWIN_C_SOURCE
 #define _GNU_SOURCE
 #include "library/library_int.h"
+#include "net/netclock.h"   /* (NETCLOCK_FLOOR: only the constant) */
 
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* 0, or -1 when the database was busy and nothing of it was written (another
- * connection writing for longer than this one waits). */
+/* A play that couldn't be written (a card full or read-only, a damaged
+ * file): said in the log, each kind of failure once in a row (a full card
+ * would say it at every song's end), -2. They went unsaid: plays lost and
+ * nothing in the log to tell why. A play written since: said again when it
+ * fails again (a card filled once more later in the day). */
+static int played_said;                              /* (the failure said last; 0 once one was written) */
+
+static int played_lost(int rc, int64_t track_id)
+{
+    int said = played_said;
+    if (rc != said) {
+        played_said = rc;
+        fprintf(stderr, "library: a play of track %lld not written: %s (nor any more while it lasts)\n",
+                (long long)track_id, sqlite3_errstr(rc));
+    }
+    return -2;
+}
+
+/* 0; -1 when the database was busy and nothing of it was written (another
+ * connection writing for longer than this one waits): whoever asked may try
+ * again; -2 when it couldn't be written (said in the log: played_lost) */
 static int played_write(library_t *lib, int64_t track_id, int skipped_early, int64_t now)
 {
     /* a play: counted, and logged (On repeat), the log kept to a year. One
      * commit for the lot (they were three, and the year-old plays were looked
-     * for at every track's end: once since the library was opened is enough). */
+     * for at every track's end: once since the library was opened is enough),
+     * all of it or none. */
     sqlite3 *db = lib->db;
-    int tx = 0, busy = 0;
-    if (!skipped_early && sqlite3_get_autocommit(db)) {
+    int tx = 0, rc = SQLITE_DONE;
+    /* The clock not set yet (no clock of its own until Wi-Fi gives the time:
+     * 1970 and the time since it started): the play counted, but not when.
+     * Its date was 1970, and the song's last play with it: first among those
+     * not heard for longest, and Not heard in a while. (The log only takes
+     * plays with their time: On repeat counts those of the last month.) */
+    int dated = now >= NETCLOCK_FLOOR;
+    if (!skipped_early && dated && sqlite3_get_autocommit(db)) {
         /* Busy here is busy: nothing written, tried again by whoever asked.
          * (Going on without the transaction waited the ten seconds a second
          * time at the UPDATE, and if the other connection let go in between,
          * the count went in alone and the log's line could be refused.) */
-        int rc = sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL);
-        if (rc == SQLITE_BUSY || rc == SQLITE_LOCKED) return -1;
-        tx = rc == SQLITE_OK;
+        int b = sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL);
+        if (b == SQLITE_BUSY || b == SQLITE_LOCKED) return -1;
+        tx = b == SQLITE_OK;
     }
-    sqlite3_stmt *s = prep(db, skipped_early
-        ? "UPDATE tracks SET skip_count=skip_count+1 WHERE id=?2"
-        : "UPDATE tracks SET play_count=play_count+1, last_played=?1 WHERE id=?2");
-    if (s) {
+    const char *sql[3] = {skipped_early ? "UPDATE tracks SET skip_count=skip_count+1 WHERE id=?2"
+                          : !dated ? "UPDATE tracks SET play_count=play_count+1 WHERE id=?2"
+                                   : "UPDATE tracks SET play_count=play_count+1, last_played=?1 WHERE id=?2"};
+    if (!skipped_early && dated) {
+        sql[1] = "INSERT INTO plays(track_id, at) VALUES(?2, ?1)";
+        if (!lib->plays_trimmed) sql[2] = "DELETE FROM plays WHERE at<?1-366*86400";
+    }
+    for (int i = 0; i < 3 && sql[i] && rc == SQLITE_DONE; i++) {
+        sqlite3_stmt *s = prep(db, sql[i]);
+        if (!s) {
+            int e = sqlite3_errcode(db);
+            rc = e != SQLITE_OK && e != SQLITE_ROW && e != SQLITE_DONE ? e : SQLITE_ERROR;
+            break;
+        }
         sqlite3_bind_int64(s, 1, now);
-        sqlite3_bind_int64(s, 2, track_id);
-        int rc = sqlite3_step(s);
-        busy = rc == SQLITE_BUSY || rc == SQLITE_LOCKED;
+        if (i < 2) sqlite3_bind_int64(s, 2, track_id);
+        rc = sqlite3_step(s);
         sqlite3_finalize(s);
+        if (i == 2 && rc == SQLITE_DONE) lib->plays_trimmed = 1;
     }
-    if (busy) {                                       /* (nothing written: whoever asked may try again) */
-        if (tx) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
-        return -1;
+    if (rc == SQLITE_DONE && tx) {
+        int c = sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
+        if (c != SQLITE_OK) rc = c;
     }
-    if (s && !skipped_early) {
-        s = prep(db, "INSERT INTO plays(track_id, at) VALUES(?2, ?1)");
-        if (s) {
-            sqlite3_bind_int64(s, 1, now);
-            sqlite3_bind_int64(s, 2, track_id);
-            sqlite3_step(s);
-            sqlite3_finalize(s);
-        }
-        if (!lib->plays_trimmed) {
-            lib->plays_trimmed = 1;
-            s = prep(db, "DELETE FROM plays WHERE at<?1");
-            if (s) {
-                sqlite3_bind_int64(s, 1, now - 366 * 86400);
-                sqlite3_step(s);
-                sqlite3_finalize(s);
-            }
-        }
-    }
-    if (tx) db_commit(db);
-    return 0;
+    if (rc == SQLITE_DONE) { played_said = 0; return 0; }
+    if (tx && !sqlite3_get_autocommit(db)) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    if (rc == SQLITE_BUSY || rc == SQLITE_LOCKED) return -1;   /* (nothing written: whoever asked may try again) */
+    return played_lost(rc, track_id);
 }
 
 void library_played(library_t *lib, int64_t track_id, int skipped_early, int64_t now)
 {
-    if (played_write(lib, track_id, skipped_early, now)) played_write(lib, track_id, skipped_early, now);   /* (busy: once more) */
+    if (played_write(lib, track_id, skipped_early, now) == -1) played_write(lib, track_id, skipped_early, now);   /* (busy: once more) */
 }
 
 /* ---- a play written off the caller's thread ----
@@ -149,9 +170,9 @@ static void *plays_thread(void *arg)
         if (!c) c = plays_open(it.db);
         int rc = -1;
         /* (another connection writing: this one waits its ten seconds each time; a scan commits far more often) */
-        for (int tries = 0; c && rc && tries < 6; tries++) rc = played_write(c, it.id, it.early, it.now);
+        for (int tries = 0; c && rc == -1 && tries < 6; tries++) rc = played_write(c, it.id, it.early, it.now);
         if (c) sqlite3_db_release_memory(c->db);
-        if (rc) fprintf(stderr, "library: a play of track %lld couldn't be written (%s)\n", (long long)it.id, c ? "the database stayed busy" : "no connection");
+        if (rc == -1) fprintf(stderr, "library: a play of track %lld couldn't be written (%s)\n", (long long)it.id, c ? "the database stayed busy" : "no connection");
         pthread_mutex_lock(&PW.mu);
         PW.conn = c;
     }

@@ -11,8 +11,12 @@
  *
  * LAYOUT_CALL(name, where, what)     a text a layout shows as {name}
  * LAYOUT_FLAG(name, where, what)     a state: when = name, color.name = ...
- * where: ANY (every screen), NP (Now Playing), HDR (the header) or LIST (a
- * list's rows, and Home's)
+ * where: ANY (every screen), NP (Now Playing, and the footer's and header's
+ * lines: what plays), HDR (the header), HDRFTR (the header and the footer:
+ * the screen's name, for a theme with no header) or LIST (a list's rows, and
+ * Home's)
+ * LAYOUT_ICON_IMAGE(name, what)      one of Fathom's icons in Home's items and a list's rows, which a
+ *                                    list's [icon_images] may give a picture of the theme's (name = file.png)
  */
 
 #ifdef LAYOUT_CALL
@@ -36,12 +40,28 @@ LAYOUT_CALL(track,      NP,  "The track number on its album. Empty when the file
 LAYOUT_CALL(disc,       NP,  "The disc number. Empty when the file has none.")
 LAYOUT_CALL(year,       NP,  "The year. Empty when the file has none.")
 LAYOUT_CALL(state,      NP,  "Playing, Paused or Stopped; on the radio Live, Connecting, Stopped or that the station can't be reached.")
-LAYOUT_CALL(clock,      ANY, "The time of day, as 14:05. Empty until the clock is set.")
+LAYOUT_CALL(clock,      ANY, "The time of day as Settings > Interface > Clock has it: 14:05 (24-hour, the default) or 2:05 PM. Empty until the clock is set.")
 LAYOUT_CALL(battery,    ANY, "The battery's charge, as 85%. Empty until it is known.")
-LAYOUT_CALL(screen,     HDR, "The screen's name, as the header says it: Albums behind a back mark, \"Playing\" and the place in the queue.")
-LAYOUT_CALL(place,      HDR, "The screen's name alone, without the back mark: Albums, 16 pièces, Playing · 3/12.")
+LAYOUT_CALL(screen,     HDRFTR, "The screen's name, as the header says it: Albums behind a back mark, \"Playing\" and the place in the queue. In the footer: for a theme with no header.")
+LAYOUT_CALL(place,      HDRFTR, "The screen's name alone, without the back mark: Albums, 16 pièces, Playing · 3/12. In the footer: for a theme with no header.")
 LAYOUT_CALL(sleep,      ANY, "The sleep timer: the minutes left, as 25 min, or \"End of album\". Empty when it is off.")
 LAYOUT_CALL(volume,     ANY, "How far the volume is turned up, 0 to 100, for what plays now (the headphones, Bluetooth headphones, a USB DAC; the line out is fixed at 100). Empty until it is known.")
+LAYOUT_CALL(album_artist, NP, "The album's artist, as Albums names it: \"Various Artists\" for a compilation. Empty on the radio and for a podcast.")
+LAYOUT_CALL(genre,      NP,  "The genre. Empty when the file has none.")
+LAYOUT_CALL(composer,   NP,  "The composer. Empty when the file has none.")
+LAYOUT_CALL(bitrate,    NP,  "The bitrate in kbit/s: 320. A file's is its average (its size over its length); on the radio, the stream's if it says. Empty when it isn't known.")
+LAYOUT_CALL(file,       NP,  "The file's name, without its folders: 04 Lantern Weather.flac. Empty on the radio and for a podcast.")
+LAYOUT_CALL(folder,     NP,  "The name of the folder the file is in. Empty on the radio and for a podcast.")
+LAYOUT_CALL(date,       ANY, "Today's date, as 3 Dec, in the UI's language. Empty until the clock is set.")
+LAYOUT_CALL(weekday,    ANY, "Today's name, as Thursday, in the UI's language. Empty until the clock is set.")
+LAYOUT_CALL(next_artist, NP, "The artist of the song after this one. Empty when nothing follows, on the radio and for a podcast.")
+LAYOUT_CALL(next_album, NP,  "The album of the song after this one. Empty when nothing follows, on the radio and for a podcast.")
+LAYOUT_CALL(percent,    NP,  "How much of the song has played, 0 to 100. Empty on the radio.")
+LAYOUT_CALL(clock24,    ANY, "The time of day on a 24-hour clock, as 14:05, whatever the setting. Empty until the clock is set.")
+LAYOUT_CALL(clock12,    ANY, "The time of day on a 12-hour clock, as 2:05 PM, whatever the setting. Empty until the clock is set.")
+LAYOUT_CALL(lyric,      NP,  "The line of the song's lyrics being sung now, from timed lyrics it has on the card (a .lrc beside it, its tags, or ones found before). Empty before the first line, a while after the last, and for a song without timed lyrics.")
+LAYOUT_CALL(lyric_next, NP,  "The line of the lyrics after {lyric}. Empty before the first line, at the last line and after it, and for a song without timed lyrics.")
+LAYOUT_CALL(volume_db,  ANY, "The volume in dB, as -6 or -6.5 (0 at the top): the headphones' and a USB DAC's; the line out is fixed at 0. Empty for Bluetooth headphones (they have no dB scale: {volume} then), and until it is known.")
 #endif
 
 #ifdef LAYOUT_FLAG
@@ -78,4 +98,41 @@ LAYOUT_FLAG(line_out,    ANY, "The sound goes to the line out.")
 LAYOUT_FLAG(sleep,       ANY, "The sleep timer is on.")
 LAYOUT_FLAG(prev_key,    ANY, "Prev was just pressed: for half a second after it goes back a song, and as long as it is held to wind back.")
 LAYOUT_FLAG(next_key,    ANY, "Next was just pressed: for half a second after it skips to the next song, and as long as it is held to wind forward.")
+LAYOUT_FLAG(artist,      NP,  "Something is loaded and {artist} has something to show (with nothing playing it says what to do: not this).")
+LAYOUT_FLAG(album,       NP,  "Something is loaded and {album} has something to show.")
+LAYOUT_FLAG(track,       NP,  "The file has a track number: {track} has something to show.")
+LAYOUT_FLAG(disc,        NP,  "The file has a disc number: {disc} has something to show.")
+LAYOUT_FLAG(year,        NP,  "The file has a year: {year} has something to show.")
+LAYOUT_FLAG(album_artist, NP, "The song's album has an artist: {album_artist} has something to show.")
+LAYOUT_FLAG(genre,       NP,  "The file has a genre: {genre} has something to show.")
+LAYOUT_FLAG(composer,    NP,  "The file has a composer: {composer} has something to show.")
+LAYOUT_FLAG(bitrate,     NP,  "The bitrate is known: {bitrate} has something to show.")
+LAYOUT_FLAG(bits,        NP,  "The format has bits per sample: {bits} has something to show (not an MP3's).")
+LAYOUT_FLAG(opens_more,  LIST, "The row opens more when chosen: an album its songs, an artist their albums, a folder, a Home item its list, a Settings row its page. Not a song or a station, which play, nor a setting that changes in place.")
+LAYOUT_FLAG(lyric,       NP,  "A line of the song's lyrics is being sung: {lyric} has something to show.")
+#endif
+
+#ifdef LAYOUT_ICON_IMAGE
+LAYOUT_ICON_IMAGE(now_playing,    "Home's Now playing.")
+LAYOUT_ICON_IMAGE(shuffle,        "Home's Shuffle all songs.")
+LAYOUT_ICON_IMAGE(search,         "Home's Search; Search's typing row; Find stations and Find podcasts, first in Radio and Podcasts.")
+LAYOUT_ICON_IMAGE(albums,         "Home's Albums; an album Search finds.")
+LAYOUT_ICON_IMAGE(artists,        "Home's Artists; an artist Search finds.")
+LAYOUT_ICON_IMAGE(album_artists,  "Home's Album artists.")
+LAYOUT_ICON_IMAGE(songs,          "Home's Songs; a song Search finds.")
+LAYOUT_ICON_IMAGE(playlists,      "Home's Playlists; each of your own playlists in Playlists.")
+LAYOUT_ICON_IMAGE(favourites,     "Home's Favourites.")
+LAYOUT_ICON_IMAGE(recent,         "Home's Recently added.")
+LAYOUT_ICON_IMAGE(history,        "Home's History.")
+LAYOUT_ICON_IMAGE(radio,          "Home's Radio; a station in Radio without a picture of its own.")
+LAYOUT_ICON_IMAGE(settings,       "Home's Settings.")
+LAYOUT_ICON_IMAGE(genres,         "Home's Genres.")
+LAYOUT_ICON_IMAGE(composers,      "Home's Composers.")
+LAYOUT_ICON_IMAGE(years,          "Home's Years.")
+LAYOUT_ICON_IMAGE(folders,        "Home's Folders.")
+LAYOUT_ICON_IMAGE(podcasts,       "Home's Podcasts; a show in Podcasts without a picture of its own.")
+LAYOUT_ICON_IMAGE(shuffle_albums, "Home's Shuffle all albums.")
+LAYOUT_ICON_IMAGE(update,         "Home's Update available! and Get language packs, while one is offered.")
+LAYOUT_ICON_IMAGE(smart_playlist, "A smart playlist in Playlists (Most played, Recently played ...).")
+LAYOUT_ICON_IMAGE(moving,         "Settings > Interface > Home screen items: the item being moved.")
 #endif

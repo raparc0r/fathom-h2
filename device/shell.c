@@ -196,10 +196,10 @@ int sh_revive(sh_revive_t *r, int alive, uint32_t now_ms)
     return SH_REVIVE;
 }
 
-void sh_quote(const char *s, char *out, size_t cap)
+int sh_quote(const char *s, char *out, size_t cap)
 {
     size_t o = 0;
-    if (cap < 3) { if (cap) out[0] = '\0'; return; }
+    if (cap < 3) { if (cap) out[0] = '\0'; return -1; }
     out[o++] = '\'';
     for (; *s && o + 5 < cap; s++) {
         if (*s == '\'') { memcpy(out + o, "'\\''", 4); o += 4; }
@@ -207,6 +207,7 @@ void sh_quote(const char *s, char *out, size_t cap)
     }
     out[o++] = '\'';
     out[o] = '\0';
+    return *s ? -1 : 0;
 }
 
 void if_ip(const char *name, char *out, size_t cap)

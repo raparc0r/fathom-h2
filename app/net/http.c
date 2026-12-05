@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
@@ -40,6 +41,13 @@ int http_over_cap(uint64_t done, int64_t total, uint64_t most)
     return most && (done > most || (total > 0 && (uint64_t)total > most));
 }
 
+static int is_https(const char *u) { return u && !strncasecmp(u, "https://", 8); }
+
+int http_downgraded(const char *asked, const char *got)
+{
+    return is_https(asked) && got && *got && !is_https(got);
+}
+
 int http_too_slow(http_slow_t *w, uint64_t done, int64_t now_ms)
 {
     int64_t ms = now_ms - w->since_ms;
@@ -53,6 +61,8 @@ int http_too_slow(http_slow_t *w, uint64_t done, int64_t now_ms)
 #ifdef FATHOM_HAVE_FFMPEG
 #include <libavformat/avio.h>
 #include <libavutil/dict.h>
+#include <libavutil/mem.h>
+#include <libavutil/opt.h>
 
 #include "audio/ff_util.h"
 
@@ -71,8 +81,10 @@ static int interrupted(void *ctx)
 /* *gone: the server said it isn't there (HTTP 4xx: not found, forbidden...),
  * as opposed to not reaching it (a name that didn't resolve, a timeout).
  * file: a download to the card, which FFmpeg takes up again by itself when
- * its connection goes partway. */
-static AVIOContext *open_url(const char *url, const watch_t *w, int *gone, int file)
+ * its connection goes partway. public: what's meant to stay public (http.h:
+ * http_get_public), refused (*gone) once its redirects have taken it from
+ * https to plain http. */
+static AVIOContext *open_url(const char *url, const watch_t *w, int *gone, int file, int public)
 {
     const volatile int *abort = w->abort;
     AVIOContext *pb = NULL;
@@ -99,22 +111,41 @@ static AVIOContext *open_url(const char *url, const watch_t *w, int *gone, int f
      * feed's enclosure or image is a URL from anyone, and file:, a device
      * path or a bare tcp: to a LAN host would be opened as readily */
     av_dict_set(&opt, "protocol_whitelist", "http,https,tls,tcp,httpproxy", 0);
+    /* A public fetch: each redirect hop off https refused by FFmpeg itself
+     * (our patch 0004, no_downgrade), so https -> http -> https is caught
+     * too; the look at where they ended, below, stays as a second guard */
+    if (public) av_dict_set(&opt, "no_downgrade", "1", 0);
     ff_tls_options(&opt);
     int r = avio_open2(&pb, url, AVIO_FLAG_READ, &icb, &opt);
     av_dict_free(&opt);
     if (r < 0 && !(abort && *abort) && netclock_net_failed) netclock_net_failed(url);   /* (a clock days behind may be why: the time is asked for) */
     if (gone) *gone = r == AVERROR_HTTP_BAD_REQUEST || r == AVERROR_HTTP_UNAUTHORIZED || r == AVERROR_HTTP_FORBIDDEN ||
-                      r == AVERROR_HTTP_NOT_FOUND || r == AVERROR_HTTP_OTHER_4XX;
-    return r < 0 ? NULL : pb;
+                      r == AVERROR_HTTP_NOT_FOUND || r == AVERROR_HTTP_OTHER_4XX ||
+                      (public && r == AVERROR(EACCES));   /* (a redirect off https, refused) */
+    if (r < 0) return NULL;
+    /* Where the redirects led (FFmpeg's "location": the address it reads
+     * from, the one asked for when there were none), looked at before
+     * anything of it is read */
+    uint8_t *loc = NULL;
+    if (public && av_opt_get(pb, "location", AV_OPT_SEARCH_CHILDREN, &loc) >= 0 &&
+        http_downgraded(url, (const char *)loc)) {
+        fprintf(stderr, "http: %s: refused, sent on to plain http (%s)\n", url, (const char *)loc);
+        av_free(loc);
+        avio_closep(&pb);
+        if (gone) *gone = 1;
+        return NULL;
+    }
+    av_free(loc);
+    return pb;
 }
 
-long http_get(const char *url, char *buf, size_t cap, const volatile int *abort)
+static long fetch(const char *url, char *buf, size_t cap, const volatile int *abort, int public)
 {
     if (!buf || cap < 1) return -1;
     buf[0] = '\0';
     int gone = 0;
     watch_t w = {abort, clock_ms() + HTTP_GET_MS};   /* (the whole of it: the name, the connection, the body) */
-    AVIOContext *pb = open_url(url, &w, &gone, 0);
+    AVIOContext *pb = open_url(url, &w, &gone, 0, public);
     if (!pb) return gone ? -3 : -1;
     int64_t total = avio_size(pb);                   /* (its Content-Length; negative when it gave none) */
     size_t n = 0;
@@ -139,6 +170,16 @@ long http_get(const char *url, char *buf, size_t cap, const volatile int *abort)
     return http_get_result(n, total, cut, failed, late || (abort && *abort));
 }
 
+long http_get(const char *url, char *buf, size_t cap, const volatile int *abort)
+{
+    return fetch(url, buf, cap, abort, 0);
+}
+
+long http_get_public(const char *url, char *buf, size_t cap, const volatile int *abort)
+{
+    return fetch(url, buf, cap, abort, 1);
+}
+
 /* A download stops before the card has less than this free: a server that
  * never stops sending (a live stream given as an episode or a cover, with no
  * length) would fill it, and the library, settings and an update with it */
@@ -150,18 +191,12 @@ static int card_nearly_full(FILE *f)
     return fstatvfs(fileno(f), &v) == 0 && (unsigned long long)v.f_bavail * v.f_frsize < DOWNLOAD_FLOOR;
 }
 
-int64_t http_download(const char *url, const char *path, http_progress_fn progress, void *ctx,
-                      const volatile int *abort)
-{
-    return http_download_cap(url, path, 0, progress, ctx, abort);
-}
-
-int64_t http_download_cap(const char *url, const char *path, uint64_t most, http_progress_fn progress, void *ctx,
-                          const volatile int *abort)
+static int64_t download(const char *url, const char *path, uint64_t most, http_progress_fn progress, void *ctx,
+                        const volatile int *abort, int public)
 {
     int gone = 0;
     watch_t w = {abort, clock_ms() + HTTP_SLOW_MS};
-    AVIOContext *pb = open_url(url, &w, &gone, 1);
+    AVIOContext *pb = open_url(url, &w, &gone, 1, public);
     if (!pb) return gone ? -3 : -1;
     char part[1024];
     snprintf(part, sizeof part, "%s.part", path);
@@ -223,6 +258,24 @@ int64_t http_download_cap(const char *url, const char *path, uint64_t most, http
     return (int64_t)done;
 }
 
+int64_t http_download(const char *url, const char *path, http_progress_fn progress, void *ctx,
+                      const volatile int *abort)
+{
+    return download(url, path, 0, progress, ctx, abort, 0);
+}
+
+int64_t http_download_public(const char *url, const char *path, http_progress_fn progress, void *ctx,
+                             const volatile int *abort)
+{
+    return download(url, path, 0, progress, ctx, abort, 1);
+}
+
+int64_t http_download_cap(const char *url, const char *path, uint64_t most, http_progress_fn progress, void *ctx,
+                          const volatile int *abort)
+{
+    return download(url, path, most, progress, ctx, abort, 0);
+}
+
 #else   /* no FFmpeg (the desktop build): no network */
 
 long http_get(const char *url, char *buf, size_t cap, const volatile int *abort)
@@ -243,6 +296,17 @@ int64_t http_download_cap(const char *url, const char *path, uint64_t most, http
                           const volatile int *abort)
 {
     (void)most;
+    return http_download(url, path, progress, ctx, abort);
+}
+
+long http_get_public(const char *url, char *buf, size_t cap, const volatile int *abort)
+{
+    return http_get(url, buf, cap, abort);
+}
+
+int64_t http_download_public(const char *url, const char *path, http_progress_fn progress, void *ctx,
+                             const volatile int *abort)
+{
     return http_download(url, path, progress, ctx, abort);
 }
 

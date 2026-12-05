@@ -42,6 +42,22 @@ int main(void)
     CHECK(parse("hello\nssid = x\n", n, &bad) == 0 && bad == 2);
     CHECK(parse("", n, &bad) == 0 && !bad);
 
+    /* a router's raw key: exactly 64 hexadecimal digits, taken; 64 of anything
+     * else, or 65 digits, not (8 to 63 characters for the words people type) */
+    const char *hex64 = "0123456789abcdefABCDEF0123456789abcdef0123456789abcdef0123456789";
+    CHECK(strlen(hex64) == 64 && wifitxt_pass_ok(hex64, 64) == 2);
+    CHECK(wifitxt_pass_ok(hex64, 63) == 1 && wifitxt_pass_ok(hex64, 8) == 1 && wifitxt_pass_ok(hex64, 7) == 0);
+    char t[200], g64[65];
+    memcpy(g64, hex64, 65);
+    g64[40] = 'g';
+    CHECK(wifitxt_pass_ok(g64, 64) == 0);
+    snprintf(t, sizeof t, "network = Raw\npassword = %s\n", hex64);
+    CHECK(parse(t, n, &bad) == 1 && !bad && !strcmp(n[0].pass, hex64));
+    snprintf(t, sizeof t, "network = Raw\npassword = %s\nnetwork = ok\npassword = 12345678\n", g64);
+    CHECK(parse(t, n, &bad) == 1 && bad == 1 && !strcmp(n[0].ssid, "ok"));
+    snprintf(t, sizeof t, "network = Raw\npassword = %s0\n", hex64);
+    CHECK(parse(t, n, &bad) == 0 && bad == 1);
+
     /* no more than asked for */
     char many[1024] = "";
     for (int i = 0; i < 12; i++) snprintf(many + strlen(many), sizeof many - strlen(many), "network = n%d\n", i);

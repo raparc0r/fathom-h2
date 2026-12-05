@@ -181,6 +181,33 @@ int uninstall_forget_stale(const char *card)
     return 1;
 }
 
+int uninstall_keep_update(const char *card, const char *incoming, char *kept, size_t cap)
+{
+    char p[600], to[600], name[64];
+    struct stat st;
+    if (kept && cap) kept[0] = '\0';
+    if (incoming && !file_exists(incoming)) return 0;
+    at(p, sizeof p, card, UPDATE);
+    if (stat(p, &st) || !S_ISREG(st.st_mode)) return 0;
+    upt_t u;
+    upt_err_t e = upt_open(&u, p, 0);
+    upt_kind_t kind = u.kind;
+    upt_close(&u);
+    if (!e && kind == UPT_FATHOM) return 0;     /* (an earlier release's installer: replaced) */
+    for (int i = 1; i < 100; i++) {
+        if (i == 1) snprintf(name, sizeof name, "update-hiby.upt");
+        else snprintf(name, sizeof name, "update-hiby-%d.upt", i);
+        at(to, sizeof to, card, name);
+        if (file_exists(to)) continue;
+        if (rename(p, to)) return -1;
+        int dfd = open(card, O_RDONLY | O_CLOEXEC);     /* (the new name on the card) */
+        if (dfd >= 0) { fsync(dfd); close(dfd); }
+        if (kept && cap) snprintf(kept, cap, "%s", name);
+        return 1;
+    }
+    return -1;
+}
+
 uni_err_t uninstall_space(const char *card, uint64_t file_size, int *need_mb)
 {
     struct statvfs v;

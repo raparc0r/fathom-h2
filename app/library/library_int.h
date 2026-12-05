@@ -53,8 +53,9 @@ struct library {
  * their words in a row) and the index a search reads the songs' from. 10, 11, 12:
  * see migrate() (12: songs of compilations split by artist read again). 13: favourite albums,
  * artists and playlists (favs, in SCHEMA). 14: the paths songs had before a scan
- * found them moved or renamed (moved, in SCHEMA: library_moves.c). */
-#define LIB_SCHEMA_V 14
+ * found them moved or renamed (moved, in SCHEMA: library_moves.c). 15: MP3s read again
+ * (migrate()). */
+#define LIB_SCHEMA_V 15
 /* The log (WAL) cut back to 4 MB once it has been copied into the database:
  * a big write (a first scan's indexes, a full regrouping, an upgrade) left it
  * at its peak, tens of MB, on the card and in every connection's -shm index,
@@ -71,6 +72,9 @@ struct library {
  * library_check_plans checks the plan of. */
 #define SHUF_COLS "id, artist_id, album_id, disc, track, duration_ms, last_played, play_count, skip_count, genre, title"
 #define SHUFFLE_ALL_SQL "SELECT " SHUF_COLS " FROM tracks ORDER BY album_id, disc, track"
+/* (every song in path order, from the paths' index: the album view's order
+ * where songs share an album, disc and track, for many of them at once) */
+#define SHUFFLE_PATHS_SQL "SELECT id FROM tracks ORDER BY path"
 #define NEVER_PLAYED_COUNT_SQL "SELECT COUNT(*) FROM tracks WHERE play_count=0 AND skip_count=0"
 /* (tags_v<2 first: its index finds the few, or none, at once) */
 #define NEEDS_TAGS_SQL "SELECT EXISTS(SELECT 1 FROM tracks WHERE tags_v<2 AND (tags_v<1 OR (cue=0 AND" \
@@ -92,6 +96,11 @@ void sort_key(const char *in, char *out, size_t cap);              /* (how names
 void playlist_sort_key(const char *path, char *sort, size_t cap);
 int lock_boost(void);                          /* (while a write holds the lock: normal priority) */
 void lock_unboost(int n);
+
+/* A track's keys, as browsing groups it: its artist (the shuffle's spread:
+ * tracks.artist_id's, artists.key), its album artist and its album (albums.key) */
+typedef struct { char akey[600], aakey[600], albkey[1200]; const char *aa_name; int various; } tkeys_t;
+void track_keys(const char *artist, const char *aa, const char *album, tkeys_t *k);
 
 /* ---- library_browse.c ---- */
 const char *list_sql(lib_view_t view, int64_t parent, int64_t *cut);   /* (a view's query) */

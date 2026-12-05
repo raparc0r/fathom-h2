@@ -47,7 +47,8 @@
 #define RICON_LARGE_MIN LIB_LOGO_SHARP_MIN   /* its short side, to fill Now Playing's square (a smaller one sits in its middle) */
 #define RICON_SMALL_MIN 16            /* ...and to be shown at all */
 
-/* What fetches: http_get (net/http.h) unless replaced (the tests and the
+/* What fetches: http_get_public (net/http.h: no https sent on to plain
+ * http) unless replaced (the tests and the
  * simulator read saved pictures). Same contract as http_get. */
 void ricon_set_fetch(http_get_fn fn);
 

@@ -106,9 +106,18 @@ int ff_to_s32(const AVFrame *f, int ch, int32_t *out)
     int n = f->nb_samples;
     enum AVSampleFormat fmt = (enum AVSampleFormat)f->format;
     int planar = av_sample_fmt_is_planar(fmt);
+    /* The frame's own channels, which a stream may change on the way (a
+     * station's ad in mono, an MP3 stitched from stereo and mono parts):
+     * read as the stream was opened, a mono frame's second channel was a
+     * null plane or past its buffer (a crash). A mono frame now goes to
+     * both channels, a stereo one in a mono stream gives its first. */
+    int fch = f->ch_layout.nb_channels;
+    if (fch < 1 || fch > 8 || !f->extended_data) return -1;
     for (int c = 0; c < ch; c++) {
-        const uint8_t *p = planar ? f->extended_data[c] : f->extended_data[0];
-        int step = planar ? 1 : ch, at = planar ? 0 : c;
+        int src = c < fch ? c : 0;
+        const uint8_t *p = planar ? f->extended_data[src] : f->extended_data[0];
+        int step = planar ? 1 : fch, at = planar ? 0 : src;
+        if (!p) return -1;
         int32_t *o = out + c;
         switch (av_get_packed_sample_fmt(fmt)) {
         case AV_SAMPLE_FMT_U8:

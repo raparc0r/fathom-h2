@@ -34,6 +34,7 @@
 #include "net/http.h"
 #include "net/netclock.h"
 #include "net/update.h"
+#include "sys/uninstall.h"
 
 #define INSTALL_AGAIN N_("Couldn't install it: restart the player to try again")
 
@@ -238,10 +239,28 @@ out:
     return NULL;
 }
 
+int updater_keep_update(const char *card, const char *stage)
+{
+    char incoming[600], kept[64];
+    snprintf(incoming, sizeof incoming, "%s/sd/update.upt", stage);
+    int r = uninstall_keep_update(card, incoming, kept, sizeof kept);
+    if (r > 0) fprintf(stderr, "update: update.upt isn't Fathom's: set aside as %s\n", kept);
+    else if (r < 0) fprintf(stderr, "update: update.upt isn't Fathom's and can't be set aside\n");
+    return r;
+}
+
 static void *install_thread(void *arg)
 {
     (void)arg;
-    int err = update_install(U.card, U.stage);
+    int err;
+    /* Uninstall Fathom has made HiBy's file ready as update.upt, for the
+     * restart into HiBy's recovery: the update's own update.upt (Fathom's
+     * installer) would replace it. Refused, nothing moved (the update stays
+     * ready: Install again once the uninstall is done or cancelled). Any
+     * other update.upt that isn't Fathom's is set aside first. */
+    if (uninstall_pending(U.card)) err = UPDATE_ERR_UNINSTALL;
+    else if (updater_keep_update(U.card, U.stage) < 0) err = UPDATE_ERR_WRITE;
+    else err = update_install(U.card, U.stage);
     int begun = err && update_install_begun(U.stage);
     int64_t need = 0;
     if (err == UPDATE_ERR_SPACE)         /* the old kernel's and player's copies, and the modules' beside them */

@@ -40,7 +40,11 @@ struct loudness {
     int32_t hp_a1, hp_a2;      /* the high pass's denominator, Q28 (its numerator is 1, -2, 1) */
     kstate_t st[2];
     long sub_len, sub_n;       /* 100 ms sub-blocks */
-    int64_t sub_sum;           /* sum of squares, 24-bit samples (2^46 each) */
+    /* sum of squares, 24-bit samples (2^46 each): unsigned, as the squares
+     * are, for room. A sub-block at 352.8 or 384 kHz sums 76,800 of them
+     * and a K-weighted loud passage (the shelf lifts the treble 4 dB) passed
+     * 2^63 as a signed sum: the track read as silence. */
+    uint64_t sub_sum;
     int32_t peak_raw;
     double last[3];            /* the previous three sub-blocks' mean squares */
     int have;                  /* how many of them there are */
@@ -147,7 +151,7 @@ void loudness_free(loudness_t *l)
     hi = (int32_t)((rnd + (int64_t)b0 * (X) + (int64_t)b1 * (X1) + (int64_t)b2 * (X2) - (int64_t)a1 * (S1) - \
                     (int64_t)a2 * (S2)) >> 32)
 #define HIGHPASS(hi, Y1, Y2) hi = (int32_t)((rnd - (int64_t)h1 * (Y1) - (int64_t)h2 * (Y2)) >> 32)
-#define SQUARE(y) sum += (int64_t)(y) * (y)
+#define SQUARE(y) sum += (uint64_t)((int64_t)(y) * (y))
 #endif
 
 /* One sample: in, then the state's older values (X2, S2, Y2) are replaced by
@@ -168,8 +172,8 @@ void loudness_free(loudness_t *l)
         SQUARE(y);                                                                                       \
     } while (0)
 
-static inline __attribute__((always_inline)) int64_t kweight(const loudness_t *l, kstate_t *st, const int32_t *x,
-                                                             const int stride, long n, int32_t *peak)
+static inline __attribute__((always_inline)) uint64_t kweight(const loudness_t *l, kstate_t *st, const int32_t *x,
+                                                              const int stride, long n, int32_t *peak)
 {
     const int32_t b0 = l->shelf.b0, b1 = l->shelf.b1, b2 = l->shelf.b2, a1 = l->shelf.a1, a2 = l->shelf.a2;
     const int32_t h1 = l->hp_a1, h2 = l->hp_a2;
@@ -179,7 +183,7 @@ static inline __attribute__((always_inline)) int64_t kweight(const loudness_t *l
     uint32_t sl = 0, sh = 0;     /* the sum of squares, a 64-bit HI:LO between samples */
     const uint32_t rnd = 1u << 31;
 #else
-    int64_t sum = 0;
+    uint64_t sum = 0;
     const int64_t rnd = (int64_t)1 << 31;
 #endif
     const int32_t *end = x + (n & ~1L) * stride;
@@ -198,7 +202,7 @@ static inline __attribute__((always_inline)) int64_t kweight(const loudness_t *l
     if (mx > *peak) *peak = mx;
     if (-mn > *peak) *peak = -mn;
 #ifdef MAC_ASM
-    return (int64_t)(((uint64_t)sh << 32) | sl);
+    return ((uint64_t)sh << 32) | sl;
 #else
     return sum;
 #endif

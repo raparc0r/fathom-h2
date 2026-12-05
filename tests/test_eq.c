@@ -90,6 +90,12 @@ int main(void)
     CHECKF(eq_parse("Filter 1: ON LP Fc 100 Hz\n", &p, err, sizeof err) < 0, "an unsupported type is refused");
     CHECKF(eq_parse("hello\n", &p, err, sizeof err) < 0, "not a profile");
     CHECKF(eq_parse("Preamp: 0.0 dB\n", &p, err, sizeof err) == 0 && p.n == 0, "a flat profile (all bands removed)");
+    /* numbers that aren't: refused, not made into a gain */
+    CHECKF(eq_parse("Preamp: nan dB\n", &p, err, sizeof err) < 0, "a preamp of nan is refused");
+    CHECKF(eq_parse("Preamp: -NaN dB\nFilter 1: ON PK Fc 100 Hz Gain 2 dB Q 1\n", &p, err, sizeof err) < 0, "-NaN too");
+    CHECKF(eq_parse("Preamp: inf dB\n", &p, err, sizeof err) < 0, "an infinite preamp is refused");
+    CHECKF(eq_parse("Filter 1: ON PK Fc nan Hz Gain 2 dB Q 1\n", &p, err, sizeof err) < 0, "a band at nan Hz is refused");
+    CHECKF(eq_parse("Filter 1: ON PK Fc 100 Hz Gain nan dB Q 1\n", &p, err, sizeof err) < 0, "a gain of nan is refused");
     /* what the H2's editor writes reads back the same */
     CHECKF(eq_parse("Preamp: -3.5 dB\nFilter 1: ON LSC Fc 105 Hz Gain 2.5 dB Q 0.70\n"
                    "Filter 2: ON PK Fc 1000 Hz Gain -1.0 dB Q 1.41\nFilter 3: ON HSC Fc 10000 Hz Gain 1.5 dB Q 0.70\n",

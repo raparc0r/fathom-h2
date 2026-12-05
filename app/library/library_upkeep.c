@@ -110,6 +110,7 @@ int library_check_plans(library_t *lib, FILE *report)
     }
     bad += plan_bad(lib, "Never played's count", NEVER_PLAYED_COUNT_SQL, 0, report);
     bad += plan_bad(lib, "Shuffle all's songs", SHUFFLE_ALL_SQL, 0, report);
+    bad += plan_bad(lib, "Shuffle all's songs in path order", SHUFFLE_PATHS_SQL, 0, report);
     bad += plan_bad(lib, "tags to read again", NEEDS_TAGS_SQL, 0, report);
     bad += plan_bad(lib, "any songs", NO_SONGS_SQL, 0, report);
     char sql[160];                                   /* (every key read, from their index) */
@@ -235,7 +236,9 @@ static int import_stretch(sqlite3 *o, const char *read, sqlite3_stmt *write, int
     return n;
 }
 
-int library_import_counts(library_t *lib, const char *old_db)
+/* library_import_counts; done_key (or NULL): a mark in meta written in the
+ * same transaction, saying they're in */
+static int import_counts(library_t *lib, const char *old_db, const char *done_key)
 {
     sqlite3 *db = lib->db, *o = access(old_db, F_OK) == 0 ? import_open(old_db) : NULL;
     if (!o) { fprintf(stderr, "library: %s can't be read: nothing brought over\n", old_db); return -1; }
@@ -278,8 +281,15 @@ int library_import_counts(library_t *lib, const char *old_db)
     }
     sqlite3_finalize(fr);
     sqlite3_finalize(fw);
+    sqlite3_stmt *done = done_key ? prep(db, "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, 1)") : NULL;
+    int done_rc = SQLITE_DONE;
+    if (done) {
+        sqlite3_bind_text(done, 1, done_key, -1, SQLITE_STATIC);
+        done_rc = sqlite3_step(done);
+        sqlite3_finalize(done);
+    } else if (done_key) done_rc = SQLITE_ERROR;
     reset_all(db);
-    if (sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+    if (done_rc != SQLITE_DONE || sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
         fprintf(stderr, "library: what was played couldn't be saved: %s\n", sqlite3_errmsg(db));
         if (!sqlite3_get_autocommit(db)) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
         n = -1;
@@ -289,6 +299,8 @@ int library_import_counts(library_t *lib, const char *old_db)
             lost ? " (parts of it couldn't be read)" : "");
     return n;
 }
+
+int library_import_counts(library_t *lib, const char *old_db) { return import_counts(lib, old_db, NULL); }
 
 /* ---- a library set aside, and what is owed from it ----
  * The file that can't be used moves to PATH.bad with its log (what was
@@ -338,13 +350,23 @@ void library_set_aside(const char *db_path)
     if (fd >= 0) { fsync(fd); close(fd); }
 }
 
+#define OWED_DONE "owed_brought"
+
 int library_import_owed(library_t *lib)
 {
     char bad[1060], mark[1060];
     aside_paths(lib->db_path, bad, mark, sizeof bad);
     if (access(mark, F_OK) != 0) return 0;
+    /* Brought over already: the mark left by a power cut between the commit
+     * and its removal (the plays were brought over again at the next start,
+     * every count doubled). The library made after the old one was set aside
+     * says so itself, in the transaction that brought them. */
+    if (get_int_col(lib, "SELECT COALESCE((SELECT value FROM meta WHERE key='" OWED_DONE "'), 0)", 0) == 1) {
+        unlink(mark);
+        return 0;
+    }
     if (library_empty(lib) || library_scan_unfinished(lib)) return 0;   /* (not all read yet: after the scan that finishes) */
-    int n = library_import_counts(lib, bad);
+    int n = import_counts(lib, bad, OWED_DONE);
     /* (an old file that can't be read at all has nothing to give: not asked at every start) */
     if (n >= 0 || access(bad, F_OK) != 0) unlink(mark);
     return n < 0 ? 0 : n;

@@ -70,6 +70,15 @@ static uint32_t now_pos(player_t *p)
 
 static uint64_t mono_ms_now(void) { return (uint64_t)clock_ms(); }
 
+/* 1 if the file holds this text */
+static int file_has(const char *path, const char *text)
+{
+    char *b = t_slurp(path, NULL);
+    int has = b && strstr(b, text) != NULL;
+    free(b);
+    return has;
+}
+
 static int64_t cur_id(player_t *p)
 {
     player_now_t n;
@@ -606,6 +615,17 @@ static void test_phantom_plays(const char *dir)
     player_next(p);
     player_next(p);
     CHECK(cur_id(p) == t[4] && counted(db, t[4], 1, 0));
+
+    /* Prev on the first song with Repeat all, while it plays: to the last
+     * song, counting neither a play nor a skip (as Prev never does) */
+    player_set_repeat(p, REPEAT_ALL);
+    player_play(p, t, 5, 0);
+    WAIT_FOR(p, (engine_status(eng, &es), es.state == ENG_PLAYING && !es.starting && es.track_id == t[0]), SLOW);
+    player_prev(p);
+    CHECK(cur_id(p) == t[4] && counted(db, t[0], 0, 1) && counted(db, t[4], 1, 0));
+    WAIT_FOR(p, (engine_status(eng, &es), es.state == ENG_PLAYING && !es.starting && es.track_id == t[4]), SLOW);
+    CHECK(playing(p));
+    player_set_repeat(p, REPEAT_OFF);
 
     player_free(p);
     engine_free(eng);
@@ -1354,6 +1374,211 @@ static void test_radio_net(player_t *p, const char *music)
     #undef SEQ
 }
 
+/* How many times id is the playing song or one to come */
+static int occurrences(player_t *p, int64_t id)
+{
+    int c = cur_id(p) == id;
+    for (int i = 0; i < player_queue_len(p); i++) c += player_queue_at(p, i) == id;
+    return c;
+}
+
+static int queue_count(player_t *p)
+{
+    player_now_t n;
+    player_now(p, &n);
+    return n.count;
+}
+
+static void *hold_release_later(void *arg)
+{
+    (void)arg;
+    t_sleep_ms(1500);
+    player_test_shuffle_hold(0);
+    return NULL;
+}
+
+/* The queue and shuffle, the night audit of 2026-12-03: every song left out
+ * of a shuffle (all short: these are 0.3 s), songs taken out of Up next or
+ * played next, a shuffle's flags after a restart, a move while the tick is
+ * behind the engine, and Shuffle all's first song ending before its order */
+static void test_queue_shuffle(const char *dir)
+{
+    char music[300], path[400], db[300], art[300], qf[400];
+    snprintf(music, sizeof music, "%s/qshuf", dir);
+    snprintf(db, sizeof db, "%s/qshuf.db", dir);
+    snprintf(art, sizeof art, "%s/qshuf-art", dir);
+    snprintf(qf, sizeof qf, "%s/qshuf-queue.txt", dir);
+    mkdir(music, 0755);
+    for (int i = 1; i <= N; i++) {
+        snprintf(path, sizeof path, "%s/%02d.flac", music, i);
+        CHECK(write_flac(path, i) == 0);
+    }
+    library_t *lib = library_open(db, art);
+    CHECK(lib && library_scan(lib, music, NULL, NULL) == N);
+    lib_list_t al, tr;
+    CHECK(library_list(lib, LIB_ALBUMS, 0, &al) == 1);
+    CHECK(library_list(lib, LIB_ALBUM_TRACKS, al.ids[0], &tr) == N);
+    const int64_t *t = tr.ids;
+    out_null_stats_t ns;
+    audio_output_t out;
+    out_null_create(&out, &ns);
+    engine_t *eng = engine_new(&out);
+    player_t *p = player_new(lib, eng);           /* (the default settings: short songs left out of a shuffle) */
+
+    /* Shuffle on, an album of short songs played: all of them (it was the one chosen, then
+     * nothing), and its next cycle too; Play next after that cycle went past the order's end */
+    player_set_shuffle(p, 1);
+    player_set_repeat(p, REPEAT_ALL);
+    player_play(p, t, N, 2);
+    player_pause(p, 1);
+    CHECK(cur_id(p) == t[2] && player_queue_len(p) == N - 1);
+    for (int i = 0; i < N; i++) player_next(p);   /* (the next cycle) */
+    CHECK(queue_count(p) == N && player_queue_len(p) == N - 1);
+    player_play_next(p, &t[0], 1);
+    CHECK(queue_count(p) == N + 1 && player_queue_at(p, 0) == t[0]);
+
+    /* Play next of a song the queue has: twice in this cycle (as asked), once in the next,
+     * and once after Shuffle is turned off and on */
+    for (int i = 0; i < N + 1; i++) player_next(p);
+    CHECKF(occurrences(p, t[0]) == 1 && queue_count(p) == N, "played next: %d times in the next cycle of %d",
+           occurrences(p, t[0]), queue_count(p));
+    player_play_next(p, &t[3], 1);
+    player_set_shuffle(p, 0);
+    CHECK(occurrences(p, t[3]) <= 1 && queue_count(p) == N);
+    player_set_shuffle(p, 1);
+    CHECK(occurrences(p, t[3]) == 1 && queue_count(p) == N);
+
+    /* ...and after a restart: where the context ends is saved with the queue (restored as
+     * all context, the song from Play next was in the cycle twice) */
+    player_play_next(p, &t[4], 1);
+    CHECK(queue_count(p) == N + 1);
+    player_pause(p, 1);
+    CHECK(player_save(p, qf) == 0);
+    player_save_flush();
+    CHECK(file_has(qf, "\nbase "));
+    player_free(p);
+    p = player_new(lib, eng);
+    CHECK(player_restore(p, qf) == 0);
+    player_set_shuffle(p, 0);
+    player_set_shuffle(p, 1);
+    CHECKF(occurrences(p, t[4]) == 1 && queue_count(p) == N, "played next, restored: %d times in a cycle of %d",
+           occurrences(p, t[4]), queue_count(p));
+
+    /* A song taken out of Up next stays out: Shuffle off, on, the next cycle */
+    int64_t gone = player_queue_at(p, 1);
+    player_queue_remove(p, 1);
+    CHECK(occurrences(p, gone) == 0);
+    player_set_shuffle(p, 0);
+    CHECK(occurrences(p, gone) == 0 && queue_count(p) == N - 1);
+    player_set_shuffle(p, 1);
+    CHECK(occurrences(p, gone) == 0 && queue_count(p) == N - 1);
+    int left = player_queue_len(p);
+    for (int i = 0; i <= left; i++) player_next(p);
+    CHECKF(occurrences(p, gone) == 0 && queue_count(p) == N - 1, "taken out: %d times in the next cycle of %d",
+           occurrences(p, gone), queue_count(p));
+
+    /* An album shuffled by name, all short: its next cycle has them all after a restart
+     * too (the flags saved with the queue; it was empty) */
+    CHECK(player_shuffle_these(p, t, N, 0) == N);
+    player_pause(p, 1);
+    CHECK(player_save(p, qf) == 0);
+    player_save_flush();
+    CHECK(file_has(qf, "\nchosen 1\nevery 1\n"));
+    player_free(p);
+    p = player_new(lib, eng);
+    CHECK(player_restore(p, qf) == 0);
+    player_set_repeat(p, REPEAT_ALL);
+    left = player_queue_len(p);
+    for (int i = 0; i <= left; i++) player_next(p);
+    CHECKF(queue_count(p) == N, "restored: the next cycle has %d of %d", queue_count(p), N);
+
+    /* A header's user_end out of range (no place record): kept within the order */
+    {
+        char *b = t_slurp(qf, NULL);
+        char *u = b ? strstr(b, "user_end ") : NULL;
+        CHECK(u != NULL);
+        if (u) {
+            char *e = strchr(u, '\n');
+            char fixed[200000];
+            snprintf(fixed, sizeof fixed, "%.*suser_end 2147483647%s", (int)(u - b), b, e);
+            spit(qf, fixed);
+            char pp[420];
+            snprintf(pp, sizeof pp, "%s.pos", qf);
+            unlink(pp);
+            CHECK(player_restore(p, qf) == 0);
+            player_play_next(p, &t[0], 1);                  /* (signed overflow before) */
+            player_add_to_queue(p, &t[1], 1);
+            /* (all of it to come was queued by hand, the header said: added after it) */
+            int ql = player_queue_len(p);
+            CHECKF(queue_count(p) == N + 2 && player_queue_at(p, 0) == t[0] && ql > 1 && player_queue_at(p, ql - 1) == t[1],
+                   "user_end out of range: %d in the queue, next %lld, last %lld", queue_count(p),
+                   (long long)player_queue_at(p, 0), (long long)player_queue_at(p, ql - 1));
+        }
+        free(b);
+    }
+
+    /* Up next moved while the engine has gone on to the next song (gapless) and the tick
+     * hasn't seen it: the song the list showed as next is playing, so nothing moves, and
+     * the one after it still plays (it was jumped over) */
+    player_set_shuffle(p, 0);
+    player_set_repeat(p, REPEAT_OFF);
+    player_play(p, t, N, 0);
+    WAIT_FOR(p, cur_id(p) == t[0] && playing(p), SLOW);
+    eng_status_t st;
+    for (int k = 0; k < 3000; k++) {
+        engine_status(eng, &st);
+        if (!st.starting && st.track_id == t[1]) break;
+        t_sleep_ms(1);
+    }
+    if (st.track_id == t[1]) {
+        player_pause(p, 1);
+        player_queue_move(p, 0, +1);                  /* (the list: t[1] next, moved down) */
+        CHECK(cur_id(p) == t[1] && player_queue_len(p) == N - 2 && player_queue_at(p, 0) == t[2]);
+    } else fprintf(stderr, "(the engine didn't go on by itself: the move check skipped)\n");
+
+    /* Shuffle all whose first song (an album's first track: a short one) ends before the
+     * worker has made the rest: on to the next song once it has (it stopped, a queue of one) */
+    player_test_shuffle_soon(1);
+    player_test_shuffle_hold(1);
+    player_set_repeat(p, REPEAT_OFF);
+    player_shuffle_prefs_t keep_short = {0};      /* (a first song is picked among the long ones: these are all short) */
+    player_set_shuffle_prefs(p, &keep_short);
+    player_shuffle_all(p, 1);
+    int64_t first = cur_id(p);
+    CHECK(first == t[0] && player_queue_pending(p) && player_queue_len(p) == 0);
+    pthread_t th;
+    pthread_create(&th, NULL, hold_release_later, NULL);
+    WAIT_FOR(p, cur_id(p) != first, SLOW);
+    pthread_join(th, NULL);
+    /* (on through the album: the null output is quicker than real time, so where it has got to varies) */
+    CHECKF(cur_id(p) != first && idx_of_id(t, N, cur_id(p)) > 0 && !player_queue_pending(p) && queue_count(p) == N,
+           "Shuffle all's first song ended before its order: now %lld of %d", (long long)cur_id(p), queue_count(p));
+    player_set_shuffle_prefs(p, &(player_shuffle_prefs_t){.freshness = 1, .skip_interludes = 1});
+    player_test_shuffle_soon(0);
+
+    /* Songs the library knows nothing of (gone, or unreadable) in an album shuffle: each an
+     * album of its own, shuffled (as album 0 they were one album, played in the order given) */
+    {
+        enum { G = 24 };
+        int64_t ghost[G];
+        for (int i = 0; i < G; i++) ghost[i] = 900001 + i;
+        player_pause(p, 1);
+        CHECK(player_shuffle_these(p, ghost, G, 1) == G);
+        player_pause(p, 1);
+        /* (missing songs are passed over as they fail to start: how many are one after the other) */
+        int in_order = 0, len = player_queue_len(p);
+        for (int i = 0; i + 1 < len; i++) in_order += player_queue_at(p, i + 1) == player_queue_at(p, i) + 1;
+        CHECKF(len > G / 2 && in_order < len / 2, "unknown songs in an album shuffle: %d of %d in the order given",
+               in_order, len);
+    }
+
+    player_free(p);
+    engine_free(eng);
+    library_list_free(&tr);
+    library_list_free(&al);
+    library_close(lib);
+}
+
 int main(void)
 {
     char dir[200];
@@ -1379,6 +1604,7 @@ int main(void)
     test_plays_later(dir);
     test_warm_next(dir);
     test_rebuilt_library(dir);
+    test_queue_shuffle(dir);
     char db[300], art[300], queue[300];
     snprintf(db, sizeof db, "%s/lib.db", dir);
     snprintf(art, sizeof art, "%s/art", dir);
@@ -1529,6 +1755,21 @@ int main(void)
     rg = (lib_rg_t){1, -3.0f, 0.5f, 1, -8.0f, 0.9f};                          /* tagged album gain wins */
     library_rg_store(lib, t[1], &rg);
     CHECK(fabsf(20 * log10f(library_rg_gain(lib, t[1], 1)) + 8.0f) < 0.01f);
+    /* a tagged gain past ±24 dB a library from before kept: none (a damaged
+     * tag, as a scan takes it now); its album's gain from its tracks instead */
+    rg = (lib_rg_t){1, -3.0f, 0.5f, 0, 0, 0};
+    library_rg_store(lib, t[1], &rg);
+    float from_tracks = library_rg_gain(lib, t[1], 1);
+    rg = (lib_rg_t){1, -3.0f, 0.5f, 1, 1000.0f, 0};
+    library_rg_store(lib, t[1], &rg);
+    CHECK(library_rg_gain(lib, t[1], 1) == from_tracks && fabsf(from_tracks - 1.0f) > 0.01f);
+    rg = (lib_rg_t){1, 1000.0f, 0, 0, 0, 0};
+    library_rg_store(lib, t[1], &rg);
+    CHECK(library_rg_gain(lib, t[1], 0) == 1.0f);                           /* the track's own: none */
+    CHECK(library_rg_gain(lib, t[0], 1) == library_rg_gain(lib, t[0], 0));   /* (the album's not all known) */
+    rg = (lib_rg_t){1, -24.0f, 0, 0, 0, 0};                                  /* (the limit: kept) */
+    library_rg_store(lib, t[1], &rg);
+    CHECK(fabsf(20 * log10f(library_rg_gain(lib, t[1], 0)) + 24.0f) < 0.01f);
 
     /* search: one list, the closest names first; case and accents ignored */
     lib_search_t sr;
@@ -1620,11 +1861,28 @@ int main(void)
     player_next(p);
     CHECK(cur_id(p) == t[2]);
     player_set_shuffle(p, 0);
-    /* Prev on the first song with Repeat all: its start, not the last song */
+    /* Prev on the first song with Repeat all: the last song (as Next goes
+     * round from the last to the first), and on from there backwards */
     player_play(p, t, N, 0);
     player_prev(p);
-    CHECK(cur_id(p) == t[0]);
+    CHECK(cur_id(p) == t[N - 1] && player_queue_len(p) == 0);
+    player_prev(p);
+    CHECK(cur_id(p) == t[N - 2]);
+    /* shuffled: the last of the play order (this cycle's), not of the album */
+    player_set_shuffle(p, 1);
+    player_play(p, t, N, 2);
+    CHECK(cur_id(p) == t[2] && player_queue_len(p) == N - 1);
+    int64_t last_id = player_queue_at(p, N - 2), next_to_last = player_queue_at(p, N - 3);
+    player_prev(p);
+    CHECK(cur_id(p) == last_id && player_queue_len(p) == 0);
+    player_prev(p);
+    CHECK(cur_id(p) == next_to_last);
+    player_set_shuffle(p, 0);
+    /* Repeat off: the first song's start, as before */
     player_set_repeat(p, REPEAT_OFF);
+    player_play(p, t, N, 0);
+    player_prev(p);
+    CHECK(cur_id(p) == t[0] && player_queue_len(p) == N - 1);
 
     /* Add to queue after Previous: right after the current song when nothing
      * queued by hand is still to come (it went to where the player had been,
@@ -1819,7 +2077,42 @@ int main(void)
         CHECK(!player_episode(p, NULL, NULL) && player_radio(p));
         player_episode_play(p, &ep);
         CHECK(player_episode(p, NULL, NULL) && !player_radio(p));
+
+        /* a streamed episode that can't be started says why (it showed as
+         * stopped, nothing more): no network; with one, played again, the
+         * server not reached, or not one it plays (an address with no
+         * server's name in it: it fails at once, with FFmpeg as without) */
+        CHECK(player_stream_why(1, DECODER_WHY_NET) == PLAYER_STREAM_NO_NET &&
+              player_stream_why(1, 0) == PLAYER_STREAM_NO_NET &&
+              player_stream_why(0, DECODER_WHY_NET) == PLAYER_STREAM_UNREACHABLE &&
+              player_stream_why(0, DECODER_WHY_REFUSED) == PLAYER_STREAM_REFUSED &&
+              player_stream_why(0, 0) == PLAYER_STREAM_FAILED && player_stream_why(0, DECODER_WHY_MEMORY) == PLAYER_STREAM_FAILED);
+        player_episode_t se = {0};
+        snprintf(se.show, sizeof se.show, "The Show");
+        snprintf(se.title, sizeof se.title, "Episode 8");
+        snprintf(se.path, sizeof se.path, "http://:0/episode-8.mp3");
+        player_radio_net(p, 0);
+        player_episode_play(p, &se);
+        WAIT_FOR(p, (player_now(p, &n), n.podcast_failed), SLOW);
+        CHECK(n.podcast && n.podcast_stream && !n.playing && n.podcast_failed == PLAYER_STREAM_NO_NET);
+        unsigned fails = n.podcast_fail_seq;
+        player_radio_net(p, 1);
+        player_toggle_pause(p);                           /* (Play: tried again) */
+        player_now(p, &n);
+        CHECK(n.podcast && !n.podcast_failed);
+        WAIT_FOR(p, (player_now(p, &n), n.podcast_failed), SLOW);
+        CHECK(!n.playing && (n.podcast_failed == PLAYER_STREAM_UNREACHABLE || n.podcast_failed == PLAYER_STREAM_FAILED) &&
+              n.podcast_fail_seq == fails + 1);
+        /* a downloaded one that can't be played: as before (it stays cued) */
+        player_episode_t de = se;
+        snprintf(de.path, sizeof de.path, "%s/no-such-episode.mp3", dir);
+        player_episode_play(p, &de);
+        WAIT_FOR(p, 0, 300);
+        player_now(p, &n);
+        CHECK(n.podcast && !n.podcast_stream && !n.playing && !n.podcast_failed);
         player_play(p, t, N, 0);
+        player_now(p, &n);
+        CHECK(!n.podcast && !n.podcast_failed);
     }
 
     test_radio_net(p, music);
@@ -1970,6 +2263,15 @@ int main(void)
             player_save_flush();
             CHECK(stat(queue, &q1) == 0 && q1.st_mtime == q0.st_mtime && pos_record(queue, &ms) == t[0]);
         }
+        /* The place that hasn't moved isn't written again either (the radio or an
+         * episode on: the queue's place stays put, and the same record was written
+         * and synced to the card every 10 s while they played); one that moved is. */
+        for (int k = 0; k < 3; k++) {
+            CHECK(utimes(posf, was) == 0 && stat(posf, &q0) == 0);
+            CHECK(player_save_place(p, queue) == 0);
+            player_save_flush();
+            CHECK(stat(posf, &q1) == 0 && q1.st_mtime == q0.st_mtime && pos_record(queue, &ms) == t[0]);
+        }
         player_next(p);                           /* (another track: its record, the queue as it was) */
         WAIT_FOR(p, cur_id(p) == t[1], SLOW);
         player_pause(p, 1);
@@ -1977,6 +2279,7 @@ int main(void)
         CHECK(player_save_place(p, queue) == 0);
         player_save_flush();
         CHECK(stat(queue, &q1) == 0 && q1.st_mtime == q0.st_mtime && pos_record(queue, &ms) == t[1]);
+        CHECK(stat(posf, &q1) == 0 && q1.st_mtime != was[0].tv_sec);
         static const char *const WHAT[] = {"repeat", "play next", "move", "remove", "shuffle", "clear", "a new queue"};
         for (int c = 0; c < 7; c++) {
             if (c == 2) CHECK(player_queue_len(p) >= 2);   /* (something to move) */
@@ -2332,15 +2635,15 @@ int main(void)
     }
 
     /* Menu > Shuffle on an album or an artist (player_shuffle_these): every
-     * song once, the Shuffle setting as it was (off); one album's songs mixed even when shuffle plays
-     * whole albums (an artist's albums stay whole then); these 0.3 s tracks are
-     * all "interludes", so they play rather than nothing */
+     * song once, the Shuffle setting as it was (off); its songs mixed, or with
+     * Shuffle albums its albums whole (here one: in order); these 0.3 s tracks
+     * are all "interludes", so they play rather than nothing */
     player_set_shuffle(p, 0);
-    player_shuffle_prefs_t sp = {.albums = 1, .freshness = 1, .skip_interludes = 1, .exclude_spoken = 1};
+    player_shuffle_prefs_t sp = {.freshness = 1, .skip_interludes = 1, .exclude_spoken = 1};
     player_set_shuffle_prefs(p, &sp);
     int in_order = 0;
     for (int k = 0; k < 8; k++) {
-        CHECK(player_shuffle_these(p, t, N, 1) == N && !player_shuffle(p) && player_queue_len(p) == N - 1);
+        CHECK(player_shuffle_these(p, t, N, 0) == N && !player_shuffle(p) && player_queue_len(p) == N - 1);
         int64_t seq[N];
         seq[0] = cur_id(p);
         for (int i = 1; i < N; i++) seq[i] = player_queue_at(p, i - 1);
@@ -2350,17 +2653,17 @@ int main(void)
         in_order += !memcmp(seq, t, sizeof seq);
     }
     CHECK(in_order < 8);                                  /* (all 8 in order: 1 in 720^8) */
-    CHECK(player_shuffle_these(p, t, N, 0) == N && cur_id(p) == t[0] && player_queue_at(p, 0) == t[1]);
+    CHECK(player_shuffle_these(p, t, N, 1) == N && cur_id(p) == t[0] && player_queue_at(p, 0) == t[1]);
     CHECK(player_shuffle_these(p, t, 0, 1) == 0);
     /* Shuffle all on a big library (here: any): one song at once, the whole
      * order at the next tick, around it; a key before that tick finds the
      * whole queue; something else started meanwhile isn't overwritten */
     {
-        player_shuffle_prefs_t all = {.albums = 0, .freshness = 1};
+        player_shuffle_prefs_t all = {.freshness = 1};
         player_set_shuffle_prefs(p, &all);
         player_test_shuffle_soon(1);
         for (int k = 0; k < 6; k++) {
-            player_shuffle_all(p);
+            player_shuffle_all(p, 0);
             int64_t first = cur_id(p);
             CHECK(player_shuffle(p) && first > 0 && player_queue_len(p) == 0);     /* (the one song) */
             tick_till_queued(p);                                                   /* (its worker's order) */
@@ -2373,11 +2676,11 @@ int main(void)
             }
             CHECK(each);                                                           /* every song once */
         }
-        player_shuffle_all(p);
+        player_shuffle_all(p, 0);
         int64_t first = cur_id(p);
         player_next(p);                                   /* (before any tick) */
         CHECK(cur_id(p) != first && idx_of_id(t, N, cur_id(p)) >= 0 && player_queue_len(p) == N - 2);
-        player_shuffle_all(p);
+        player_shuffle_all(p, 0);
         player_set_shuffle(p, 0);                         /* shuffle off at once: all the songs, in order: */
         {                                                 /* those after the one that's on (none, when it's the last:
                                                            * one start in six, and "> 0" failed then) */
@@ -2385,27 +2688,63 @@ int main(void)
             CHECK(!player_shuffle(p) && at >= 0 && player_queue_len(p) == N - 1 - at);
             if (at < N - 1) CHECK(player_queue_at(p, 0) == t[at + 1]);
         }
-        player_shuffle_all(p);
+        player_shuffle_all(p, 0);
         player_play(p, t, 3, 0);                          /* an album started instead: it stays */
         player_tick(p);
         CHECK(cur_id(p) == t[0] && player_queue_len(p) == 2);
-        all.albums = 1;                                   /* whole albums: from the album's first track */
-        player_set_shuffle_prefs(p, &all);
-        player_shuffle_all(p);
+        player_shuffle_all(p, 1);                         /* Shuffle all albums: from the album's first track */
         CHECK(cur_id(p) == t[0]);
         tick_till_queued(p);
         CHECK(cur_id(p) == t[0] && player_queue_len(p) == N - 1 && player_queue_at(p, 0) == t[1]);
-        player_shuffle_all(p);                            /* a second before the first's order is taken: */
-        player_shuffle_all(p);                            /* (the first's worker dropped, its order unused) */
+        {                                                 /* ...and still whole albums after a restart */
+            char qf[PATH_MAX];
+            snprintf(qf, sizeof qf, "%s/albums-queue.txt", dir);
+            CHECK(player_save(p, qf) == 0);
+            player_save_flush();
+            CHECK(file_has(qf, "\nalbums 1\n"));
+            player_shuffle_all(p, 0);                     /* (another queue meanwhile) */
+            tick_till_queued(p);
+            CHECK(player_save(p, qf) == 0);
+            player_save_flush();
+            CHECK(!file_has(qf, "albums"));               /* (Shuffle all songs: the line not written) */
+            player_shuffle_all(p, 1);
+            tick_till_queued(p);
+            CHECK(player_save(p, qf) == 0);
+            player_save_flush();
+            player_play(p, t, 3, 0);
+            CHECK(player_restore(p, qf) == 0);
+            player_set_shuffle(p, 0);                     /* shuffle off and on: built again, whole albums */
+            player_set_shuffle(p, 1);
+            int64_t c = cur_id(p);
+            int at = idx_of_id(t, N, c);
+            CHECK(at >= 0 && player_queue_len(p) == N - 1 && (at == N - 1 || player_queue_at(p, 0) == t[at + 1]));
+            /* a queue from 0.25 with Shuffle by Albums on (no "albums" line then): whole albums too */
+            player_shuffle_all(p, 0);
+            tick_till_queued(p);
+            CHECK(player_save(p, qf) == 0);
+            player_save_flush();
+            CHECK(!file_has(qf, "albums"));
+            CHECK(player_restore(p, qf) == 0);
+            player_restore_albums(p);
+            player_set_shuffle(p, 0);
+            player_set_shuffle(p, 1);
+            c = cur_id(p);                                /* (the album on from the song that's on) */
+            at = idx_of_id(t, N, c);
+            CHECK(at >= 0 && (at == N - 1 || player_queue_at(p, 0) == t[at + 1]));
+            CHECK(player_save(p, qf) == 0);
+            player_save_flush();
+            CHECK(file_has(qf, "\nalbums 1\n"));
+        }
+        player_shuffle_all(p, 1);                         /* a second before the first's order is taken: */
+        player_shuffle_all(p, 1);                         /* (the first's worker dropped, its order unused) */
         tick_till_queued(p);
         CHECK(player_queue_len(p) == N - 1);
         player_test_shuffle_soon(0);
-        player_shuffle_all(p);                            /* (a small library: all at once, as before) */
+        player_shuffle_all(p, 1);                         /* (a small library: all at once, as before) */
         CHECK(player_queue_len(p) == N - 1);
     }
-    sp.albums = 0;
     player_set_shuffle_prefs(p, &sp);
-    CHECK(player_shuffle_these(p, t, N, 1) == N);           /* songs: all interludes, all played */
+    CHECK(player_shuffle_these(p, t, N, 0) == N);           /* songs: all interludes, all played */
     player_pause(p, 1);
     /* an artist's songs: an album artist's albums whole; a guest's, only theirs */
     lib_list_t at, arts;

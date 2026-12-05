@@ -9,9 +9,9 @@
  *   fuzz TARGET SECONDS SEED... -> crash-TARGET-PID-TIME (the input) on a crash
  *   fuzz TARGET -run FILE...    -> run inputs once (to reproduce)
  *
- * TARGET: json feed opml search chapters dates cue m3u theme stream rfmeta rdir
- * cover mp3 flac ogg opus dsf dff art zip settings lang wifitxt batlog radio
- * release clock keys upt. Seeds: the files in
+ * TARGET: json feed opml search chapters dates cue m3u theme layout stream rfmeta rdir
+ * cover mp3 flac ogg opus dsf dff wav aiff fat play art zip settings lang wifitxt batlog
+ * radio release clock (and TZ rules) keys upt stage url http pods wifi. Seeds: the files in
  * tests/data and tests/fixtures, and a few music files' first 64-400 KB.
  * FUZZ_TMP: where the file targets write their input (default /tmp);
  * FUZZ_CORPUS: a folder each new input is kept in, to seed the next run.
@@ -19,6 +19,7 @@
  * Found on 2026-11-21: a PNG of 0-bit samples (8 % 0), nonsense podcast
  * lengths and chapter times (overflow).
  */
+#include <dirent.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -33,12 +34,16 @@
 #include "audio/streamlist.h"
 #include "core/batlog.h"
 #include "core/lang.h"
+#include "core/pods.h"
 #include "core/settings.h"
 #include "core/tz.h"
+#include "core/wifictry.h"
 #include "core/wifitxt.h"
+#include "core/wifiwhy.h"
 #include "library/keys.h"
 #include "library/artdec.h"
 #include "library/cue.h"
+#include "library/fatwalk.h"
 #include "library/playlist.h"
 #include "library/tags.h"
 #include "library/scripts.h"
@@ -47,7 +52,10 @@
 #include "net/lyricfind.h"
 #include "net/json.h"
 #include "net/netclock.h"
+#include "net/neturl.h"
 #include "net/podcast.h"
+#include "net/portal.h"
+#include "net/radioicon.h"
 #include "net/radiodir.h"
 #include "net/unzip.h"
 #include "net/update.h"
@@ -55,6 +63,7 @@
 #include "player/rfmeta.h"
 #include "sys/hibyupt.h"
 #include "ui/glyphpack.h"
+#include "ui/layout.h"
 #include "ui/theme.h"
 
 /* ---------- coverage ---------- */
@@ -105,26 +114,42 @@ static void json_walk(json_t v, int depth)
     json_member(v, "name", &c);
 }
 
-static void t_json(const char *s, size_t n) { json_walk(json_root(s, n), 0); }
+static char *exact(const char *s, size_t n);
 
+/* (in a block exactly its size: json.h says it never reads past the text) */
+static void t_json(const char *s, size_t n)
+{
+    char *b = exact(s, n);
+    json_walk(json_root(b, n), 0);
+    free(b);
+}
+
+/* (the feed, OPML and search readers too: given a length, they read no further) */
 static void t_feed(const char *s, size_t n)
 {
     static pod_show_t show;
     static pod_episode_t eps[POD_MAX_EPISODES];
     memset(&show, 0, sizeof show);
-    pod_parse_feed(s, n, &show, eps, POD_MAX_EPISODES);
+    char *b = exact(s, n);
+    pod_parse_feed(b, n, &show, eps, POD_MAX_EPISODES);
+    pod_feed_complete(b, n);
+    free(b);
 }
 
 static void t_opml(const char *s, size_t n)
 {
     static pod_show_t out[POD_MAX_SHOWS];
-    pod_parse_opml(s, n, out, POD_MAX_SHOWS);
+    char *b = exact(s, n);
+    pod_parse_opml(b, n, out, POD_MAX_SHOWS);
+    free(b);
 }
 
 static void t_search(const char *s, size_t n)
 {
     static pod_show_t out[POD_SEARCH_MAX];
-    pod_parse_search(s, n, out, POD_SEARCH_MAX);
+    char *b = exact(s, n);
+    pod_parse_search(b, n, out, POD_SEARCH_MAX);
+    free(b);
 }
 
 static void t_chapters(const char *s, size_t n)
@@ -176,6 +201,28 @@ static void t_theme(const char *s, size_t n)
     }
 }
 
+/* A layout file (the theme engine's): its first byte picks the screen it is read for, the rest
+ * is the file; read, then warned about with Studio Mint's colours (run from the repository) */
+static void t_layout(const char *s, size_t n)
+{
+    static theme_t th;
+    static int have;
+    if (!have) {
+        char e[256];
+        have = theme_load_file("assets/themes/studio-mint.theme", &th, e, sizeof e) == 0 ? 1 : -1;
+    }
+    if (n < 1) return;
+    static layout_t l;                          /* (zeroed once: read into again, its elements given back) */
+    char err[2048], msg[4096];
+    layout_screen_t screen = (layout_screen_t)((unsigned char)s[0] % LAYOUT_N);
+    if (layout_parse(s + 1, screen, &l, err, sizeof err) == 0 && have > 0) {
+        layout_validate(&l, &th, msg, sizeof msg);
+        const char *pics[64];
+        layout_pictures(&l, pics, 64);
+    }
+    layout_release(&l);
+}
+
 static void t_stream(const char *s, size_t n)
 {
     char out[1024];
@@ -223,7 +270,7 @@ static void t_lyrics(const uint8_t *d, size_t n)
     lyrics_looks_synced((const char *)d, n);
     if (lyrics_parse((const char *)d, n, &l)) return;
     for (int i = 0; i < l.n; i++) {
-        if (strlen(lyrics_line(&l, i)) > 2 * n) abort();          /* (Latin-1 read as UTF-8: twice at most) */
+        if (strlen(lyrics_line(&l, i)) > 3 * n) abort();          /* (Windows-1252 read as UTF-8: three times at most, for € ™ …) */
         if (l.synced && i && l.line[i].ms < l.line[i - 1].ms) abort();
         if (l.synced && l.line[i].ms < 0) abort();
     }
@@ -241,13 +288,17 @@ static void t_lyricfind(const char *s, size_t n)
     for (size_t k = 0; k < sizeof dur / sizeof dur[0]; k++) {
         char *text = NULL;
         size_t tl = 0;
-        int r = lf_parse(s, n, dur[k], &text, &tl);
-        if ((r == 1) != (text != NULL)) abort();
-        if (text) {
-            lyrics_t l;
-            if (strlen(text) != tl) abort();
-            if (lyrics_parse(text, tl, &l) == 0) lyrics_free(&l);
-            free(text);
+        for (int search = 0; search < 2; search++) {   /* (the song's answer; the search's list) */
+            lf_song_t song = {.artist = "Somebody", .title = "A song", .duration_s = dur[k]};
+            int r = search ? lf_pick_timed(s, n, &song, &text, &tl) : lf_parse(s, n, dur[k], &text, &tl);
+            if ((r == 1) != (text != NULL)) abort();
+            if (text) {
+                lyrics_t l;
+                if (strlen(text) != tl) abort();
+                if (lyrics_parse(text, tl, &l) == 0) lyrics_free(&l);
+                free(text);
+                text = NULL;
+            }
         }
     }
 }
@@ -295,6 +346,29 @@ static void t_dsd(const uint8_t *d, size_t n, const char *ext)
     dsd_close(x);
 }
 
+/* A file played as the engine plays it (decoder.c, the formats it reads
+ * without FFmpeg, by what the file starts with): read a while, a seek to its
+ * middle and back to the start. It must end, never hang or read past what
+ * the decoder said it would give. */
+static void t_play(const uint8_t *d, size_t n)
+{
+    const char *ext = n >= 4 && !memcmp(d, "fLaC", 4) ? "flac" : n >= 4 && !memcmp(d, "OggS", 4) ? "ogg"
+                    : n >= 4 && !memcmp(d, "DSD ", 4) ? "dsf" : n >= 4 && !memcmp(d, "FRM8", 4) ? "dff" : "mp3";
+    audio_format_t f;
+    decoder_t *x = decoder_open(as_file(d, n, ext), &f);
+    if (!x) return;
+    if (f.channels < 1 || f.channels > 8 || !f.rate) abort();
+    static int32_t out[4096 * 8 + 1];
+    out[4096 * f.channels] = 0x5a5a5a5a;           /* (past the most it may write) */
+    long r;
+    for (int i = 0; i < 64 && (r = decoder_read(x, out, 4096)) > 0; i++)
+        if (r > 4096) abort();
+    if (f.total_frames && decoder_seek(x, f.total_frames / 2) == 0) decoder_read(x, out, 4096);
+    if (decoder_seek(x, 0) == 0) decoder_read(x, out, 1000);
+    if (out[4096 * f.channels] != 0x5a5a5a5a) abort();
+    decoder_close(x);
+}
+
 static int zsink(const void *data, size_t len, void *ctx) { (void)data; (void)len; (void)ctx; return 0; }
 
 static void t_zip(const uint8_t *d, size_t n)
@@ -309,9 +383,19 @@ static void t_zip(const uint8_t *d, size_t n)
 
 static void t_settings(const uint8_t *d, size_t n)
 {
-    settings_load(as_file(d, n, "ini"));
+    const char *path = as_file(d, n, "ini");
+    settings_load(path);
     settings_get("a.b", "x");
     settings_get_int("volume", 3);
+    settings_get_i64("clock.last", 0);
+    /* ...and saved with a change, and read back: what it held is still there */
+    char was[64];
+    snprintf(was, sizeof was, "%s", settings_get("a.b", ""));
+    settings_set("fuzz.changed", "1");
+    if (settings_save() == 0) {
+        settings_load(path);
+        if (strncmp(settings_get("a.b", ""), was, sizeof was - 1) || strcmp(settings_get("fuzz.changed", ""), "1")) abort();
+    }
 }
 
 static void t_lang(const uint8_t *d, size_t n)
@@ -328,7 +412,7 @@ static void t_wifitxt(const char *s, size_t n)
     int bad = 0;
     int k = wifitxt_parse(s, n, nets, WIFITXT_MAX, &bad);
     for (int i = 0; i < k; i++)                  /* (each a string that ends inside its array) */
-        if (strlen(nets[i].ssid) > 32 || strlen(nets[i].pass) > 63) abort();
+        if (strlen(nets[i].ssid) > 32 || strlen(nets[i].pass) > 64) abort();
 }
 
 static void t_batlog(const uint8_t *d, size_t n)
@@ -348,6 +432,58 @@ static void t_batlog(const uint8_t *d, size_t n)
     batlog_note(&b, 20, 80, 0);
     batlog_clock_set(&b, 1795003600, 30);
     batlog_off(&b, 40);
+}
+
+/* What headphones send (AirPods' packets, a Bose stream's frames: from
+ * outside, over Bluetooth), the state written for the player and read back
+ * (the same), and the buds' in and out as the player follows them */
+static void t_pods(const char *s, size_t n)
+{
+    const uint8_t *d = (const uint8_t *)s;
+    pods_t p, q;
+    pods_init(&p);
+    pods_packet(&p, d, n);
+    size_t at = 0, f;
+    while (at < n && (f = pods_bmap_frame(d + at, n - at)) > 0) {
+        if (f > n - at) abort();
+        pods_bmap_packet(&p, d + at, f);
+        at += f;
+    }
+    char text[256], bat[64];
+    pods_format(&p, text, sizeof text);
+    if (pods_parse(&q, text) || memcmp(&p, &q, sizeof p)) abort();
+    pods_battery_text(&p, 1, bat, sizeof bat);
+    pods_battery_text(&p, 0, bat, 8);
+    pods_parse(&q, s);
+    pods_ear_t e;
+    pods_ear_reset(&e);
+    for (size_t i = 0; i < n && i < 64; i++) pods_ear_step(&e, (int)(d[i] % 4) - 1, d[i] & 4, (uint32_t)i * 997u, d[i] & 8);
+}
+
+/* wpa_supplicant's lines (what a network said, and a beacon's elements as
+ * hex: from outside, over the air), a line at a time */
+static void t_wifi(const char *s, size_t n)
+{
+    char *b = malloc(n + 1);
+    memcpy(b, s, n + 1);
+    wifiwhy_info_t w;
+    wifiwhy_init(&w);
+    wifictry_t t;
+    wifictry_init(&t);
+    for (char *l = b, *e; l; l = e ? e + 1 : NULL) {
+        e = strchr(l, '\n');
+        if (e) *e = '\0';
+        wifiwhy_line(&w, l);
+        char cc[3];
+        if (wifictry_from_ies(l, cc)) {
+            if (strlen(cc) != 2 || cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z') abort();
+            wifictry_vote(&t, cc, 1 + (int)(strlen(l) % 3));
+        } else if (cc[0]) abort();
+    }
+    if (w.channel < 0 || w.channel > 180) abort();
+    const char *c = wifictry_pick(&t);
+    if (c && strlen(c) != 2) abort();
+    free(b);
 }
 
 static void t_radio(const char *s, size_t n)
@@ -374,7 +510,81 @@ static void t_release(const char *s, size_t n)
 static void t_clock(const char *s, size_t n)
 {
     netclock_parse_date(s, n);
-    tz_find(s);          /* (not tz_rule_offset: only the built-in rules reach it; a ten-digit hour overflows its int) */
+    tz_find(s);
+    /* the input as a POSIX TZ rule, around a year and at its ends */
+    static const int64_t at[] = {0, 1767225600LL, 1782000000LL, 1798761599LL, 4102444800LL};
+    for (size_t i = 0; i < sizeof at / sizeof at[0]; i++) tz_rule_offset(s, at[i]);
+}
+
+/* A copy of s in a block exactly its size (no NUL after it): a reader of a
+ * span that reads past it stops the run under ASan */
+static char *exact(const char *s, size_t n)
+{
+    char *b = malloc(n ? n : 1);
+    memcpy(b, s, n);
+    return b;
+}
+
+/* out (a block of cap bytes) as the writers promise it: a string within it,
+ * one line (no control character) when line is set */
+static void check_out(const char *out, size_t cap, int line)
+{
+    size_t k = strnlen(out, cap);
+    if (k >= cap) abort();
+    for (size_t i = 0; line && i < k; i++)
+        if ((unsigned char)out[i] < 0x20 || out[i] == 0x7f) abort();
+}
+
+/* Addresses and names from answers (net/neturl.c), a stream given to the
+ * directory and a page's links (net/radioicon.c): the input's first line is
+ * one address (or name), the rest another */
+static void t_url(const char *s, size_t n)
+{
+    const char *nl = memchr(s, '\n', n);
+    size_t al = nl ? (size_t)(nl - s) : n;
+    char *a = malloc(al + 1), *b = strdup(nl ? nl + 1 : "");
+    memcpy(a, s, al);
+    a[al] = '\0';
+    for (int cap = 1; cap < 600; cap += cap < 16 ? 1 : 97) {
+        if (net_url_ok(a, (size_t)cap, 0)) {
+            if (strlen(a) >= (size_t)cap || strncmp(a, "http", 4)) abort();
+            for (const char *c = a; *c; c++) if ((unsigned char)*c <= ' ' || *c == '|' || *c == 0x7f) abort();
+        }
+        net_url_ok(a, (size_t)cap, NET_URL_PUBLIC);
+    }
+    net_host_public(a, 0);
+    net_host_public(a, 1);
+    net_same_host(a, b);
+    if (net_name_ok(a) && (strlen(a) >= NET_NAME_MAX || strchr(a, '/') || !strcmp(a, ".."))) abort();
+    static const size_t CAPS[] = {1, 2, 3, 4, 5, 7, 64};
+    for (size_t k = 0; k < sizeof CAPS / sizeof *CAPS; k++) {
+        char *o = malloc(CAPS[k]);
+        size_t w = net_url_put(o, 0, CAPS[k], a, (int)(k & 1));
+        check_out(o, CAPS[k], 1);
+        if (w != strlen(o)) abort();
+        net_one_line(o, CAPS[k], a);
+        check_out(o, CAPS[k], 1);
+        ricon_test_join(a, b, o, CAPS[k]);
+        free(o);
+    }
+    char j[420];
+    if (ricon_test_join(b, a, j, sizeof j) == 0) {       /* (an address to fetch, not to keep: no blank or control byte) */
+        check_out(j, sizeof j, 0);
+        for (const char *c = j; *c; c++) if ((unsigned char)*c <= ' ') abort();
+    }
+    ricon_stream_askable(a);
+    free(a);
+    free(b);
+}
+
+/* HTTP answers read by hand: the sign-in check's (net/portal.c) and the
+ * clock's Date (net/netclock.c), each given n bytes and no more */
+static void t_http(const char *s, size_t n)
+{
+    char *b = exact(s, n);
+    portal_verdict(b, n);
+    netclock_parse_date(b, n);
+    free(b);
 }
 
 static void t_keys(const char *s, size_t n)
@@ -385,6 +595,24 @@ static void t_keys(const char *s, size_t n)
     key_artist(s, s, out, 8);
     key_credits(s, s + n / 2, names);
     key_is_various(s);
+}
+
+/* A card's FAT32 partition as the fast walk reads it (fatwalk.c): the whole
+ * tree, and down to a start folder by name; every path it gives is a string
+ * that ends within its limit */
+static int fat_file(const char *path, int64_t mtime, int64_t size, void *ctx)
+{
+    (void)mtime, (void)size;
+    if (strlen(path) >= 2048) abort();
+    return ++*(int *)ctx > 100000;                /* (enough: a walk that names more is going round) */
+}
+
+static void t_fat(const uint8_t *d, size_t n)
+{
+    int count = 0;
+    fatwalk(as_file(d, n, "img"), "/mnt/sd", "", fat_file, &count);
+    count = 0;
+    fatwalk(g_tmp, "/mnt/sd", "Music/A", fat_file, &count);
 }
 
 /* A character pack from outside (a download, a copy from a computer): opened,
@@ -432,14 +660,96 @@ static void t_scripts(const char *s, size_t n)
     if (c.simplified_chars > 1060 || c.traditional_chars > 1389) abort();
 }
 
+/* The file as it is on disk now is d's n bytes */
+static int file_is(const char *path, const uint8_t *d, size_t n)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    uint8_t *b = malloc(n + 1);
+    size_t k = fread(b, 1, n + 1, f);
+    fclose(f);
+    int same = k == n && !memcmp(b, d, n);
+    free(b);
+    return same;
+}
+
 static void t_upt(const uint8_t *d, size_t n)
 {
     static upt_t u;
-    if (upt_open(&u, as_file(d, n, "upt"), 0) == 0) {
+    const char *path = as_file(d, n, "upt");
+    if (upt_open(&u, path, 0) == 0) {
         upt_file(&u, "update.txt");
         upt_check(&u, NULL, NULL);
     }
     upt_close(&u);
+    /* Uninstall Fathom's change, on whatever layout opens as HiBy's (the
+     * images' MD5s taken as checked: random bytes never match them): once
+     * patched, the file reads as patched, its update.txt the one written;
+     * undone, it is byte for byte what it was. */
+    char undo[600];
+    snprintf(undo, sizeof undo, "%s.undo", path);
+    unlink(undo);
+    if (upt_open(&u, path, 1) == 0 && u.kind == UPT_HIBY && upt_file(&u, "uboot.bin")) {
+        u.checked = 1;
+        memset(u.uboot_md5, 'a', 32);
+        u.uboot_md5[32] = '\0';
+        upt_err_t e = upt_patch(&u, undo);
+        char want[sizeof u.manifest];
+        snprintf(want, sizeof want, "%s", u.manifest);
+        upt_close(&u);
+        if (e == UPT_OK) {
+            static upt_t v;
+            if (upt_open(&v, path, 0) != UPT_OK || v.kind != UPT_HIBY_PATCHED || strcmp(v.manifest, want)) abort();
+            upt_close(&v);
+        }
+        if (access(undo, F_OK) == 0 && (upt_undo(path, undo) != UPT_OK || !file_is(path, d, n))) abort();
+    } else {
+        upt_close(&u);
+    }
+    unlink(undo);
+}
+
+/* A walk of what's under dir: 0 if everything is in the two folders made
+ * for it (a/b/c/d/stage and a/b/c/d/card, below) */
+static int only_inside(const char *dir, int depth)
+{
+    static const char *const way[] = {"a", "b", "c", "d"};
+    DIR *dd = opendir(dir);
+    if (!dd) return 0;
+    struct dirent *e;
+    int bad = 0;
+    while (!bad && (e = readdir(dd))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (depth < 4) {
+            char sub[1024];
+            snprintf(sub, sizeof sub, "%s/%s", dir, e->d_name);
+            bad = strcmp(e->d_name, way[depth]) || only_inside(sub, depth + 1);
+        } else {
+            bad = strcmp(e->d_name, "stage") && strcmp(e->d_name, "card");
+        }
+    }
+    closedir(dd);
+    return bad;
+}
+
+/* An update over Wi-Fi from a damaged or hostile zip: staged (its paths,
+ * its checksums), then installed onto a card of its own. Nothing may land
+ * outside the stage and the card. */
+static void t_stage(const uint8_t *d, size_t n)
+{
+    const char *tmp = getenv("FUZZ_TMP") ? getenv("FUZZ_TMP") : "/tmp";
+    char root[600], stage[700], card[700];
+    snprintf(root, sizeof root, "%s/fuzz-stage", tmp);
+    update_remove_tree(root);
+    snprintf(card, sizeof card, "%s/a/b/c/d/card/fathom/bin/", root);
+    for (char *s = card + 1; *s; s++)
+        if (*s == '/') { *s = '\0'; mkdir(card, 0755); *s = '/'; }
+    snprintf(card, sizeof card, "%s/a/b/c/d/card", root);
+    snprintf(stage, sizeof stage, "%s/a/b/c/d/stage", root);
+    const char *zip = as_file(d, n, "zip");
+    update_stage_needs(zip, 32768, 0);
+    if (update_stage(zip, stage, NULL, NULL, NULL) == UPDATE_OK) update_install(card, stage);
+    if (only_inside(root, 0)) abort();
 }
 
 static const char *g_target;
@@ -459,6 +769,7 @@ static void run_one(const uint8_t *d, size_t n)
     else if (!strcmp(t, "cue")) t_cue(s, n);
     else if (!strcmp(t, "m3u")) t_m3u(s, n);
     else if (!strcmp(t, "theme")) t_theme(s, n);
+    else if (!strcmp(t, "layout")) t_layout(s, n);
     else if (!strcmp(t, "stream")) t_stream(s, n);
     else if (!strcmp(t, "rfmeta")) t_rfmeta(s, n);
     else if (!strcmp(t, "rdir")) t_rdir(s, n);
@@ -469,6 +780,10 @@ static void run_one(const uint8_t *d, size_t n)
     else if (!strcmp(t, "opus")) t_tags(d, n, "opus");
     else if (!strcmp(t, "dsf")) { t_tags(d, n, "dsf"); t_dsd(d, n, "dsf"); }
     else if (!strcmp(t, "dff")) { t_tags(d, n, "dff"); t_dsd(d, n, "dff"); }
+    else if (!strcmp(t, "play")) t_play(d, n);
+    else if (!strcmp(t, "wav")) t_tags(d, n, "wav");
+    else if (!strcmp(t, "aiff")) t_tags(d, n, "aiff");
+    else if (!strcmp(t, "fat")) t_fat(d, n);
     else if (!strcmp(t, "art")) t_art(d, n);
     else if (!strcmp(t, "zip")) t_zip(d, n);
     else if (!strcmp(t, "settings")) t_settings(d, n);
@@ -480,10 +795,15 @@ static void run_one(const uint8_t *d, size_t n)
     else if (!strcmp(t, "clock")) t_clock(s, n);
     else if (!strcmp(t, "keys")) t_keys(s, n);
     else if (!strcmp(t, "upt")) t_upt(d, n);
+    else if (!strcmp(t, "stage")) t_stage(d, n);
     else if (!strcmp(t, "glyphpack")) t_glyphpack(d, n);
     else if (!strcmp(t, "scripts")) t_scripts(s, n);
     else if (!strcmp(t, "lyrics")) t_lyrics(d, n);
     else if (!strcmp(t, "lyricfind")) t_lyricfind(s, n);
+    else if (!strcmp(t, "url")) t_url(s, n);
+    else if (!strcmp(t, "http")) t_http(s, n);
+    else if (!strcmp(t, "pods")) t_pods(s, n);
+    else if (!strcmp(t, "wifi")) t_wifi(s, n);
     else { fprintf(stderr, "unknown target %s\n", t); exit(2); }
     free(s);
 }
@@ -512,6 +832,15 @@ static void on_alarm(int sig)
     _exit(3);
 }
 
+/* a target's own check failing (abort): the input kept as for a crash */
+static void on_abort(int sig)
+{
+    (void)sig;
+    fprintf(stderr, "fuzz: a check failed (abort)\n");
+    dump_current();
+    _exit(4);
+}
+
 static void add(const uint8_t *d, size_t n)
 {
     if (g_nc == g_capc) { g_capc = g_capc ? g_capc * 2 : 64; g_corp = realloc(g_corp, (size_t)g_capc * sizeof *g_corp); }
@@ -537,6 +866,9 @@ static const char *const DICT[] = {
     "ID3", "TIT2", "APIC", "CHAP", "CTOC", "COMM", "TXXX", "fLaC", "OggS", "OpusTags", "\x03vorbis",
     "METADATA_BLOCK_PICTURE=", "DSD ", "fmt ", "data", "FRM8", "DSD ", "PROP", "SND ", "PK\x03\x04", "PK\x01\x02",
     "PK\x05\x06", "\x89PNG\r\n\x1a\n", "IHDR", "IDAT", "\xff\xd8\xff", "\xff\xc2", "\xff\xc0",
+    "https://", "//", "@", "[::1]", ":8080", "%2F", "%", ".local", ".", "127.0.0.1", "192.168.1.1", "0x7f",
+    "HTTP/1.1 ", "HTTP/1.0 200 OK\r\n", "Location: ", "Date: ", "Transfer-Encoding: chunked\r\n", "\r\n\r\n",
+    "Sun, 06 Nov 1994 08:49:37 GMT", " GMT", "success\n",
 };
 
 static size_t mutate(uint8_t *b, size_t n, size_t cap)
@@ -602,6 +934,7 @@ int main(int argc, char **argv)
     g_seen = calloc(g_n_guards + 2, 1);
     __sanitizer_set_death_callback(dump_current);
     signal(SIGALRM, on_alarm);
+    signal(SIGABRT, on_abort);
     if (!strcmp(argv[2], "-run")) {
         for (int i = 3; i < argc; i++) {
             size_t n;

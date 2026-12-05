@@ -223,6 +223,125 @@ static void test_dropped(void)
     ev_ioctl = ev_ioctl_sys;
 }
 
+/* A key pressed while a fast spin keeps the queue full is never lost: the
+ * newest wheel steps make room for it (and for a jack change waiting), and
+ * it comes after the steps before it, in order. */
+static void test_key_over_wheel(void)
+{
+    input_event_t ev;
+    int steps = 0, back = 0, back_long = 0, jacks = 0, order_ok = 1;
+    send_ev(EV_REL, 0, 40);                       /* (full: 15 steps, the rest dropped) */
+    send_ev(EV_KEY, KEY_BACK, 1);
+    send_ev(EV_KEY, KEY_BACK, 0);
+    while (input_next(&ev, 200000)) {
+        if (ev.kind == IN_UI && ev.ui_key == UI_KEY_DOWN) { steps++; if (back) order_ok = 0; }
+        if (ev.kind == IN_UI && ev.ui_key == UI_KEY_BACK) back++;
+    }
+    CHECK(back == 1 && order_ok && steps == QUEUE - 2);
+
+    /* full, the headphones out (waiting), then Back: the unplug, then Back */
+    send_ev(EV_REL, 0, 40);
+    send_ev(EV_SW, SW_HEADPHONE_INSERT, 0);
+    send_ev(EV_KEY, KEY_BACK, 1);
+    send_ev(EV_KEY, KEY_BACK, 0);
+    steps = back = 0;
+    while (input_next(&ev, 200100)) {
+        if (ev.kind == IN_UI && ev.ui_key == UI_KEY_DOWN) steps++;
+        if (ev.kind == IN_JACKS) { jacks++; if (back || ev.hp) order_ok = 0; }
+        if (ev.kind == IN_UI && ev.ui_key == UI_KEY_BACK) back++;
+    }
+    CHECK(back == 1 && jacks == 1 && order_ok && steps == QUEUE - 3);
+    jack_hp = 1;
+
+    /* a long press that comes due while it's full: told all the same, once */
+    send_ev(EV_KEY, KEY_BACK, 1);
+    CHECK(input_next(&ev, 300000) == 0);
+    send_ev(EV_REL, 0, 40);
+    steps = back = 0;
+    while (input_next(&ev, 300000 + LONG_PRESS_MS)) {
+        if (ev.kind == IN_UI && ev.ui_key == UI_KEY_DOWN) steps++;
+        if (ev.kind == IN_UI && ev.ui_key == UI_KEY_BACK_LONG) back_long++;
+        if (ev.kind == IN_UI && ev.ui_key == UI_KEY_BACK) back++;
+    }
+    send_ev(EV_KEY, KEY_BACK, 0);
+    while (input_next(&ev, 301000)) back += ev.kind == IN_UI && ev.ui_key == UI_KEY_BACK;
+    CHECK(back_long == 1 && back == 0 && steps == QUEUE - 2);   /* (its release says nothing more) */
+
+    /* the wheel's steps alone never push each other out: the oldest stay */
+    send_ev(EV_REL, 0, 40);
+    steps = 0;
+    while (input_next(&ev, 302000)) steps += ev.kind == IN_UI;
+    CHECK(steps == QUEUE - 1);
+}
+
+/* Settings > Display > Keys with screen off: which events are the player's
+ * keys turned off for the dark screen. Play (OK, and Play as the screen-off
+ * path sends it), Prev and Next with their seeks, the volume keys: each by its
+ * own bit. Power, the headphones' buttons (their volume too), the jacks and
+ * the keys that do nothing with the screen off anyway: never. */
+static void test_dark_keys(void)
+{
+    static const struct { input_kind_t kind; int key; unsigned bit; } K[] = {
+        {IN_UI, UI_KEY_OK, UI_DARK_PLAY},         {IN_UI, UI_KEY_PLAY, UI_DARK_PLAY},
+        {IN_UI, UI_KEY_PREV, UI_DARK_TRACK},      {IN_UI, UI_KEY_NEXT, UI_DARK_TRACK},
+        {IN_UI, UI_KEY_SEEK_BACK, UI_DARK_TRACK}, {IN_UI, UI_KEY_SEEK_FWD, UI_DARK_TRACK},
+        {IN_VOLUME, 1, UI_DARK_VOLUME},           {IN_VOLUME, -1, UI_DARK_VOLUME},
+        {IN_UI, UI_KEY_UP, 0}, {IN_UI, UI_KEY_DOWN, 0}, {IN_UI, UI_KEY_MENU, 0}, {IN_UI, UI_KEY_MENU_LONG, 0},
+        {IN_UI, UI_KEY_BACK, 0}, {IN_UI, UI_KEY_BACK_LONG, 0}, {IN_UI, UI_KEY_DIMMER, 0}, {IN_UI, UI_KEY_BRIGHTER, 0},
+        {IN_POWER, 0, 0}, {IN_POWER_OFF, 0, 0}, {IN_JACKS, 0, 0},
+        {IN_MEDIA, IN_MEDIA_TOGGLE, 0}, {IN_MEDIA, IN_MEDIA_NEXT, 0}, {IN_MEDIA, IN_MEDIA_PREV, 0},
+    };
+    for (size_t i = 0; i < sizeof K / sizeof K[0]; i++)
+        for (unsigned on = 0; on <= UI_DARK_ALL; on++) {
+            input_event_t ev = {K[i].kind, K[i].key, 0, 0, 0};
+            int want = K[i].bit && !(on & K[i].bit);
+            if (input_dark_locked(&ev, on) != want) {
+                fprintf(stderr, "dark keys: event %d/%d with %u: %d\n", K[i].kind, K[i].key, on, !want);
+                t_fails++;
+            }
+        }
+
+    /* the headphones' volume buttons are theirs, the player's are not: the
+     * remote's step is never locked, also when it takes a wheel step's place
+     * in a full queue */
+    int p[2];
+    if (pipe(p)) { t_fails++; return; }
+    fcntl(p[0], F_SETFL, O_NONBLOCK);
+    fds[1] = p[0];
+    fd_remote[1] = 1;
+    fd_dropped[1] = 0;
+    nfds = 2;
+    struct input_event e;
+    memset(&e, 0, sizeof e);
+    e.type = EV_KEY;
+    e.code = KEY_VOLUMEUP;
+    e.value = 1;
+    input_event_t ev;
+    int remote = 0, own = 0, locked = 0;
+    if (write(p[1], &e, sizeof e) != (ssize_t)sizeof e) t_fails++;
+    send_ev(EV_KEY, KEY_VOLUMEDOWN, 1);
+    send_ev(EV_KEY, KEY_VOLUMEDOWN, 0);
+    while (input_next(&ev, 400000)) {
+        if (ev.kind != IN_VOLUME) continue;
+        if (ev.remote) remote += ev.ui_key == 1; else own += ev.ui_key == -1;
+        locked += input_dark_locked(&ev, 0);
+    }
+    CHECK(remote == 1 && own == 1 && locked == 1);
+
+    send_ev(EV_REL, 0, 40);                       /* (full of the wheel's steps) */
+    if (write(p[1], &e, sizeof e) != (ssize_t)sizeof e) t_fails++;
+    remote = locked = 0;
+    while (input_next(&ev, 401000)) {
+        if (ev.kind == IN_VOLUME) remote += ev.remote;
+        locked += input_dark_locked(&ev, 0);
+    }
+    CHECK(remote == 1 && locked == 0);
+
+    nfds = 1;
+    close(p[0]);
+    close(p[1]);
+}
+
 int main(void)
 {
     int p[2];
@@ -258,6 +377,8 @@ int main(void)
 
     test_power();
     test_dropped();
+    test_key_over_wheel();
+    test_dark_keys();
 
     return t_result();
 }

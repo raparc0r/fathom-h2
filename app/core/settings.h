@@ -17,6 +17,11 @@ const char *settings_get(const char *key, const char *def);
 int         settings_get_int(const char *key, int def);
 void        settings_set(const char *key, const char *value);
 void        settings_set_int(const char *key, int value);
+/* A number an int can't hold: a time in seconds since 1970 past 2038-01-19
+ * (the H2's time_t has 64 bits; an int wrapped it negative). settings_get_int
+ * gives def for a number that doesn't fit an int. */
+long long   settings_get_i64(const char *key, long long def);
+void        settings_set_i64(const char *key, long long value);
 /* Every key starting with `prefix` whose value is `from` gets `to` (an EQ renamed:
  * each output's choice of it, "eq.headphones", "eq.bt.F4_33_..."). How many changed. */
 int         settings_replace(const char *prefix, const char *from, const char *to);

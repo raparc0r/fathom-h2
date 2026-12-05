@@ -22,12 +22,73 @@ static int subject_tracks(lib_list_t *out)
     return -1;
 }
 
-#define CTX_ADD(a) (S.ctx[S.ctx_n++] = (a))
+/* (never past the list's end: a queue row's menu filled all 12 places, so one
+ * more action would have written past them; 16 now, and a 17th is left off) */
+#define CTX_ADD(a) ((void)(S.ctx_n < (int)(sizeof S.ctx / sizeof S.ctx[0]) ? (S.ctx[S.ctx_n++] = (a)) : 0))
 
-/* What a set of songs (an album, an artist's, a playlist, a genre's...) can do: play it, add it */
-static void ctx_add_play_set(void)
+/* What a set of songs (an album, an artist's, a playlist, a genre's...) can do: play it, add it.
+ * Several albums (an artist's, a genre's...): its songs shuffled, or its albums, each in order. */
+static void ctx_add_play_set(int several)
 {
-    CTX_ADD(CTX_PLAY); CTX_ADD(CTX_SHUFFLE); CTX_ADD(CTX_PLAY_NEXT); CTX_ADD(CTX_ADD_QUEUE); CTX_ADD(CTX_ADD_PLAYLIST);
+    CTX_ADD(CTX_PLAY);
+    if (several) { CTX_ADD(CTX_SHUFFLE_SONGS); CTX_ADD(CTX_SHUFFLE_ALBUMS); }
+    else CTX_ADD(CTX_SHUFFLE);
+    CTX_ADD(CTX_PLAY_NEXT); CTX_ADD(CTX_ADD_QUEUE); CTX_ADD(CTX_ADD_PLAYLIST);
+}
+
+static int g_ctx_home;      /* the Home item a Menu was opened on (H_*) */
+
+/* More than one album in view (LIB_ARTIST_ALBUMS, LIB_GENRE_ALBUMS... of id): counted, not listed */
+static int albums_several(lib_view_t v, int64_t id)
+{
+    return library_count(S.lib, v, id) > 1;
+}
+
+/* A folder's songs, and those of the folders in it: from more than one album?
+ * *album: the first album found (0: none yet). Stops at the second one; each
+ * folder's own songs, then the folders in it. (Not "has folders in it": an
+ * artist's folder with one album in it, an album's CD1 and CD2, are one album;
+ * a folder of many albums' songs, side by side, is several.) */
+static int folder_several(int64_t folder, int64_t *album, int depth)
+{
+    lib_list_t f;
+    int several = 0;
+    if (depth > 32 || library_list(S.lib, LIB_FOLDER, folder, &f) < 0) return 0;
+    for (int i = 0; i < f.n && !several; i++) {
+        if (f.ids[i] <= 0) continue;
+        int64_t a = library_track_album(S.lib, f.ids[i]);
+        if (!a) continue;
+        if (!*album) *album = a;
+        else several = a != *album;
+    }
+    for (int i = 0; i < f.n && !several; i++)
+        if (f.ids[i] < 0) several = folder_several(-f.ids[i], album, depth + 1);
+    library_list_free(&f);
+    return several;
+}
+
+/* A genre's, a composer's, a year's, a folder's songs, or a kind of favourite's (S.ctx_group):
+ * from more than one album? */
+static int group_several(void)
+{
+    switch (S.ctx_group) {
+    case LIB_GENRES: return albums_several(LIB_GENRE_ALBUMS, S.ctx_group_id);
+    case LIB_COMPOSERS: return albums_several(LIB_COMPOSER_ALBUMS, S.ctx_group_id);
+    case LIB_YEARS: return albums_several(LIB_YEAR_ALBUMS, S.ctx_group_id);
+    case LIB_FAV_ALBUMS: return albums_several(LIB_FAV_ALBUMS, 0);
+    case LIB_FAV_ARTISTS: {                          /* several artists, or the one with several albums (theirs as Artists has them) */
+        lib_list_t a;
+        int n = library_list(S.lib, LIB_FAV_ARTISTS, 0, &a);
+        int several = n > 1 || (n == 1 && albums_several(LIB_CREDIT_ALBUMS, a.ids[0]));
+        library_list_free(&a);
+        return several;
+    }
+    case LIB_FOLDER: {
+        int64_t album = 0;
+        return folder_several(S.ctx_group_id, &album, 0);
+    }
+    default: return 0;                               /* (favourite songs, favourite playlists: songs) */
+    }
 }
 
 /* An album's covers found online: Find cover where it has none; where it has
@@ -121,6 +182,8 @@ int open_context(void)
     }
     if (l->kind == L_THEMES && !on_np) {      /* Settings > Interface > Theme: edit one (a copy, of a built-in one) */
         if (!S.hooks.theme_save || l->sel >= S.n_themes) return -1;
+        /* (one with layouts is its designer's look: the editor would change only part of it) */
+        if (layout_theme_has_layouts(&S.themes[l->sel])) { ui_toast("This theme's look is set by its designer", 2000); return 0; }
         the_open(l->sel);
         return 0;
     }
@@ -129,9 +192,15 @@ int open_context(void)
         eqe_open(S.eq_names[l->sel - 1]);
         return 0;
     }
-    if (l->kind == L_HOME_EDIT && !on_np) {   /* Settings > Interface > Home screen items: move an item */
-        CTX_ADD(CTX_HOME_MOVE);
-        push_from_here(L_CONTEXT, HOME[S.home_order[l->sel]], 0, 1);
+    /* a Home item: hide it; Songs, Albums: shuffle all of them; any (Settings too), last: Edit home screen */
+    if (l->kind == L_HOME && !on_np && l->sel < S.home_n) {
+        int h = S.home[l->sel];
+        if (h < 0 || h >= H_N) return -1;        /* (the update's and the packs' rows aren't items) */
+        g_ctx_home = h;
+        if (h == H_SONGS || h == H_ALBUMS) CTX_ADD(h == H_ALBUMS ? CTX_SHUFFLE_ALL_ALBUMS : CTX_SHUFFLE_ALL_SONGS);
+        if (h != H_SETTINGS) CTX_ADD(CTX_HOME_HIDE);   /* (Settings stays) */
+        CTX_ADD(CTX_HOME_EDIT);
+        push_from_here(L_CONTEXT, HOME[h], 0, 1);
         return 0;
     }
     /* the radio: a station of yours, one in the directory, or the one playing */
@@ -206,13 +275,13 @@ int open_context(void)
     }
 
     if (S.ctx_group) {                               /* a genre, a composer, a year, a folder, a kind of favourite: the songs under it */
-        ctx_add_play_set();
+        ctx_add_play_set(group_several());
     } else if (S.ctx_playlist < 0) {                 /* a smart one: Fathom keeps it */
         snprintf(title, sizeof title, "%s", tr(library_smart_name((int)-S.ctx_playlist)));
-        ctx_add_play_set();
+        ctx_add_play_set(0);
     } else if (S.ctx_playlist) {
         library_playlist_name(S.lib, S.ctx_playlist, title, sizeof title);
-        ctx_add_play_set();
+        ctx_add_play_set(0);
         CTX_ADD(library_fav(S.lib, LIB_FAV_PLAYLIST, S.ctx_playlist) ? CTX_FAV_REMOVE : CTX_FAV_ADD);
         if (library_playlist_writable(S.lib, S.ctx_playlist)) { CTX_ADD(CTX_PL_RENAME); CTX_ADD(CTX_PL_DELETE); }
     } else if (S.ctx_track) {
@@ -241,12 +310,12 @@ int open_context(void)
         if (S.ctx_album) ctx_add_cover(S.ctx_album);
     } else if (!S.ctx_album) {                      /* an artist: their songs, as an album's */
         if (library_artist_name(S.lib, S.ctx_artist, title, sizeof title)) return -1;
-        ctx_add_play_set();
+        ctx_add_play_set(albums_several(S.ctx_credited ? LIB_CREDIT_ALBUMS : LIB_ARTIST_ALBUMS, S.ctx_artist));
         CTX_ADD(library_fav(S.lib, LIB_FAV_ARTIST, S.ctx_artist) ? CTX_FAV_REMOVE : CTX_FAV_ADD);
     } else {
         S.ctx_artist = library_album_artist(S.lib, S.ctx_album);
         library_album_name(S.lib, S.ctx_album, title, sizeof title);
-        ctx_add_play_set();
+        ctx_add_play_set(0);
         CTX_ADD(library_fav(S.lib, LIB_FAV_ALBUM, S.ctx_album) ? CTX_FAV_REMOVE : CTX_FAV_ADD);
         if (S.ctx_artist && !(l->kind == L_ARTIST_ALBUMS && l->parent == S.ctx_artist)) CTX_ADD(CTX_GO_ARTIST);
         ctx_add_cover(S.ctx_album);
@@ -297,7 +366,7 @@ int rename_load(int64_t id)
 {
     char full[256] = "";
     library_playlist_name(S.lib, id, full, sizeof full);
-    snprintf(S.entry, sizeof S.entry, "%s", full);
+    snprintf(S.entry, ENTRY_CAP, "%s", full);
     int n = (int)strlen(S.entry), i = entry_before(S.entry, n);   /* its last letter: all of its bytes there? */
     unsigned char c = (unsigned char)S.entry[i];
     int want = c < 0x80 ? 1 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;
@@ -331,16 +400,21 @@ void run_context(ctx_action_t a)
         library_list_free(&tr);
         break;
     }
-    case CTX_SHUFFLE: {                           /* a playlist's songs, an album's, an artist's, a genre's... */
+    case CTX_SHUFFLE_ALL_SONGS:
+    case CTX_SHUFFLE_ALL_ALBUMS:                  /* Menu on Home's Songs, Albums: the whole library */
+        pop_level(1);
+        shuffle_library(a == CTX_SHUFFLE_ALL_ALBUMS);
+        break;
+    case CTX_SHUFFLE:
+    case CTX_SHUFFLE_SONGS:
+    case CTX_SHUFFLE_ALBUMS: {                    /* a playlist's songs, an album's, an artist's, a genre's... */
         int pl = S.ctx_playlist != 0;
         int n = pl || S.ctx_group ? subject_tracks(&tr)
               : album ? library_list(S.lib, LIB_ALBUM_TRACKS, album, &tr)
                       : library_artist_tracks(S.lib, artist, S.ctx_credited, &tr);
         pop_level(1);
-        /* (songs shuffled even when Settings shuffles whole albums: an album's, a playlist's, favourite
-         * songs'; favourite albums or artists, a genre's: as Settings says) */
-        int songs = pl || album != 0 || S.ctx_group == LIB_FAVOURITES || S.ctx_group == LIB_FAV_PLAYLISTS;
-        if (n > 0 && S.player && player_shuffle_these(S.player, tr.ids, tr.n, songs)) S.now_playing_view = 1;
+        /* (Shuffle albums: its albums, each in order; otherwise its songs) */
+        if (n > 0 && S.player && player_shuffle_these(S.player, tr.ids, tr.n, a == CTX_SHUFFLE_ALBUMS)) S.now_playing_view = 1;
         else ui_toast("Nothing to shuffle", 1500);
         library_list_free(&tr);
         break;
@@ -447,9 +521,17 @@ void run_context(ctx_action_t a)
         break;
     }
     case CTX_PL_MOVE:
-    case CTX_HOME_MOVE:
         pop_level(1);
         S.moving = 1;
+        break;
+    case CTX_HOME_HIDE:                           /* (there's no row left to undo it from: where to, said) */
+        pop_level(1);
+        home_hide(g_ctx_home);
+        ui_toast("Hidden. Settings > Interface > Home screen items shows it again.", 3500);
+        break;
+    case CTX_HOME_EDIT:
+        pop_level(1);
+        home_edit_open();
         break;
     case CTX_BT_FORGET:
         if (!press_twice(&S.forget_armed, "Press again to forget this device")) break;

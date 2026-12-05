@@ -354,7 +354,12 @@ void dnscache_prefetch_url(const char *url)
     char host[256];
     memcpy(host, p, n);
     host[n] = '\0';
-    if (p[n] == ':') port = atoi(p + n + 1);
+    if (p[n] == ':') {                                /* (digits only, at most five: atoi of a long one overflowed) */
+        port = 0;
+        const char *d = p + n + 1;
+        for (int k = 0; k < 6 && *d >= '0' && *d <= '9'; k++, d++) port = port * 10 + (*d - '0');
+        if (*d >= '0' && *d <= '9') return;
+    }
     if (port <= 0 || port > 65535) return;
     struct addrinfo either = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM}, v4;   /* (FFmpeg's) */
     const struct addrinfo *h = hints_for(&either, &v4);

@@ -68,6 +68,7 @@ struct decoder {
     int64_t ff_target;   /* after a seek: the first frame to hand out, or -1 */
     /* internet radio */
     int net;
+    int net_err;         /* the last connection's error, as FFmpeg gave it (0: none) */
     const volatile int *abort;
     AVIOContext *vpb;    /* Ogg Vorbis radio: Tremor's connection */
     char meta[256], meta_url[512], icy_last[512];
@@ -147,7 +148,10 @@ static int open_flac(decoder_t *d, const char *path)
     if (!f) return -1;
     if (FLAC__stream_decoder_init_FILE(d->flac, f, flac_write, flac_meta, flac_err, d) !=
         FLAC__STREAM_DECODER_INIT_STATUS_OK) {
-        fclose(f);
+        /* (closed here only if libFLAC didn't take it: out of memory part of
+         * the way, its state says so and its finish closes the file, which
+         * closed here too was closed twice) */
+        if (FLAC__stream_decoder_get_state(d->flac) == FLAC__STREAM_DECODER_UNINITIALIZED) fclose(f);
         return -1;
     }
     if (!FLAC__stream_decoder_process_until_end_of_metadata(d->flac) || !d->fmt.rate) return -1;
@@ -207,8 +211,12 @@ static int open_mp3(decoder_t *d, const char *path)
      * and parsed (all of it, a cover of a megabyte or more included, at every
      * open: on the playback thread at a gapless join). Nothing here asks
      * mpg123 for tags (the library reads them: library/tags.c); the encoder's
-     * delay and padding are in the first audio frame (LAME/Info), not the tag. */
-    mpg123_param(d->mp3, MPG123_ADD_FLAGS, MPG123_QUIET | MPG123_GAPLESS | MPG123_SKIP_ID3V2, 0);
+     * delay and padding are in the first audio frame (LAME/Info), not the tag.
+     * FORCE_STEREO: always two channels out (a mono frame's samples on both,
+     * as decoder_read doubles them), so a file that goes from stereo to mono
+     * and back (stitched together: a podcast's ads, its music and its talk)
+     * plays on, where the change ended it as an error. */
+    mpg123_param(d->mp3, MPG123_ADD_FLAGS, MPG123_QUIET | MPG123_GAPLESS | MPG123_SKIP_ID3V2 | MPG123_FORCE_STEREO, 0);
     /* damaged files: keep searching for the next valid frame instead of giving up after 1 KiB */
     mpg123_param(d->mp3, MPG123_RESYNC_LIMIT, -1, 0);
     /* 32-bit output if this mpg123 build has it, else 16-bit; we widen to int32 ourselves */
@@ -242,7 +250,7 @@ static long read_mp3(decoder_t *d, int32_t *out, long max)
             long rate;
             int c, e;
             mpg123_getformat(d->mp3, &rate, &c, &e);
-            if (c != ch || (uint32_t)rate != d->fmt.rate) return -1;   /* format change mid-stream */
+            if (c != ch || (uint32_t)rate != d->fmt.rate) return -1;   /* another rate mid-stream */
             d->mp3_bytes = (e == MPG123_ENC_SIGNED_32) ? 4 : 2;
             want = (size_t)max * ch * d->mp3_bytes;
             continue;
@@ -263,6 +271,12 @@ static long read_mp3(decoder_t *d, int32_t *out, long max)
 #ifdef FATHOM_HAVE_VORBIS
 static int open_vorbis(decoder_t *d, const char *path)
 {
+    /* its tags all read and kept: a very big cover in them took the H2 to the
+     * edge of being stopped for memory. Not opened then, and said why. */
+    if (vorbis_too_big_now(path)) {
+        t_open_why = DECODER_WHY_COVER;
+        return -1;
+    }
     d->vorbis = vorbis_open(path, &d->fmt.rate, &d->fmt.channels, &d->fmt.total_frames);
     if (!d->vorbis) return -1;
     d->fmt.bits = 0;
@@ -353,6 +367,22 @@ static void ff_drop_pictures(decoder_t *d)
     }
 }
 
+/* A stream's bitrate in kbit/s, once it is open: its codec's (an MP3's frames say it), else
+ * the stream's own (fc's), else what the server said (an "icy-br: 128" header); 0 when none */
+static int ff_stream_kbps(AVFormatContext *fc, const AVStream *st)
+{
+    int64_t br = st->codecpar->bit_rate > 0 ? st->codecpar->bit_rate : fc->bit_rate;
+    if (br > 0) return br / 1000 > 0 && br / 1000 < 65536 ? (int)(br / 1000) : 0;
+    uint8_t *h = NULL;
+    int kbps = 0;
+    if (fc->pb && av_opt_get(fc->pb, "icy_metadata_headers", AV_OPT_SEARCH_CHILDREN, &h) >= 0 && h) {
+        const char *at = strstr((const char *)h, "icy-br:");
+        if (at) kbps = atoi(at + 7);        /* ("icy-br: 128", or "128,128" from some servers: the first) */
+        av_free(h);
+    }
+    return kbps > 0 && kbps < 65536 ? kbps : 0;
+}
+
 static int open_ff(decoder_t *d, const char *path, int hls)
 {
     ff_quiet();
@@ -393,6 +423,7 @@ static int open_ff(decoder_t *d, const char *path, int hls)
     int r = avformat_open_input(&d->fc, path, ifmt, &opt);
     av_dict_free(&opt);
     LAT("decoder: open_input %d (%s)", r, d->fc && d->fc->iformat ? d->fc->iformat->name : "-");
+    if (r < 0 && d->net) d->net_err = r;
     if (r < 0) return -1;
     if (avformat_find_stream_info(d->fc, NULL) < 0) return -1;
     LAT("decoder: stream info (%lld bytes read)", d->fc->pb ? (long long)avio_tell(d->fc->pb) : -1LL);
@@ -429,6 +460,7 @@ static int open_ff(decoder_t *d, const char *path, int hls)
     d->fmt.bits = (uint8_t)ff_bits(st->codecpar);
     d->fmt.total_frames = d->net ? 0 : ff_frames(d->fc, st);
     ff_codec_name(d->fc, st->codecpar, d->fmt.codec, sizeof d->fmt.codec);
+    if (d->net) d->fmt.kbps = (uint16_t)ff_stream_kbps(d->fc, st);
     return 0;
 }
 
@@ -438,6 +470,9 @@ static long ff_take(decoder_t *d, const AVFrame *f)
 {
     int ch = d->fmt.channels;
     long n = f->nb_samples, skip = 0;
+    /* (a stream whose rate changes on the way ends there: played at the old
+     * rate it was the wrong pitch; a station is joined again at the new one) */
+    if (f->sample_rate > 0 && (uint32_t)f->sample_rate != d->fmt.rate) return -1;
     if (d->ff_target >= 0) {
         if (f->pts != AV_NOPTS_VALUE) {
             AVStream *st = d->fc->streams[d->stream];
@@ -597,7 +632,10 @@ static long fetch_text(decoder_t *d, const char *url, char *buf, size_t cap)
     int r = avio_open2(&pb, url, AVIO_FLAG_READ, &icb, &opt);
     av_dict_free(&opt);
     LAT("decoder: fetch open %d", r);
-    if (r < 0) return -1;
+    if (r < 0) {
+        d->net_err = r;
+        return -1;
+    }
     size_t n = 0;
     while (n + 1 < cap) {
         int k = avio_read(pb, (unsigned char *)buf + n, (int)(cap - 1 - n));
@@ -606,6 +644,7 @@ static long fetch_text(decoder_t *d, const char *url, char *buf, size_t cap)
     }
     avio_closep(&pb);
     buf[n] = '\0';
+    d->net_err = 0;                        /* (reached: an error before this one isn't why, if it fails now) */
     LAT("decoder: fetched %zu bytes", n);
     return (long)n;
 }
@@ -634,7 +673,10 @@ static int open_net_vorbis(decoder_t *d, const char *url)
     ff_tls_options(&opt);
     int r = avio_open2(&d->vpb, url, AVIO_FLAG_READ, &icb, &opt);
     av_dict_free(&opt);
-    if (r < 0) return -1;
+    if (r < 0) {
+        d->net_err = r;
+        return -1;
+    }
     d->vorbis = vorbis_open_stream(net_vorbis_src, d, &d->fmt.rate, &d->fmt.channels);
     if (!d->vorbis) return -1;
     d->kind = DEC_VORBIS;
@@ -674,6 +716,22 @@ static int open_hls(decoder_t *d, const char *url, const char *buf, long n)
     return open_ff(d, url, 1);
 }
 
+/* Why a stream couldn't be opened (decoder_open_why), from the error its
+ * last connection had: an answer that was an error (HTTP 4xx, 5xx), or none
+ * (no address, no connection, no answer in time, a secure connection that
+ * failed); 0: it was reached and isn't one we play (what it sent isn't audio
+ * we read: an expired link's web page, say), or nothing was asked */
+static int net_why(int err)
+{
+    if (!err || err == AVERROR_INVALIDDATA || err == AVERROR_DEMUXER_NOT_FOUND || err == AVERROR_DECODER_NOT_FOUND ||
+        err == AVERROR_STREAM_NOT_FOUND || err == AVERROR_PATCHWELCOME || err == AVERROR(ENOSYS))
+        return 0;
+    if (err == AVERROR_HTTP_BAD_REQUEST || err == AVERROR_HTTP_UNAUTHORIZED || err == AVERROR_HTTP_FORBIDDEN ||
+        err == AVERROR_HTTP_NOT_FOUND || err == AVERROR_HTTP_OTHER_4XX || err == AVERROR_HTTP_SERVER_ERROR)
+        return DECODER_WHY_REFUSED;
+    return DECODER_WHY_NET;
+}
+
 /* A stream, through any playlists in the way: a link ending in .m3u, .m3u8 or
  * .pls is read for the stream it names (a playlist may name another), or is
  * HLS; a link that doesn't open as audio is looked at once more in case it's
@@ -710,6 +768,7 @@ out:
     /* (not opened: a clock days behind may be why, a newer certificate
      * refused; the time is asked for, and the radio's next try finds it set) */
     if (r && !(d->abort && *d->abort) && netclock_net_failed) netclock_net_failed(path);
+    if (r && !(d->abort && *d->abort)) t_open_why = net_why(d->net_err);
     return r;
 }
 #endif

@@ -19,7 +19,7 @@
 #define HI_HZ    16000.0
 #define FLOOR_DB (-60.0)
 
-typedef struct { uint64_t at; uint8_t lv[METER_BANDS]; } snap_t;
+typedef struct { uint64_t at; uint8_t lv[METER_BANDS]; uint8_t level[3]; } snap_t;
 
 struct meter {
     pthread_mutex_t mu;          /* the snapshots: written by the engine's thread, read by the screen's */
@@ -38,6 +38,12 @@ struct meter {
     int32_t re[FFT_N], im[FFT_N];
     uint16_t edge[METER_BANDS + 1];   /* each band's first bin */
     uint32_t lv_at[256];         /* the power a band needs for each level, 1 to 255 (meter_level) */
+    /* the level: each channel's samples squared (16 bits of them) and added since the last snapshot,
+     * over `frames` frames; the mean square each step of the level needs, 1 to 100 */
+    int want;                    /* METER_WANT_* (0: both) */
+    uint64_t sq[2];
+    long frames;
+    uint32_t ms_at[101];
 };
 
 /* A band's level, 0 to 255, from its power p as the FFT gives it: in dB from
@@ -90,6 +96,9 @@ meter_t *meter_new(void)
         m->sinq[i] = (int16_t)lround(-32767.0 * sin(2.0 * M_PI * i / FFT_N));
     }
     levels_table(m);
+    /* the level's steps, even in dB from -METER_LEVEL_DB to 0 against a full-scale sine (its mean square: 32767 squared, halved) */
+    for (int k = 1; k <= 100; k++)
+        m->ms_at[k] = (uint32_t)ceil(32767.0 * 32767.0 / 2.0 * pow(10.0, ((double)k * METER_LEVEL_DB / 100.0 - METER_LEVEL_DB) / 10.0));
     return m;
 }
 
@@ -111,6 +120,22 @@ void meter_reset(meter_t *m)
     m->since = 0;
     m->dacc = 0;
     m->sum = 0;
+    m->sq[0] = m->sq[1] = 0;
+    m->frames = 0;
+}
+
+void meter_want(meter_t *m, int want) { if (m) m->want = want; }
+
+/* A mean square's step of the level, 0 to 100 */
+static uint8_t level_of(const meter_t *m, uint64_t ms)
+{
+    int lo = 0, hi = 100;
+    while (lo < hi) {
+        int mid = (lo + hi + 1) / 2;
+        if (ms >= m->ms_at[mid]) lo = mid;
+        else hi = mid - 1;
+    }
+    return (uint8_t)lo;
 }
 
 /* The bands' edges, as bins of an FFT at `rate` (after the step down): spaced
@@ -160,19 +185,30 @@ static void fft(meter_t *m)
 
 static void snapshot(meter_t *m, uint64_t at)
 {
-    for (int i = 0; i < FFT_N; i++) {
-        m->re[i] = ((int32_t)m->hist[(m->pos + i) & (FFT_N - 1)] * m->win[i]) >> 15;
-        m->im[i] = 0;
-    }
-    fft(m);
     snap_t s;
     s.at = at;
-    for (int b = 0; b < METER_BANDS; b++) {
-        uint64_t p = 0;
-        for (int k = m->edge[b]; k < m->edge[b + 1] || k == m->edge[b]; k++)
-            p += (uint64_t)((int64_t)m->re[k] * m->re[k]) + (uint64_t)((int64_t)m->im[k] * m->im[k]);
-        s.lv[b] = (uint8_t)meter_level(m, p);
-    }
+    if (m->want != METER_WANT_LEVEL) {           /* (the bands: not with the level alone) */
+        for (int i = 0; i < FFT_N; i++) {
+            m->re[i] = ((int32_t)m->hist[(m->pos + i) & (FFT_N - 1)] * m->win[i]) >> 15;
+            m->im[i] = 0;
+        }
+        fft(m);
+        for (int b = 0; b < METER_BANDS; b++) {
+            uint64_t p = 0;
+            for (int k = m->edge[b]; k < m->edge[b + 1] || k == m->edge[b]; k++)
+                p += (uint64_t)((int64_t)m->re[k] * m->re[k]) + (uint64_t)((int64_t)m->im[k] * m->im[k]);
+            s.lv[b] = (uint8_t)meter_level(m, p);
+        }
+    } else memset(s.lv, 0, sizeof s.lv);
+    /* the level: each channel's mean square over the frames since the last (a division of 64 bits
+     * each, 30 a second), and both's together */
+    long f = m->frames > 0 ? m->frames : 1;
+    uint64_t l = m->sq[0] / (uint64_t)f, r = m->sq[1] / (uint64_t)f;
+    s.level[0] = level_of(m, (l + r) / 2);
+    s.level[1] = level_of(m, l);
+    s.level[2] = level_of(m, r);
+    m->sq[0] = m->sq[1] = 0;
+    m->frames = 0;
     pthread_mutex_lock(&m->mu);
     m->snap[m->head] = s;
     m->head = (m->head + 1) % SNAPS;
@@ -196,6 +232,10 @@ void meter_feed(meter_t *m, const int32_t *frames, long n, int ch, uint32_t rate
     for (long i = 0; i < n; i++) {
         const int32_t *f = frames + i * ch;
         m->sum += ch >= 2 ? (f[0] >> 1) + (f[1] >> 1) : f[0];
+        int32_t a = f[0] >> 16, b = ch >= 2 ? f[1] >> 16 : a;   /* (the level: 16 bits of each, squared: 2^30 at most) */
+        m->sq[0] += (uint32_t)(a * a);
+        m->sq[1] += (uint32_t)(b * b);
+        m->frames++;
         if (++m->dacc < m->decim) continue;
         /* The mean of the step's samples, as sum / decim makes it (towards 0):
          * a shift where decim is 1, 2, 4..., which is every rate but 352.8 and
@@ -215,23 +255,38 @@ void meter_feed(meter_t *m, const int32_t *frames, long n, int ch, uint32_t rate
     }
 }
 
-int meter_bands(meter_t *m, uint64_t heard, uint8_t out[METER_BANDS])
+/* The snapshot heard at `heard` copied into *out: 1, or 0 if none near it */
+static int heard_snap(meter_t *m, uint64_t heard, snap_t *out)
 {
     if (!m) return 0;
     int found = 0;
     pthread_mutex_lock(&m->mu);
-    uint64_t best = 0;
     for (int i = 0; i < m->n_snap; i++) {
         const snap_t *s = &m->snap[(m->head - 1 - i + SNAPS) % SNAPS];
         if (s->at <= heard) {                    /* the newest that's been heard */
-            best = s->at;
-            memcpy(out, s->lv, METER_BANDS);
+            *out = *s;
             found = 1;
             break;
         }
     }
     /* (one long before: nothing played since: a pause, a gap) */
-    if (found && m->rate && heard - best > m->rate / 4) found = 0;
+    if (found && m->rate && heard - out->at > m->rate / 4) found = 0;
     pthread_mutex_unlock(&m->mu);
     return found;
+}
+
+int meter_bands(meter_t *m, uint64_t heard, uint8_t out[METER_BANDS])
+{
+    snap_t s;
+    if (!heard_snap(m, heard, &s)) return 0;
+    memcpy(out, s.lv, METER_BANDS);
+    return 1;
+}
+
+int meter_levels(meter_t *m, uint64_t heard, uint8_t out[3])
+{
+    snap_t s;
+    if (!heard_snap(m, heard, &s)) return 0;
+    memcpy(out, s.level, 3);
+    return 1;
 }

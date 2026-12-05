@@ -18,6 +18,7 @@ typedef struct {
     uint8_t  bits;          /* source resolution (16, 24...); 0 = lossy/float source, or DSD made PCM */
     uint8_t  dop;           /* DSD over PCM: must reach the DAC untouched, at 24 bits or more */
     uint8_t  stream;        /* for the output: an internet stream (no gapless: it may buffer more) */
+    uint16_t kbps;          /* a stream's bitrate as it says it, in kbit/s (0: not known; files: 0) */
     uint64_t total_frames;  /* 0 if unknown */
     char     codec[8];      /* "FLAC", ..., "DSD64" */
 } audio_format_t;
@@ -26,8 +27,16 @@ typedef struct decoder decoder_t;
 
 /* Why the last decoder_open* on this thread gave no decoder: 0 (the file, its
  * format), or DECODER_WHY_MEMORY: the file needs more memory to open than
- * there is now (an MP4 hours long: its table of frames). */
-#define DECODER_WHY_MEMORY 1
+ * there is now (an MP4 hours long: its table of frames). A stream:
+ * DECODER_WHY_NET, its server couldn't be reached (no internet, no such
+ * name, no answer), or DECODER_WHY_REFUSED, it answered with an error (not
+ * found, forbidden, a server error). */
+#define DECODER_WHY_MEMORY  1
+#define DECODER_WHY_NET     2
+#define DECODER_WHY_REFUSED 3
+/* An Ogg Vorbis file whose tags (a very big cover picture in them) need more
+ * memory to open than there is now (vorbis_too_big_now) */
+#define DECODER_WHY_COVER   4
 int decoder_open_why(void);
 
 /* A CUE track's path (library/cue.h) opens its file and plays just that

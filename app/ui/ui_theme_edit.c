@@ -36,11 +36,13 @@ static const struct { int fg, bg; double min; } THE_PAIRS[] = {
 #define N_PAIRS ((int)(sizeof THE_PAIRS / sizeof THE_PAIRS[0]))
 
 static const struct { const char *family, *name; } FONT_FAMILIES[] = {
-    {"atkinson", "Atkinson"}, {"arkpixel", "Ark Pixel"}, {"vt323", "VT323"},
+    {"atkinson", "Atkinson"}, {"arkpixel", "Ark Pixel"}, {"galmuri", "Galmuri"}, {"vt323", "VT323"},
 };
-/* Text size Large: a step up from each family's sizes (Ark Pixel has only its own) */
+/* Text size Large: a step up from each family's sizes (Ark Pixel has only its own; Galmuri's
+ * next crisp step, 3 and 4 screen pixels a font pixel) */
 static const int SIZE_LARGE_ATKINSON[THEME_PX_N] = {16, 22, 20, 24, 17};
 static const int SIZE_LARGE_VT323[THEME_PX_N] = {22, 28, 26, 32, 24};
+static const int SIZE_LARGE_GALMURI[THEME_PX_N] = {24, 24, 24, 32, 24};
 
 static uint32_t *the_col(theme_t *t, int r) { return (uint32_t *)((char *)t + THE_COL[r].off); }
 uint32_t the_get(int r) { return *the_col(&S.the, r); }
@@ -48,7 +50,8 @@ uint32_t the_get(int r) { return *the_col(&S.the, r); }
 static const int *the_large(const theme_t *t)
 {
     if (t->font_file[0]) return NULL;
-    return !strcmp(t->font, "atkinson") ? SIZE_LARGE_ATKINSON : !strcmp(t->font, "vt323") ? SIZE_LARGE_VT323 : NULL;
+    return !strcmp(t->font, "atkinson") ? SIZE_LARGE_ATKINSON : !strcmp(t->font, "vt323") ? SIZE_LARGE_VT323
+         : !strcmp(t->font, "galmuri") ? SIZE_LARGE_GALMURI : NULL;
 }
 
 /* 0: the family's own sizes, 1: Large, 2: the theme file's own */
@@ -208,10 +211,37 @@ int is_theme_page(list_kind_t k) { return k == L_THEME_EDIT || k == L_THEME_COLO
 /* The preview: a header, a selected row, a playing one and a progress bar, in
  * the theme being made; the editor's own page stays in the theme in use. */
 #define THP_W (UI_W - 12)
+
+/* What the preview is drawn from: drawn again only when one of these changes.
+ * (It was set again, and drawn whole, at every render: once a second at
+ * rest, 29,120 pixels sent to the screen each time for nothing.) */
+struct thp_from {
+    uint32_t col[TC_N], ubg, usurface, uwarning;
+    int corner, radius, bar, cursor, equalizer, segments;
+    const lv_font_t *meta;
+    char problem[96];
+};
+static struct thp_from g_thp_drawn;
+static int g_thp_have;            /* g_thp_drawn is what shows (0: the preview made anew) */
+
 void the_preview(void)
 {
     if (!S.thp) return;
     const theme_t *t = &S.the, *u = T();
+    char p[96];
+    level_t *l = &S.stack[S.depth - 1];
+    the_problem(l->kind == L_THEME_COLOURS ? l->sel : -1, p, sizeof p);   /* (a rule that fails: the colour's own on its page, else the first) */
+    struct thp_from now;
+    memset(&now, 0, sizeof now);
+    for (int r = 0; r < TC_N; r++) now.col[r] = the_get(r);
+    now.ubg = u->bg, now.usurface = u->surface, now.uwarning = u->warning;
+    now.corner = t->corner, now.radius = t->radius, now.bar = t->selection_bar, now.cursor = t->cursor_arrow;
+    now.equalizer = t->playing_equalizer, now.segments = t->progress_segments;
+    now.meta = S.f->meta;
+    snprintf(now.problem, sizeof now.problem, "%s", p);
+    if (g_thp_have && !memcmp(&now, &g_thp_drawn, sizeof now)) return;
+    g_thp_drawn = now;
+    g_thp_have = 1;
     int round = t->corner == THEME_CORNER_ROUND, bar = t->selection_bar;
     fill(S.thp, u->bg);
     fill(S.thp_in, t->bg);
@@ -252,15 +282,17 @@ void the_preview(void)
     lv_obj_set_style_radius(S.thp_track, round ? 3 : 0, 0);
     lv_obj_set_style_radius(S.thp_fill, round ? 3 : 0, 0);
     for (int i = 0; i < 10; i++) { fill(S.thp_seg[i], i < 6 ? t->signal : t->surface); show(S.thp_seg[i], seg); }
-    /* a rule that fails: the colour's own on its page, else the first */
-    char p[96];
-    level_t *l = &S.stack[S.depth - 1];
-    the_problem(l->kind == L_THEME_COLOURS ? l->sel : -1, p, sizeof p);
     style_label(S.thp_warn, S.f->meta, u->warning);
     lv_obj_set_style_bg_color(S.thp_warn, C(u->bg), 0);
     set_text(S.thp_warn, p);
     show(S.thp_warn, p[0] != '\0');
     lv_obj_invalidate(S.thp);
+}
+
+uint32_t ui_test_theme_preview(void)
+{
+    if (!S.thp || lv_obj_has_flag(S.thp, LV_OBJ_FLAG_HIDDEN)) return 0;
+    return lv_color_to_u32(lv_obj_get_style_bg_color(S.thp_sel, 0)) & 0xFFFFFF;
 }
 
 /* The preview over the top of the theme editor's pages (graphs_place moves the list down) */
@@ -275,7 +307,7 @@ int the_place(list_kind_t k)
         lv_obj_set_style_clip_corner(S.thp_in, true, 0);
         S.thp_hd = label(S.thp_in);
         lv_obj_set_pos(S.thp_hd, 8, 2);
-        lv_label_set_text(S.thp_hd, LV_SYMBOL_LEFT " Albums");
+        lv_label_set_text_fmt(S.thp_hd, LV_SYMBOL_LEFT " %s", tr("Albums"));   /* (the UI's word: translated) */
         S.thp_bat = label(S.thp_in);
         lv_obj_align(S.thp_bat, LV_ALIGN_TOP_RIGHT, -8, 2);
         lv_label_set_text(S.thp_bat, "86%");
@@ -307,6 +339,7 @@ int the_place(list_kind_t k)
         lv_obj_set_style_bg_opa(S.thp_warn, LV_OPA_COVER, 0);
         lv_obj_set_style_pad_hor(S.thp_warn, 3, 0);
         lv_obj_align(S.thp_warn, LV_ALIGN_TOP_RIGHT, -10, 3);
+        g_thp_have = 0;
     }
     if (S.thp) {
         show(S.thp, on);
@@ -372,7 +405,8 @@ void the_open(int i)
         }
         snprintf(S.the.name, sizeof S.the.name, "%s", name);
         S.the.author[0] = S.the.licence[0] = S.the.file[0] = '\0';
-        if (S.the.builtin && S.the.dir[0]) {   /* (one of Fathom's own folders, Side A: its colours and shapes,
+        S.the.preview[0] = '\0';                /* (the theme copied's picture isn't the copy's) */
+        if (S.the.builtin && S.the.dir[0]) {   /* (one of Fathom's own folders, Side B: its colours and shapes,
                                                 * not its font, icons, layouts or pictures, which stay there) */
             S.the.dir[0] = S.the.font_file[0] = S.the.font_file_title[0] = S.the.font_file_extra[0] = '\0';
             for (int k = 0; k < THEME_ICON_N; k++) S.the.icon[k][0] = '\0';
@@ -381,6 +415,25 @@ void the_open(int i)
         S.the_dirty = 1;
     }
     push(L_THEME_EDIT, S.the.name, 0);
+}
+
+/* The themes' folders read again (Settings > Interface > Theme opened): a theme copied to the card
+ * since is listed, one taken off it isn't, each as it now is. The one in use stays in use as it
+ * was read (T(), a copy: nothing is set up again), marked where it still is in the list, which says
+ * what it now is ("can't load", if it broke meanwhile: picking it again then keeps it as it is). */
+void themes_rescan(void)
+{
+    if (!S.hooks.themes_reload) return;
+    long t0 = (long)clock_us();
+    int n = S.hooks.themes_reload();
+    if (n > 0) S.n_themes = n;                 /* (none of Fathom's own readable: the card gone. Kept, as the_reload) */
+    const theme_t *in_use = T();
+    S.cur_theme = -1;                          /* (taken off the card: in none of the rows) */
+    for (int i = 0; i < S.n_themes && S.cur_theme < 0; i++)
+        if (!strcmp(S.themes[i].dir, in_use->dir) && !strcmp(S.themes[i].file, in_use->file) && !strcmp(S.themes[i].own, in_use->own))
+            S.cur_theme = i;
+    long us = (long)clock_us() - t0;
+    fprintf(stderr, "themes: read again: %d in %ld.%ld ms\n", S.n_themes, us / 1000, us / 100 % 10);
 }
 
 /* The catalogue read again (a theme saved or deleted): use_file is used, or
@@ -499,7 +552,7 @@ void the_ok(level_t *l)
         while (f < n && strcmp(t->font, FONT_FAMILIES[f].family)) f++;
         snprintf(t->font, sizeof t->font, "%s", FONT_FAMILIES[(f + 1) % n].family);
         memset(t->font_px, 0, sizeof t->font_px);
-        t->icons_pixel = !strcmp(t->font, "arkpixel");
+        t->icons_pixel = theme_pixel_family(t->font);
         break;
     }
     case TE_SIZE: {
@@ -526,4 +579,77 @@ void the_ok(level_t *l)
     default: return;
     }
     S.the_dirty = 1;
+}
+
+/* ---------- the theme list's preview of a theme (Settings > Interface > Theme, [theme] preview) ---------- */
+
+/* A theme with a preview of its own (a PNG of at most 160 x 120 in its folder): shown at the right of the
+ * list, in a frame, while its row is selected: at the bottom when the row is in the list's top half, at the
+ * top when it's in the bottom half. Read when its row is selected, let go when the selection moves to a
+ * theme without one or the list is left. Themes without one (Fathom's own): the list as it always was. */
+#define TLP_PAD 3
+static struct {
+    lv_obj_t *box, *img;
+    const lv_image_dsc_t *dsc;   /* what shows (NULL: nothing) */
+    char key[400];               /* whose: its theme's folder and file (the hook's picture is always in one place) */
+    int gen;                     /* the theme the frame's colours are of (S.theme_gen) */
+} TLP;
+
+static void tlp_hide(void)
+{
+    if (TLP.box) show(TLP.box, 0);
+    if (TLP.dsc) {                                 /* (the image hidden: set again before it shows) */
+        TLP.dsc = NULL;
+        TLP.key[0] = '\0';
+        S.hooks.preview(NULL);                     /* (its memory back) */
+    }
+}
+
+void themes_preview_render(const level_t *l)
+{
+    if (l->kind != L_THEMES || !S.hooks.preview || l->sel >= S.n_themes) { tlp_hide(); return; }
+    const lv_image_dsc_t *d = S.hooks.preview(&S.themes[l->sel]);
+    if (!d) { tlp_hide(); return; }
+    if (!TLP.box) {
+        TLP.box = box(S.list, 0, 0, 1, 1);         /* (made after the rows: over them) */
+        TLP.img = lv_image_create(TLP.box);
+        lv_obj_remove_flag(TLP.img, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_pos(TLP.img, TLP_PAD + 1, TLP_PAD + 1);
+        TLP.gen = -1;
+    }
+    if (TLP.gen != S.theme_gen) {                  /* the frame in the theme in use */
+        const theme_t *t = T();
+        lv_obj_set_style_bg_color(TLP.box, C(t->bg), 0);
+        lv_obj_set_style_bg_opa(TLP.box, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_color(TLP.box, C(t->text_muted), 0);
+        lv_obj_set_style_border_width(TLP.box, 1, 0);
+        lv_obj_set_style_border_opa(TLP.box, LV_OPA_COVER, 0);
+        TLP.gen = S.theme_gen;
+    }
+    char key[sizeof TLP.key];
+    snprintf(key, sizeof key, "%s/%s", S.themes[l->sel].dir, S.themes[l->sel].preview);
+    if (d != TLP.dsc || strcmp(key, TLP.key)) {   /* (another theme's picture where the last one was: its size read anew) */
+        lv_image_set_src(TLP.img, d);
+        TLP.dsc = d;
+        snprintf(TLP.key, sizeof TLP.key, "%s", key);
+    }
+    int bw = (int)d->header.w + 2 * (TLP_PAD + 1), bh = (int)d->header.h + 2 * (TLP_PAD + 1);
+    int list_h = AREA_H, edge = 6;
+    int row_mid = S.list_y0 + (l->sel - l->top) * ROW_PITCH + ROW_PITCH / 2;
+    int y = row_mid < list_h / 2 ? list_h - S.geo.bottom - bh - edge : S.list_y0 + edge;
+    if (y < 0) y = 0;
+    lv_obj_set_size(TLP.box, bw, bh);
+    lv_obj_set_pos(TLP.box, UI_W - bw - edge, y);
+    lv_obj_move_foreground(TLP.box);
+    show(TLP.box, 1);
+}
+
+int ui_test_theme_list_preview(int *x, int *y, int *w, int *h)
+{
+    if (!TLP.box || !TLP.dsc || lv_obj_has_flag(TLP.box, LV_OBJ_FLAG_HIDDEN)) return 0;
+    if (x) *x = lv_obj_get_x(TLP.box);
+    if (y) *y = lv_obj_get_y(TLP.box);
+    if (w) *w = (int)TLP.dsc->header.w;
+    if (h) *h = (int)TLP.dsc->header.h;
+    return 1;
 }

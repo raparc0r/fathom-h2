@@ -36,7 +36,12 @@ docker run --rm -v "$volume":/cache -u 0 "$image" sh -c "mkdir -p /cache/dl /cac
 
 tty_flag=""
 [ -t 0 ] && tty_flag="-it"
+# The last commit's time, for builds of one commit that come out the same
+# (buildroot/build.sh): read here, where git also works in a worktree (whose
+# .git points outside /work). A number, so it splits into "-e VAR=..." as meant.
+sde=${SOURCE_DATE_EPOCH:-$(git -C "$repo" log -1 --format=%ct 2>/dev/null || :)}
 exec docker run --rm $tty_flag \
+    ${sde:+-e SOURCE_DATE_EPOCH=$sde} \
     -v "$repo":/work \
     -v "$volume":/cache \
     "$image" "${@:-bash}"

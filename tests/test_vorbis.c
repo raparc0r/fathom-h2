@@ -11,6 +11,8 @@
 #include <vorbis/vorbisenc.h>
 
 #include "audio/decoder.h"
+#include "audio/engine.h"
+#include "audio/output.h"
 #include "audio/vorbis.h"
 #include "library/tags.h"
 #include "test_util.h"
@@ -118,6 +120,8 @@ static int make_opus(const char *path, const unsigned char *front, size_t front_
 
 static double tone(long i, int c) { return 0.5 * sin(2 * M_PI * (c ? 660.0 : 440.0) * (double)i / RATE); }
 
+static long g_comment_bytes;   /* (the last file made: its comment header's size, as libvorbis made it) */
+
 /* A stereo file of FRAMES frames: a tone, tags, and two pictures (an "other"
  * first, then the front cover, which spans pages) */
 static int make_ogg(const char *path, const unsigned char *front, size_t front_n)
@@ -152,6 +156,7 @@ static int make_ogg(const char *path, const unsigned char *front, size_t front_n
     vorbis_block_init(&vd, &vb);
     ogg_stream_init(&os, 1234);
     vorbis_analysis_headerout(&vd, &vc, &op, &oc, &oh);
+    g_comment_bytes = oc.bytes;
     ogg_stream_packetin(&os, &op);
     ogg_stream_packetin(&os, &oc);
     ogg_stream_packetin(&os, &oh);
@@ -297,6 +302,57 @@ int main(void)
         CHECK(worst < 64);                           /* the same samples, give or take rounding */
         decoder_close(d);
     }
+
+    /* A very big comment header (a 3 MB cover: 4 MB of base64) isn't opened
+     * when memory is short: it takes about four times its size, all held
+     * while the song plays; said why (the engine passes it on) */
+    CHECK(vorbis_comment_bytes(path, INT64_MAX) == g_comment_bytes);       /* (the 100 KB cover's, from the pages alone) */
+    CHECK(vorbis_comment_bytes(path, 1000) >= 1000 && vorbis_comment_bytes(path, 1000) < 1000 + 255);
+    CHECK(!vorbis_too_big(g_comment_bytes, 4000));                         /* (an ordinary cover: never) */
+    CHECK(!vorbis_too_big(4L << 20, 0) && !vorbis_too_big(4L << 20, -1));   /* (the memory not known) */
+    CHECK(vorbis_too_big(4L << 20, 10 * 1024) && !vorbis_too_big(4L << 20, 30 * 1024));
+    CHECK(!vorbis_too_big(2L << 20, 11 * 1024) && vorbis_too_big(2L << 20, 11 * 1024 - 1));   /* (4 x 2 MB and 3 MB to spare) */
+    CHECK(!vorbis_too_big((1L << 20) - 1, 100));                           /* (under 1 MB: never) */
+    vorbis_test_mem_kb(10 * 1024);                                         /* an H2 while it plays */
+    CHECK(!vorbis_too_big_now(path));
+    d = decoder_open(path, &fmt);
+    CHECK(d != NULL);
+    decoder_close(d);
+    char big_path[256];
+    snprintf(big_path, sizeof big_path, "%s/big-cover.ogg", dir);
+    size_t big_n = 3000000;
+    unsigned char *big = malloc(big_n);
+    for (size_t i = 0; i < big_n; i++) big[i] = (unsigned char)(i * 13 + 7);
+    CHECK(make_ogg(big_path, big, big_n) == 0);
+    free(big);
+    CHECK(g_comment_bytes > 4000000 && vorbis_comment_bytes(big_path, INT64_MAX) == g_comment_bytes);
+    CHECK(vorbis_too_big_now(big_path));
+    d = decoder_open(big_path, &fmt);
+    CHECK(d == NULL && decoder_open_why() == DECODER_WHY_COVER);
+    {
+        audio_output_t out;
+        out_null_stats_t ns;
+        out_null_create(&out, &ns);
+        engine_t *e = engine_new(&out);
+        eng_status_t st = {0};
+        engine_play(e, big_path, 7);
+        for (int w = 0; w < 400 && (engine_status(e, &st), st.starting || !st.error); w++) t_sleep_ms(5);
+        CHECK(st.error && st.track_id == 7 && st.error_cover && !st.error_memory && st.error_why == DECODER_WHY_COVER);
+        engine_play(e, path, 8);                                           /* (an ordinary one plays) */
+        for (int w = 0; w < 400 && (engine_status(e, &st), st.starting || st.state != ENG_PLAYING); w++) t_sleep_ms(5);
+        CHECK(st.state == ENG_PLAYING && st.track_id == 8 && !st.error && !st.error_cover);
+        engine_free(e);
+    }
+    vorbis_test_mem_kb(64 * 1024);                                         /* with more to spare: played */
+    CHECK(!vorbis_too_big_now(big_path));
+    d = decoder_open(big_path, &fmt);
+    CHECK(d != NULL);
+    decoder_close(d);
+    vorbis_test_mem_kb(-1);
+    FILE *junk = fopen(big_path, "wb");                                    /* (not Ogg: the pages don't say) */
+    if (junk) { fputs("not an Ogg file at all, but long enough to read its first page's head", junk); fclose(junk); }
+    CHECK(vorbis_comment_bytes(big_path, INT64_MAX) == -1);
+    unlink(big_path);
 
     unlink(path);
     rmdir(dir);

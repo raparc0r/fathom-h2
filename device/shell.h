@@ -52,8 +52,9 @@ typedef struct { int revived; uint32_t revived_at; } sh_revive_t;
 enum { SH_WELL, SH_REVIVE, SH_GIVE_UP };
 int  sh_pid_alive(const char *pidfile);
 int  sh_revive(sh_revive_t *r, int alive, uint32_t now_ms);
-/* s as one single-quoted shell word ('it'\''s), cut to fit cap. */
-void sh_quote(const char *s, char *out, size_t cap);
+/* s as one single-quoted shell word ('it'\''s), cut to fit cap: 0, or -1
+ * when it was cut (a password or a name cut is another one: refuse it). */
+int  sh_quote(const char *s, char *out, size_t cap);
 /* An interface's IPv4 address, "" without one. */
 void if_ip(const char *name, char *out, size_t cap);
 /* wpa_supplicant's answer to STATUS, read (KEY=VALUE lines): its state as it

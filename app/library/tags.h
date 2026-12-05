@@ -33,6 +33,11 @@ typedef struct {
     float    rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak;
 } tags_t;
 
+/* A tagged ReplayGain gain past ±24 dB is a damaged tag ("+1000 dB"), not a
+ * song's level: taken as no gain tagged (NaN too). */
+#define RG_GAIN_MAX 24.0
+static inline int rg_gain_ok(double db) { return db >= -RG_GAIN_MAX && db <= RG_GAIN_MAX; }
+
 /* Fill `t` from the file. Returns 0 on success, -1 if the file can't be read
  * (a CUE track's path, library/cue.h, isn't a file: -1). */
 int tags_read(const char *path, tags_t *t);

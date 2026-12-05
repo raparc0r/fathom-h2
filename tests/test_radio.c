@@ -136,6 +136,12 @@ int main(void)
     CHECK(!strcmp(a, "A") && !strcmp(ti, "B - C"));
     radio_split_meta("Artist - ", a, sizeof a, ti, sizeof ti);
     CHECK(a[0] == '\0' && !strcmp(ti, "Artist"));
+    /* what a station sends is shown on one line: its line breaks and other
+     * control characters as a space (one a run, none at the ends) */
+    radio_split_meta("\r\nThe\tArtist\x01 -\nA\r\n\r\nSong\x7f\n", a, sizeof a, ti, sizeof ti);
+    CHECKF(!strcmp(a, "The Artist") && !strcmp(ti, "A Song"), "split on one line: \"%s\" / \"%s\"", a, ti);
+    radio_split_meta("Talk\n\nshow - ", a, sizeof a, ti, sizeof ti);
+    CHECK(a[0] == '\0' && !strcmp(ti, "Talk show"));
 
     /* changing the list from the H2 */
     char dir[200], path[128], path2[128];

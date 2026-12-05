@@ -7,6 +7,7 @@
 #define _DARWIN_C_SOURCE
 #define _GNU_SOURCE
 #include "library/library_int.h"
+#include "library/tags.h"
 
 #include <math.h>
 
@@ -57,7 +58,9 @@ void library_rg_progress(library_t *lib, int *done, int *total)
 
 /* The gain (dB) and peak for a track: its own, or its album's (from the album
  * tag, or combined from the album's tracks, each weighted by its length, once
- * all of them are known). -1 if unknown. */
+ * all of them are known). -1 if unknown. A tagged gain past ±24 dB that a
+ * library from before kept (rg_gain_ok, tags.h) counts as none, as a scan
+ * takes it now: no album gain (the album's tracks then), no track gain. */
 static int rg_lookup(library_t *lib, int64_t id, int album, double *gain, double *peak)
 {
     sqlite3_stmt *s = prep(lib->db,
@@ -69,11 +72,11 @@ static int rg_lookup(library_t *lib, int64_t id, int album, double *gain, double
     if (sqlite3_step(s) == SQLITE_ROW) {
         int st = sqlite3_column_int(s, 0);
         album_id = sqlite3_column_int64(s, 5);
-        if (album && sqlite3_column_type(s, 3) != SQLITE_NULL) {
+        if (album && sqlite3_column_type(s, 3) != SQLITE_NULL && rg_gain_ok(sqlite3_column_double(s, 3))) {
             *gain = sqlite3_column_double(s, 3);
             *peak = sqlite3_column_type(s, 4) != SQLITE_NULL ? sqlite3_column_double(s, 4) : 0;
             rc = 0;
-        } else if (st == 1 || st == 2) {
+        } else if (st == 2 || (st == 1 && rg_gain_ok(sqlite3_column_double(s, 1)))) {
             *gain = sqlite3_column_double(s, 1);
             *peak = sqlite3_column_type(s, 2) != SQLITE_NULL ? sqlite3_column_double(s, 2) : 0;
             rc = album ? 1 : 0;      /* album mode: try the album's tracks below */
@@ -90,7 +93,7 @@ static int rg_lookup(library_t *lib, int64_t id, int album, double *gain, double
     int all = 1;
     while (sqlite3_step(s) == SQLITE_ROW) {
         int st = sqlite3_column_int(s, 0);
-        if (st != 1 && st != 2) { all = 0; break; }
+        if (st != 2 && (st != 1 || !rg_gain_ok(sqlite3_column_double(s, 1)))) { all = 0; break; }
         double d = sqlite3_column_double(s, 2);
         energy += d * pow(10.0, (-18.0 - sqlite3_column_double(s, 1)) / 10.0);
         ms += d;

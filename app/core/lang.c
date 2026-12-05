@@ -4,6 +4,7 @@
  * buffer holding the file's text. */
 #include "core/lang.h"
 #include "core/hash.h"
+#include "core/utf8.h"
 
 #include <dirent.h>
 #include <stdint.h>
@@ -108,15 +109,22 @@ int lang_count(void) { return L.n; }
 void lang_fill(char *out, size_t cap, const char *fmt, const char *a, const char *b)
 {
     size_t n = 0;
+    int cut = 0;
     if (!cap) return;
-    for (const char *p = fmt; *p && n + 1 < cap; p++) {
+    for (const char *p = fmt; *p && !cut; p++) {
         const char *arg = p[0] == '%' && p[1] == 's' ? (a ? a : b ? b : "") : NULL;
-        if (!arg) { out[n++] = *p; continue; }
+        if (!arg) {
+            if (n + 1 < cap) out[n++] = *p;
+            else cut = 1;
+            continue;
+        }
         if (a) a = NULL; else b = NULL;
         while (*arg && n + 1 < cap) out[n++] = *arg++;
+        cut = *arg != '\0';
         p++;
     }
-    out[n] = '\0';
+    /* (cut to the buffer: not in the middle of a character) */
+    out[cut ? utf8_whole(out, n) : n] = '\0';
 }
 
 void tr_fill(char *out, size_t cap, const char *en, const char *a, const char *b)

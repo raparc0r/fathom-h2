@@ -861,6 +861,59 @@ static void test_flush_soft(const char *dir)
     unlink(c);
 }
 
+/* A pause on an output that fades (the H2's DAC): faded out first
+ * (flush_soft), on the engine's thread once the write under way is done,
+ * then paused; not dropped mid-waveform (the H2's I2S held that last sample,
+ * and the DAC's volume steps clicked). A resume before the engine's thread
+ * got to it: it plays on, nothing taken back. */
+static int fades_yes(void *ctx) { (void)ctx; return 1; }
+
+static void test_pause_fades(const char *dir)
+{
+    char a[300];
+    snprintf(a, sizeof a, "%s/pause-fade.flac", dir);
+    CHECK(write_ramp(a, 44100, 44100 * 4) == 0);
+    audio_output_t out;
+    alsa_like_t al;
+    al_create(&out, &al);
+    out.flush_soft = al_flush_soft;
+    /* (an output that doesn't ask for it, Bluetooth: paused at once) */
+    engine_t *e = engine_new(&out);
+    al_gate(&al, 1);
+    engine_play(e, a, 1);
+    WAIT(status(e).track_id == 1 && !status(e).starting && al.in_write, 2000);
+    CHECK(al_wait_in_write(&al));
+    engine_pause(e, 1);
+    CHECK(status(e).state == ENG_PAUSED && al.paused);
+    al_gate(&al, 0);
+    engine_free(e);
+    out.pause_fades = fades_yes;
+    e = engine_new(&out);
+    al_gate(&al, 1);
+    engine_play(e, a, 1);
+    WAIT(status(e).track_id == 1 && !status(e).starting && al.in_write, 2000);
+    CHECK(al_wait_in_write(&al) && status(e).track_id == 1);
+    unsigned soft1 = al.soft, flushes1 = al.flushes;
+    engine_pause(e, 1);
+    CHECK(status(e).state == ENG_PAUSED && !al.paused);   /* (the write under way isn't cut) */
+    al_gate(&al, 0);
+    WAIT(al.paused, 2000);
+    CHECK(al.paused && al.soft == soft1 + 1 && al.flushes == flushes1 && status(e).state == ENG_PAUSED);
+    engine_pause(e, 0);
+    WAIT(!al.paused && status(e).state == ENG_PLAYING, 2000);
+    CHECK(!al.paused && status(e).state == ENG_PLAYING);
+    al_gate(&al, 1);
+    CHECK(al_wait_in_write(&al));
+    soft1 = al.soft;
+    engine_pause(e, 1);
+    engine_pause(e, 0);
+    al_gate(&al, 0);
+    t_sleep_ms(30);
+    CHECK(al.soft == soft1 && !al.paused && status(e).state == ENG_PLAYING);
+    engine_free(e);
+    unlink(a);
+}
+
 /* ---- a file that is slow to open: a named pipe called .flac. The engine's
  * open of it waits until something opens it for writing, then reads what is
  * written: a FLAC file's bytes (it plays) or anything else (it can't be
@@ -1617,6 +1670,116 @@ static void test_seek_in_drain(const char *dir)
     unlink(b);
 }
 
+/* The song lined up next can't be opened (gone from the card, damaged), on an
+ * output that fades (the H2's DAC: the end of the song before it plays down
+ * with commands taken meanwhile): it is the one said to have failed, once the
+ * song before it has played out, and playback stops there for the player to
+ * move on past it, as on any other output. The failure was forgotten while
+ * the end played down: the song before it, played to its end, was reported
+ * as the one that couldn't be played (and not counted as played); with more
+ * lined up after it, the failed one was passed over unsaid. */
+static void test_bad_next_soft(const char *dir)
+{
+    char a[300], c[300], gone[300];
+    snprintf(a, sizeof a, "%s/badnext-a.flac", dir);
+    snprintf(c, sizeof c, "%s/badnext-c.flac", dir);
+    snprintf(gone, sizeof gone, "%s/badnext-gone.flac", dir);
+    CHECK(write_ramp(a, 44100, 44100 / 2) == 0 && write_ramp(c, 44100, 44100 / 2) == 0);
+    audio_output_t out;
+    pl_like_t pl;
+    pl_create(&out, &pl);
+    out.flush_soft = pl_flush_soft;
+    pl.join = 0;                                 /* (a USB DAC: no join_depth, the end plays down as it is) */
+    engine_t *e = engine_new(&out);
+    for (int more = 0; more < 2; more++) {       /* the last lined up; then with another after it */
+        eng_status_t s0 = status(e);
+        engine_play(e, a, 1);
+        engine_track_t q[2] = {{gone, 9, 1.0f, 5}, {c, 3, 1.0f, 6}};
+        engine_queue_ahead(e, q, 1 + more);
+        WAIT(status(e).stop_seq != s0.stop_seq, 4000);
+        eng_status_t s = status(e);
+        CHECKF(s.stop_seq == s0.stop_seq + 1 && s.state == ENG_STOPPED && s.error && s.track_id == 9 && s.tag == 5,
+               "a song lined up that can't be opened (%d after it): stopped %u, error %d, on %lld (tag %u)", more,
+               s.stop_seq - s0.stop_seq, s.error, (long long)s.track_id, s.tag);
+        engine_stop(e);
+    }
+    engine_free(e);
+    unlink(a);
+    unlink(c);
+}
+
+
+/* A seek asked for while the next song's file is being opened ahead (the
+ * song that's on decoded to its end, its last second still to be heard) is
+ * the song that's on's, as at any other moment: on an output without a join
+ * depth (a USB DAC, Bluetooth) the change of song came first, and the seek
+ * worked out for the song being heard took the next one there instead (its
+ * first minutes skipped, at the scrub back from a song's last seconds). */
+/* A station (or a streamed episode) chosen while a song plays: the song
+ * stops with a fade on an output that has one (the H2's DAC), as for a skip
+ * to another song, not cut mid-waveform (a click). */
+static void test_stream_fades_song(const char *dir)
+{
+    char a[300];
+    snprintf(a, sizeof a, "%s/tostream.flac", dir);
+    CHECK(write_ramp(a, 44100, 44100 * 3) == 0);
+    audio_output_t out;
+    pl_like_t pl;
+    pl_create(&out, &pl);
+    out.flush_soft = pl_flush_soft;
+    engine_t *e = engine_new(&out);
+    engine_play(e, a, 1);
+    WAIT(status(e).state == ENG_PLAYING && pl_delay(&pl) > 44100 / 2, 2000);
+    pthread_mutex_lock(&pl.mu);
+    unsigned soft = pl.soft, flushes = pl.flushes;
+    pthread_mutex_unlock(&pl.mu);
+    engine_play(e, "http://127.0.0.1:9/station", 2);   /* (no stream decoder here: it fails at once) */
+    WAIT(!status(e).starting && status(e).state == ENG_STOPPED, 2000);
+    pthread_mutex_lock(&pl.mu);
+    CHECKF(pl.soft == soft + 1 && pl.flushes == flushes, "a song left for a station: %u fades, %u drops",
+           pl.soft - soft, pl.flushes - flushes);
+    pthread_mutex_unlock(&pl.mu);
+    engine_free(e);
+    unlink(a);
+}
+
+/* (the next song's samples: a ramp from frame 1,000,000, told apart from the song before's) */
+static void far_ramp(FLAC__int32 *pcm, unsigned at, unsigned n) { ramp(pcm, at + 1000000, n); }
+
+static void test_seek_while_opening_next(const char *dir)
+{
+    char a[300], b[300];
+    snprintf(a, sizeof a, "%s/seekopen-a.flac", dir);
+    snprintf(b, sizeof b, "%s/seekopen-b.flac", dir);
+    CHECK(write_ramp(a, 44100, 44100) == 0 &&
+          t_write_flac(b, &(t_flac_t){.frames = 44100 * 3, .rate = 44100, .fill = far_ramp}) == 0);
+    audio_output_t out;
+    pl_like_t pl;
+    pl_create(&out, &pl);
+    pl.join = 0;
+    engine_t *e = engine_new(&out);
+    decoder_test_open_delay(400);                /* (every file takes 0.4 s to open) */
+    engine_play(e, a, 1);
+    engine_queue_next(e, b, 2);
+    WAIT(status(e).track_id == 1 && status(e).state == ENG_PLAYING, 1500);
+    t_sleep_ms(150);                             /* (a decoded to its end: b being opened ahead) */
+    eng_status_t s = status(e);
+    CHECK(s.track_id == 1 && s.pos_ms < 400);
+    pl_mark(&pl);
+    engine_seek_ms(e, 300);
+    WAIT(pl_first(&pl, NULL) >= 0, 1500);
+    long first = pl_first(&pl, NULL);
+    CHECKF(labs(first - 13230) < 2048, "a seek while the next song opened: frame %ld written first (wanted %d, the "
+           "song that's on at 300 ms)", first, 13230);
+    WAIT(status(e).track_id == 2, 3000);
+    s = status(e);
+    CHECKF(s.track_id == 2 && s.pos_ms < 300, "the next song after the seek: on %lld at %u ms", (long long)s.track_id,
+           s.pos_ms);
+    decoder_test_open_delay(0);
+    engine_free(e);
+    unlink(a);
+    unlink(b);
+}
 
 /* Moving to another output mid-track (headphones connecting, a USB DAC
  * plugged in): what the old one had queued (a second on the H2's DAC) is
@@ -1891,6 +2054,16 @@ static void test_gain_deepens(const char *dir)
     engine_set_gain(e, 0.5f);                    /* (deep enough now: not again) */
     t_sleep_ms(50);
     CHECK(pl.opens == opens && status(e).state == ENG_PLAYING);
+    /* The balance the same: it is a gain on one side (it stayed 16 bits,
+     * the turned-down side's low bits cut, until the next track) */
+    engine_free(e);
+    e = engine_new(&out);                        /* (a fresh output: as it was, at 16 bits) */
+    engine_play(e, a, 2);
+    WAIT(status(e).track_id == 2 && status(e).state == ENG_PLAYING && pl.bits == 16, 2000);
+    CHECK(status(e).out_fmt.bits == 16 && pl.bits == 16);
+    engine_set_balance(e, 1.0f, 0.5f);
+    WAIT(pl.bits == 24, 1000);
+    CHECKF(pl.bits == 24 && status(e).out_fmt.bits == 24, "a balance on a 16-bit output: still %u bits", pl.bits);
     engine_free(e);
     unlink(a);
 }
@@ -2066,15 +2239,22 @@ static void test_long_pause_spares(const char *dir)
     hl.first_after = -1;
     audio_output_t out = {.open = hl_open, .write = hl_write, .delay = hl_delay, .drain = hl_nop, .flush = hl_flush,
                           .pause = hl_pause, .close = hl_nop, .describe = hl_describe, .ctx = &hl,
-                          .flush_soft = hl_flush_soft, .idle = hl_idle};
+                          .flush_soft = hl_flush_soft, .idle = hl_idle, .pause_fades = fades_yes};
     engine_t *e = engine_new(&out);
     engine_set_pause_spare_ms(e, 300);
     engine_play(e, a, 1);
     t_sleep_ms(1000);
+    /* (paused: faded out on the engine's thread, the queue taken back, what
+     * was heard where the resume goes back to) */
     engine_pause(e, 1);
-    long heard = hl.heard_at_pause;
+    WAIT(hl.soft == 1, 1000);
+    t_sleep_ms(50);
+    pthread_mutex_lock(&hl.mu);
+    hl.first_after = -1;
+    pthread_mutex_unlock(&hl.mu);
+    long heard = (long)status(e).pos_ms * 44100 / 1000;
     unsigned flushes = hl.flushes;
-    CHECK(heard > 44100 / 2 && heard < 44100 * 2);
+    CHECK(hl.soft == 1 && heard > 44100 / 2 && heard < 44100 * 2);
     /* a short pause: nothing given back */
     engine_tick(e);
     t_sleep_ms(100);
@@ -2092,7 +2272,7 @@ static void test_long_pause_spares(const char *dir)
     t_sleep_ms(50);
     CHECK(hl.frees == 1);
     eng_status_t s = status(e);
-    CHECK(s.state == ENG_PAUSED && labs((long)s.pos_ms - heard * 1000 / 44100) < 60);   /* shown: what was heard */
+    CHECK(s.state == ENG_PAUSED && labs((long)s.pos_ms - heard * 1000 / 44100) < 60);   /* shown: what was heard, still */
     /* resumed: from what was heard, its memory made again first */
     engine_pause(e, 0);
     WAIT(hl.first_after >= 0, 1000);
@@ -2132,7 +2312,8 @@ static void test_long_pause_gapless(const char *dir)
         hl.join = 44100 / 10;
         audio_output_t out = {.open = hl_open, .write = hl_write, .delay = hl_delay, .drain = hl_nop, .flush = hl_flush,
                               .pause = hl_pause, .close = hl_nop, .describe = hl_describe, .ctx = &hl,
-                              .flush_soft = hl_flush_soft, .join_depth = hl_join_depth, .idle = hl_idle};
+                              .flush_soft = hl_flush_soft, .join_depth = hl_join_depth, .idle = hl_idle,
+                              .pause_fades = fades_yes};
         engine_t *e = engine_new(&out);
         engine_set_pause_spare_ms(e, 300);
         engine_play(e, a, 1);
@@ -2140,9 +2321,14 @@ static void test_long_pause_gapless(const char *dir)
         if (after) WAIT(status(e).track_id == 2, 4000);
         else WAIT(status(e).pos_ms > 1500, 4000);   /* (a decoded; the change waits for the queue to play down) */
         engine_pause(e, 1);
+        if (!after) WAIT(hl.soft == 1, 1000);    /* (faded; just after the change, paused at once: see engine_pause) */
+        t_sleep_ms(50);
+        pthread_mutex_lock(&hl.mu);
+        hl.first_after = -1;
+        pthread_mutex_unlock(&hl.mu);
         eng_status_t s = status(e);
-        long heard = hl.heard_at_pause;
-        CHECK(s.track_id == (after ? 2 : 1));
+        long heard = (long)s.pos_ms * 44100 / 1000;
+        CHECK(s.track_id == (after ? 2 : 1) && hl.soft == (after ? 0u : 1u));
         engine_tick(e);                          /* (the pause counted from here) */
         t_sleep_ms(400);
         engine_tick(e);
@@ -2219,10 +2405,14 @@ int main(void)
     test_crossfeed_16bit_output(dir);
     test_mono(dir);
     test_flush_soft(dir);
+    test_pause_fades(dir);
     test_deep_queue(dir);
     signal(SIGPIPE, SIG_IGN);                     /* (a pipe's reader gone: an error, not the test's end) */
     test_slow_open(dir);
     test_seek_in_drain(dir);
+    test_bad_next_soft(dir);
+    test_seek_while_opening_next(dir);
+    test_stream_fades_song(dir);
     test_switch_keeps_place(dir);
     test_pause_in_join_wait(dir);
     test_resume_unlocked(dir);

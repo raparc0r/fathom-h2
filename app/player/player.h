@@ -47,14 +47,25 @@ typedef struct {
      * .album the show; pos_ms/len_ms its own. */
     int         podcast;
     int         podcast_stream;   /* ...streamed (not downloaded): no seeking */
+    int         podcast_failed;   /* ...and it couldn't be started: why (PLAYER_STREAM_*; 0: it didn't fail) */
+    unsigned    podcast_fail_seq; /* ...+1 each time */
     /* A song that couldn't be played and was passed over: +1 each time */
     unsigned    fail_seq;
     int64_t     fail_track;   /* ...the last one */
     int         fail_output;  /* ...because the output can't take its format */
     int         fail_memory;  /* ...because it needs more memory to open than there is (hours of AAC in one file) */
+    int         fail_cover;   /* ...because its cover picture is too big for the memory there is (Ogg Vorbis) */
     int         fail_all;     /* ...and nothing in the queue could play: stopped */
     int         fail_end;     /* ...the last in the queue (others played): stopped there */
 } player_now_t;
+
+/* Why a stream couldn't be started (player_now_t.podcast_failed): no
+ * network, its server not reached, its server's answer an error, or none of
+ * those (it was reached and isn't one the player plays) */
+enum { PLAYER_STREAM_FAILED = 1, PLAYER_STREAM_NO_NET, PLAYER_STREAM_UNREACHABLE, PLAYER_STREAM_REFUSED };
+/* Which, from whether the network was down (player_radio_net) and the
+ * decoder's why (DECODER_WHY_*, eng_status_t.error_why) */
+int player_stream_why(int net_down, int decoder_why);
 
 player_t *player_new(library_t *lib, engine_t *eng);
 void      player_free(player_t *p);
@@ -64,29 +75,33 @@ void      player_free(player_t *p);
 void player_play(player_t *p, const int64_t *ids, int n, int start);
 /* Load a queue and its current track without starting playback (resume, previews). */
 void player_cue(player_t *p, const int64_t *ids, int n, int start);
-/* Shuffle every song in the library. */
-void player_shuffle_all(player_t *p);
+/* Shuffle every song in the library; albums: whole albums instead, each played
+ * in order (Shuffle all albums), and so again at each new cycle. */
+void player_shuffle_all(player_t *p, int albums);
 /* (tests) Shuffle all starts on one song and builds the order at the next tick
  * from this many songs up (0: the usual 5,000) */
 void player_test_shuffle_soon(int min_songs);
+/* Tests: hold a Shuffle all's worker before it starts (a busy H2), or let it go */
+void player_test_shuffle_hold(int on);
 /* Shuffle `ids` (an album's or an artist's songs; a copy is kept) and play,
  * with shuffle on. Asked for by name, so audiobooks and podcasts aren't left
- * out, nor short interludes when they're all there is; songs: shuffle the
- * songs even when Settings > Playback shuffles whole albums (one album would
- * otherwise just play in order). Returns how many will play (0: n was 0). */
-int  player_shuffle_these(player_t *p, const int64_t *ids, int n, int songs);
+ * out, nor short interludes when they're all there is; albums: shuffle their
+ * albums, each played in order (Shuffle albums on an artist, a genre), not
+ * the songs. Returns how many will play (0: n was 0). */
+int  player_shuffle_these(player_t *p, const int64_t *ids, int n, int albums);
 
 void player_toggle_pause(player_t *p);
 void player_pause(player_t *p, int on);     /* on = 0 also starts a cued track */
 int  player_next(player_t *p);              /* 0: the queue's end (nothing after it), nothing done */
-void player_prev(player_t *p);              /* >3 s in: restart; else previous */
+void player_prev(player_t *p);              /* >3 s in: restart; else previous (the first: the last with Repeat all, else restart) */
 void player_seek_by(player_t *p, int delta_ms);
 void player_set_shuffle(player_t *p, int on);
 /* Shuffle's preferences (Settings > Playback), from the next order built:
- * albums (whole albums in order) rather than songs, favouring long-unheard
- * songs, leaving out short interludes and audiobooks or podcasts, keeping a
- * work's parts together. */
-typedef struct { int albums, freshness, skip_interludes, exclude_spoken, keep_works; } player_shuffle_prefs_t;
+ * favouring long-unheard songs, leaving out short interludes and audiobooks
+ * or podcasts, keeping a work's parts together. (Songs or whole albums is the
+ * shuffle's own: player_shuffle_all, player_shuffle_these; the Shuffle
+ * setting turned on shuffles songs.) */
+typedef struct { int freshness, skip_interludes, exclude_spoken, keep_works; } player_shuffle_prefs_t;
 void player_set_shuffle_prefs(player_t *p, const player_shuffle_prefs_t *prefs);
 int  player_shuffle(const player_t *p);
 void player_set_repeat(player_t *p, repeat_t r);
@@ -107,6 +122,9 @@ levelling_t player_levelling(const player_t *p);
 /* The queue: the tracks after the current one, in play order. */
 void    player_play_next(player_t *p, const int64_t *ids, int n);    /* right after the current track */
 void    player_add_to_queue(player_t *p, const int64_t *ids, int n); /* after the ones already added */
+/* 1 while a Shuffle all's order is still being made (a big library: a few seconds;
+ * player_queue_len says 0 until then) */
+int     player_queue_pending(const player_t *p);
 int     player_queue_len(const player_t *p);
 int64_t player_queue_at(const player_t *p, int i);
 void    player_queue_move(player_t *p, int i, int dir);   /* swap with the next (+1) or previous (-1) */
@@ -137,6 +155,9 @@ void player_test_writer_hold(int on);   /* tests: the writer waits before writin
  * the queue of one meanwhile). Before the last save at a stop or restart. */
 void player_settle(player_t *p);
 int  player_restore(player_t *p, const char *path);
+/* A restored queue saved by 0.25 with Settings > Playback > Shuffle by on Albums (its file
+ * had no "albums" line: the setting said it): shuffled, its next cycle whole albums too. */
+void player_restore_albums(player_t *p);
 
 /* Internet radio: play station i of `st` (a copy is kept). The queue is kept
  * as it was, cued where it was left; playing anything from the library leaves
@@ -197,6 +218,8 @@ void player_now(player_t *p, player_now_t *now);
  * of what is heard now (METER_BANDS of them, 0..255), 1, or 0: nothing to show. */
 void player_meter_on(player_t *p, int on);
 int player_meter(player_t *p, uint8_t *bands);
+/* on: METER_WANT_* (the bands 1, the level 2); the level of what is heard now (engine_level) */
+int player_level(player_t *p, uint8_t out[3]);
 uint32_t player_seq(const player_t *p);     /* changes when the track changes */
 
 #endif

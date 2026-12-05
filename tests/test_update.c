@@ -26,6 +26,21 @@
 /* ---------- files ---------- */
 
 static char g_tmp[256];
+static const char *at(const char *rel);
+
+/* sync(), in place of the system's (the install's own calls come here): what
+ * the card held at the first one of an install, for the order of its steps.
+ * Nothing needs syncing on the test's disk. */
+static int g_sync_watch, g_sync_seen, g_sync_marker, g_sync_prev;
+
+void sync(void)
+{
+    if (!g_sync_watch || g_sync_seen) return;
+    struct stat st;
+    g_sync_seen = 1;
+    g_sync_marker = stat(at("card/fathom/update/INSTALLING"), &st) == 0;
+    g_sync_prev = stat(at("card/uImage.prev"), &st) == 0;
+}
 
 static void put(const char *path, const char *text)
 {
@@ -291,6 +306,13 @@ static void test_versions(void)
     CHECK(update_auto_due(t, t - 2 * day, t - UPDATE_AUTO_RETRY));
     CHECK(update_auto_due(t, t + 3600, 0));                   /* the clock went back */
     CHECK(update_auto_due(t, 0, t + 60));
+    /* past 2038 (a long is 32 bits on the H2: the times are 64) */
+    int64_t late = 2240000000LL;                    /* (2040-12) */
+    CHECK(!update_auto_due(late, late - 60, late - 60));
+    CHECK(update_auto_due(late, late - day, late - day));
+    CHECK(!update_auto_due(late, late - 2 * day, late - 600));
+    CHECK(update_auto_due(late, late + 3600, 0));
+    CHECK(update_auto_due(late, 0, 0));
 }
 
 static void test_release(void)
@@ -405,6 +427,9 @@ static void test_sha256(void)
     CHECK(update_file_sha256(at("big"), a, NULL, NULL, NULL) == 0 && !strcmp(a, hex));
 }
 
+static int count_piece(const void *data, size_t len, void *ctx) { (void)data; (void)len; ++*(int *)ctx; return 0; }
+static int refuse_piece(const void *data, size_t len, void *ctx) { (void)data; (void)len; ++*(int *)ctx; return -1; }
+
 static void test_zip(void)
 {
     make_release(at("r.zip"), "new kernel", Z_GOOD);
@@ -417,6 +442,19 @@ static void test_zip(void)
     zip_close(&z);
     put(at("notzip"), "PK but not really a zip file at all, no end record");
     CHECK(zip_open(&z, at("notzip")) == -1);
+    /* a sink that stops it fails the entry, whichever piece it stops at:
+     * a deflated entry that comes out in one piece (its last) too */
+    static char text[4000];
+    for (size_t i = 0; i < sizeof text; i++) text[i] = (char)('a' + i % 23);
+    zip_begin(at("one.zip"));
+    zip_add("one.txt", text, sizeof text, 0);
+    zip_end();
+    CHECK(zip_open(&z, at("one.zip")) == 0 && zip_next(&z, &e) == 1 && e.method == 8);
+    int pieces = 0;
+    CHECK(zip_extract(&z, &e, count_piece, &pieces, NULL) == 0 && pieces == 1);
+    pieces = 0;
+    CHECK(zip_extract(&z, &e, refuse_piece, &pieces, NULL) == -1 && pieces == 1);
+    zip_close(&z);
 }
 
 static void test_stage_and_install(void)
@@ -435,7 +473,11 @@ static void test_stage_and_install(void)
     CHECK(is(at("card/fathom/update/sd/uImage"), "new kernel"));
     CHECK(!t_exists(at("card/fathom/update/sd/INSTALL.md")));
     CHECK(is(at("card/uImage"), "old kernel"));                  /* nothing on the card yet */
+    g_sync_watch = 1;
     CHECK(update_install(at("card"), stage) == UPDATE_OK);
+    g_sync_watch = 0;
+    /* the copy of the old kernel on the card (synced) before the marker that says it's kept */
+    CHECK(g_sync_seen && g_sync_prev && !g_sync_marker);
     check_installed("new kernel");
     CHECK(is(at("card/uImage.prev"), "old kernel"));
     CHECK(is(at("card/fathom/wifi/modules.prev/brcmfmac.ko"), "old module"));   /* with the old kernel */
@@ -720,6 +762,11 @@ static void test_long_answer(void)
     CHECK(strcmp(update_error_text(UPDATE_ERR_TOO_LONG), update_error_text(UPDATE_ERR_NET)));
     CHECK(update_check_error(-1) == UPDATE_ERR_NET && update_check_error(-3) == UPDATE_ERR_NET);
     CHECK(update_check_error(0) == UPDATE_ERR_ANSWER);
+    /* Install refused while Uninstall Fathom waits (device/updater.c): words of
+     * its own; every error's words fit the screen's message (96 bytes) */
+    CHECK(strstr(update_error_text(UPDATE_ERR_UNINSTALL), "Uninstall Fathom") != NULL);
+    for (int e = UPDATE_ERR_NET; e <= UPDATE_ERR_UNINSTALL; e++)
+        CHECK(strlen(update_error_text(e)) < 96 && strcmp(update_error_text(e), "Couldn't update"));
     http_test_tries(NULL, NULL, 2000, 5000);
     free(buf);
     free(json);

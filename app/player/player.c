@@ -36,8 +36,10 @@ struct player {
     library_t *lib;
     engine_t *eng;
 
-    int64_t *ctx;          /* track ids; the context, then anything queued (append-only) */
+    int64_t *ctx;          /* track ids; the context, then anything queued (append-only); 0: one
+                              taken out of Up next (gone at the next build_order) */
     int      n, cap_ctx;
+    int      n_base;       /* ctx[0..n_base): the context; after it, what was queued by hand */
     int     *order;        /* play order: indices into ctx */
     int      n_order, cap_order;
     int      pos;          /* index into order */
@@ -54,12 +56,14 @@ struct player {
     int      fails;        /* tracks in a row that couldn't be played */
     unsigned fail_seq;     /* player_now_t's: one more for each passed over */
     int64_t  fail_track;
-    int      fail_output, fail_memory, fail_all, fail_end;
+    int      fail_output, fail_memory, fail_cover, fail_all, fail_end;
     uint32_t seq;          /* our track-change counter (for the UI) */
     uint64_t saved_hash;   /* player_save: the queue as last written (0: not yet) */
     uint32_t qgen;         /* one more at every change of the queue (QCHANGED): its hash only when it moved */
     uint32_t saved_qgen;   /* (...as last written) */
     unsigned hash_skips;   /* saves that took qgen's word for it (the hash every HASH_EVERY anyway) */
+    char     saved_rec[64];   /* the place's record as last written (or handed to the writer), "" = none, */
+    uint32_t saved_rec_path;  /* ...to which file (path_hash): the same again isn't written */
     struct { int pos; uint32_t tag; } ahead[ENGINE_AHEAD];   /* lined up in the engine: order positions */
     int      n_ahead;
     uint32_t last_tag;
@@ -77,9 +81,10 @@ struct player {
     uint64_t sleep_at;     /* monotonic ms when it pauses */
     player_shuffle_prefs_t sprefs;   /* Settings > Playback */
     int      ctx_chosen;      /* the context was chosen to shuffle (an album, an artist):
-                                 spoken tracks stay in; ctx_songs: songs, never whole albums;
+                                 spoken tracks stay in; ctx_albums: whole albums shuffled, each
+                                 in order (Shuffle all albums, Shuffle albums), not songs;
                                  ctx_all: short ones too (they were all it had) */
-    int      ctx_songs, ctx_all;
+    int      ctx_albums, ctx_all;
     int      all_pending;     /* Shuffle all started on one song: the whole order follows (shuffle_all_rest) */
     struct shuf_job *job;     /* ...being made by its worker (NULL: built here at the next tick) */
 
@@ -112,6 +117,8 @@ struct player {
     player_episode_t ep;
     uint32_t ep_pos;       /* where it was last seen (playing), or cued */
     int      ep_ended;     /* it played to its end: said once */
+    int      ep_failed;    /* a streamed one couldn't be started: why (PLAYER_STREAM_*), until it's tried again */
+    unsigned ep_fail_seq;  /* ...+1 each time */
     int      speed;        /* episodes' speed, percent */
 };
 
@@ -173,26 +180,20 @@ static void set_ctx(player_t *p, const int64_t *ids, int n)
     p->n_ahead = 0;                     /* (positions in the old order) */
     if (grow((void **)&p->ctx, &p->cap_ctx, n ? n : 1, sizeof *p->ctx)) return;
     memcpy(p->ctx, ids, (size_t)n * sizeof *p->ctx);
-    p->n = n;
-    p->ctx_chosen = p->ctx_songs = p->ctx_all = 0;
-}
-
-static int cmp_shuf_id(const void *a, const void *b)
-{
-    uint32_t x = ((const shuf_track_t *)a)->id, y = ((const shuf_track_t *)b)->id;
-    return x < y ? -1 : (x > y);
+    p->n = p->n_base = n;
+    p->ctx_chosen = p->ctx_albums = p->ctx_all = 0;
 }
 
 /* How an order is shuffled besides its songs: the settings and what the
  * context was (a Shuffle all's worker takes a copy) */
 typedef struct {
     player_shuffle_prefs_t sp;
-    int ctx_chosen, ctx_songs, ctx_all;
+    int ctx_chosen, ctx_albums, ctx_all;
 } order_how_t;
 
 static order_how_t order_how(const player_t *p)
 {
-    return (order_how_t){.sp = p->sprefs, .ctx_chosen = p->ctx_chosen, .ctx_songs = p->ctx_songs, .ctx_all = p->ctx_all};
+    return (order_how_t){.sp = p->sprefs, .ctx_chosen = p->ctx_chosen, .ctx_albums = p->ctx_albums, .ctx_all = p->ctx_all};
 }
 
 /* The shuffled order of the n songs ctx names, read through lib, into out
@@ -203,37 +204,36 @@ static long shuffle_order(library_t *lib, const int64_t *ctx, int n, const order
                           const uint32_t *tail, size_t tail_n, uint32_t *out, int (*gone)(void *), void *gone_arg)
 {
     int64_t us0 = clock_us(), us1, us2;
-    shuf_track_t *t = malloc((size_t)n * sizeof *t);
-    if (!t) return 0;
+    shuf_track_t *t = NULL;
     /* A few songs of a big library (an album, a playlist, an artist): theirs
      * alone are read, by id. Every song's rows were read and sorted to look
      * these up: over a second on the H2 with 50,000 songs, to shuffle twelve. */
-    if (n < 4000 && (int64_t)n * 8 < library_top_track(lib) && library_shuffle_tracks_for(lib, ctx, n, t) == n) {
-        us1 = us2 = clock_us();
-    } else {
-        shuf_track_t *all = NULL;
-        int na = library_shuffle_tracks(lib, &all);
-        us1 = clock_us();
-        /* each of the context's songs among them: through a table by id
-         * (ids are small numbers), else by sorting and searching */
-        uint32_t top = 0;
-        for (int i = 0; i < na; i++)
-            if (all[i].id > top) top = all[i].id;
-        int32_t *at = na > 0 && top < (uint32_t)na * 8 + 4096 ? malloc(((size_t)top + 1) * sizeof *at) : NULL;
-        if (at) {
-            memset(at, 0xff, ((size_t)top + 1) * sizeof *at);        /* (-1: none) */
-            for (int i = 0; i < na; i++) at[all[i].id] = i;
-        } else if (na > 0) qsort(all, (size_t)na, sizeof *all, cmp_shuf_id);
-        for (int i = 0; i < n; i++) {
-            shuf_track_t key = {.id = (uint32_t)ctx[i]};
-            shuf_track_t *hit = NULL;
-            if (at) hit = ctx[i] > 0 && (uint64_t)ctx[i] <= top && at[key.id] >= 0 ? &all[at[key.id]] : NULL;
-            else if (na > 0) hit = bsearch(&key, all, (size_t)na, sizeof *all, cmp_shuf_id);
-            if (hit) t[i] = *hit;
-            else { memset(&t[i], 0, sizeof t[i]); t[i].id = key.id; }
+    if (n < 4000 && (int64_t)n * 8 < library_top_track(lib)) {
+        if (!(t = malloc((size_t)n * sizeof *t))) return 0;
+        if (library_shuffle_tracks_for(lib, ctx, n, t) != n) {
+            free(t);
+            t = NULL;
         }
-        free(at);
-        free(all);
+    }
+    if (t) us1 = us2 = clock_us();
+    else {
+        /* every song's row, then the context's put in its order in the same
+         * array: a second array of them (Shuffle all: every song's row twice)
+         * was 1.6 MB more at the peak with 50,000 songs */
+        int room = n;
+        int na = library_shuffle_tracks_room(lib, &t, &room);
+        us1 = clock_us();
+        if (na < 0) {                                /* (the songs couldn't be read: n of nothing known) */
+            free(t);
+            na = 0;
+            room = n;
+            if (!(t = malloc((size_t)(n > 0 ? n : 1) * sizeof *t))) return 0;
+        }
+        if (library_shuffle_in_order(t, na, room, ctx, n) != n) { free(t); return 0; }
+        if (room > n + 1024) {                       /* (a big playlist's: the rest of the library's rows back) */
+            shuf_track_t *less = realloc(t, (size_t)(n > 0 ? n : 1) * sizeof *t);
+            if (less) t = less;
+        }
         us2 = clock_us();
     }
     if (gone && gone(gone_arg)) { free(t); return 0; }   /* (a worker's order no longer wanted) */
@@ -241,7 +241,7 @@ static long shuffle_order(library_t *lib, const int64_t *ctx, int n, const order
     shuf_opts_t o;
     shuf_default_opts(&o, now_s());
     o.first = first;
-    o.mode = h->sp.albums && !h->ctx_songs ? SHUF_MODE_ALBUMS : SHUF_MODE_SONGS;
+    o.mode = h->ctx_albums ? SHUF_MODE_ALBUMS : SHUF_MODE_SONGS;
     o.freshness = h->sp.freshness;
     o.skip_interludes = h->sp.skip_interludes && !h->ctx_all;
     o.exclude_spoken = h->sp.exclude_spoken && !h->ctx_chosen;
@@ -255,22 +255,73 @@ static long shuffle_order(library_t *lib, const int64_t *ctx, int n, const order
     return c > 0 ? c : 0;
 }
 
-/* Build the play order over the whole context (shuffled: see shuffle_order) */
-static void build_order(player_t *p, int first, const uint32_t *tail, size_t tail_n)
+/* The context made whole again before an order is built over it: songs
+ * taken out of Up next (0) go, and a song queued by hand that the context
+ * has already (Play next on one of its own songs) is there once. Neither
+ * came back, nor played twice in a row, at the next cycle or when Shuffle
+ * was turned on or off. What was queued by hand is part of the context from
+ * then on. Returns where ctx index `keep` is now (-1: none). */
+static int ctx_compact(player_t *p, int keep)
+{
+    int any = p->n > p->n_base;
+    for (int i = 0; i < p->n && !any; i++) any = p->ctx[i] <= 0;
+    if (!any) return keep;
+    unsigned char *drop = calloc((size_t)p->n, 1);
+    if (!drop) return keep;                          /* (no memory: as it was) */
+    for (int i = 0; i < p->n; i++) drop[i] = p->ctx[i] <= 0 && i != keep;
+    /* (each song queued by hand against those before it: bounded, a few hundred queued in 50,000) */
+    if ((int64_t)(p->n - p->n_base) * p->n <= 20000000)
+        for (int i = p->n_base; i < p->n; i++) {
+            if (drop[i]) continue;
+            for (int j = 0; j < i; j++)
+                if (!drop[j] && p->ctx[j] == p->ctx[i]) {
+                    if (i == keep) drop[j] = 1;      /* (the one playing stays: the other goes) */
+                    else drop[i] = 1;
+                    break;
+                }
+        }
+    int w = 0, kept = -1;
+    for (int i = 0; i < p->n; i++) {
+        if (drop[i]) continue;
+        if (i == keep) kept = w;
+        p->ctx[w++] = p->ctx[i];
+    }
+    free(drop);
+    p->n = p->n_base = w;
+    return kept;
+}
+
+/* Build the play order over the whole context (shuffled: see shuffle_order),
+ * ctx index `first` first (or -1). Returns where that song is in ctx now
+ * (ctx_compact). An order is never empty while the context isn't: a shuffle
+ * that leaves out every song but the one asked for (all short, all spoken
+ * word) takes them all, and one that can't be made (no memory) is the
+ * context in order from `first`; unshuffled, the context in order. (Empty, Next said "End of queue" over the
+ * song still playing, and Play next went past the order's end.) */
+static int build_order(player_t *p, int first, const uint32_t *tail, size_t tail_n)
 {
     QCHANGED(p);
+    first = ctx_compact(p, first);
     p->n_order = 0;
-    if (p->n == 0 || grow((void **)&p->order, &p->cap_order, p->n, sizeof *p->order)) return;
-    if (!p->shuffle) {
-        for (int i = 0; i < p->n; i++) p->order[p->n_order++] = i;
-        return;
+    if (p->n == 0 || grow((void **)&p->order, &p->cap_order, p->n, sizeof *p->order)) return first;
+    long c = 0;
+    uint32_t *out = p->shuffle ? malloc((size_t)p->n * sizeof *out) : NULL;
+    if (out) {
+        order_how_t h = order_how(p);
+        c = shuffle_order(p->lib, p->ctx, p->n, &h, first, tail, tail_n, out, NULL, NULL);
+        if (c <= (first >= 0) && c < p->n && !(p->ctx_all && p->ctx_chosen)) {
+            p->ctx_all = p->ctx_chosen = 1;          /* (kept: the next cycle takes them all too) */
+            h = order_how(p);
+            c = shuffle_order(p->lib, p->ctx, p->n, &h, first, tail, tail_n, out, NULL, NULL);
+        }
+        for (long i = 0; i < c; i++) p->order[p->n_order++] = (int)out[i];
+        free(out);
     }
-    uint32_t *out = malloc((size_t)p->n * sizeof *out);
-    if (!out) return;
-    order_how_t h = order_how(p);
-    long c = shuffle_order(p->lib, p->ctx, p->n, &h, first, tail, tail_n, out, NULL, NULL);
-    for (long i = 0; i < c; i++) p->order[p->n_order++] = (int)out[i];
-    free(out);
+    if (p->n_order == 0) {
+        int from = p->shuffle && first >= 0 ? first : 0;   /* (unshuffled: the context as it is) */
+        for (int i = 0; i < p->n; i++) p->order[p->n_order++] = (from + i) % p->n;
+    }
+    return first;
 }
 
 /* A new queue: these songs, in order (shuffled: ctx index `first` first, or
@@ -582,7 +633,7 @@ static int64_t shuffle_soon_min = SHUFFLE_SOON_MIN;
 
 void player_test_shuffle_soon(int min_songs) { shuffle_soon_min = min_songs > 0 ? min_songs : SHUFFLE_SOON_MIN; }
 
-static int64_t shuffle_first(player_t *p)
+static int64_t shuffle_first(player_t *p, int albums)
 {
     int64_t top = library_top_track(p->lib);
     if (top < shuffle_soon_min) return 0;
@@ -608,7 +659,7 @@ static int64_t shuffle_first(player_t *p)
     }
     if (best < 0) return 0;
     int64_t id = ids[best];
-    if (p->sprefs.albums) {                            /* whole albums: from its first track */
+    if (albums) {                                      /* whole albums: from its first track */
         lib_list_t al;
         if (library_list(p->lib, LIB_ALBUM_TRACKS, t[best].album, &al) > 0) id = al.ids[0];
         library_list_free(&al);
@@ -658,6 +709,9 @@ static int shuf_job_gone(void *arg)
  * and Shuffle all pressed again starts another (the first, dropped, stops
  * at its next step: this waits for it) */
 static pthread_mutex_t g_shuf_one = PTHREAD_MUTEX_INITIALIZER;
+static volatile int shuf_hold;   /* (tests: the worker waits before it starts, as a busy H2's does) */
+
+void player_test_shuffle_hold(int on) { __atomic_store_n(&shuf_hold, on, __ATOMIC_SEQ_CST); }
 
 static void *shuf_job_run(void *arg)
 {
@@ -665,6 +719,7 @@ static void *shuf_job_run(void *arg)
 #ifdef __linux__
     setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);   /* (this thread alone: below the UI's) */
 #endif
+    while (__atomic_load_n(&shuf_hold, __ATOMIC_SEQ_CST) && !shuf_job_gone(j)) usleep(5000);
     pthread_mutex_lock(&g_shuf_one);
     if (!shuf_job_gone(j) && library_list(j->lib, LIB_SONGS, 0, &j->songs) > 0 && !shuf_job_gone(j)) {
         int at = -1;
@@ -716,11 +771,14 @@ static int shuffle_all_rest_here(player_t *p)
     for (int i = 0; i < l.n; i++)
         if (l.ids[i] == cur) { at = i; break; }
     if (at < 0) { library_list_free(&l); return 0; }  /* (removed meanwhile: the queue of one stays) */
+    int albums = p->ctx_albums;                        /* (set_ctx forgets it: Shuffle all albums') */
     set_ctx(p, l.ids, l.n);
+    p->ctx_albums = albums;
     library_list_free(&l);
     build_order(p, at, NULL, 0);
     if (p->n_order == 0 || p->order[0] != at) {        /* (no order made, no memory: the one song again) */
         set_ctx(p, &cur, 1);
+        p->ctx_albums = albums;
         build_order(p, 0, NULL, 0);
     }
     return 1;
@@ -788,16 +846,22 @@ static void shuffle_all_take(player_t *p, int wait)
         !grow((void **)&p->order, &p->cap_order, j->songs.n, sizeof *p->order)) {
         p->n_ahead = 0;                                /* (as set_ctx, but the worker's list of songs is taken, not copied) */
         QCHANGED(p);
-        p->ctx_chosen = p->ctx_songs = p->ctx_all = 0;
+        p->ctx_chosen = p->ctx_all = 0;
+        p->ctx_albums = j->how.ctx_albums;             /* (Shuffle all albums: still whole albums at the next cycle) */
         free(p->ctx);
         p->ctx = j->songs.ids;
-        p->n = p->cap_ctx = j->songs.n;
+        p->n = p->n_base = p->cap_ctx = j->songs.n;
         j->songs.ids = NULL;
         j->songs.n = 0;
         for (long i = 0; i < j->c; i++) p->order[i] = (int)j->out[i];
         p->n_order = (int)j->c;
-    } else if (still && !j) still = shuffle_all_rest_here(p);
-    else still = 0;                                    /* (removed meanwhile, no order made, no memory: the queue of one stays) */
+    } else if (still) {
+        /* no worker, or it made nothing (no memory then, perhaps not now: what
+         * it held is given back first): here. Removed meanwhile: the queue of
+         * one stays. (It stopped after its one song, without a word.) */
+        if (j) { shuf_job_free(j); j = NULL; }
+        still = shuffle_all_rest_here(p);
+    }
     if (j) shuf_job_free(j);
     if (!still) return;
     p->pos = 0;
@@ -809,13 +873,14 @@ static void shuffle_all_take(player_t *p, int wait)
 static void shuffle_all_rest(player_t *p) { if (p->all_pending || p->job) shuffle_all_take(p, 1); }
 static void shuffle_all_rest_soon(player_t *p) { if (p->all_pending || p->job) shuffle_all_take(p, 0); }
 
-void player_shuffle_all(player_t *p)
+void player_shuffle_all(player_t *p, int albums)
 {
     p->all_pending = 0;
-    int64_t first = shuffle_first(p);
+    int64_t first = shuffle_first(p, albums);
     if (first > 0) {
         p->shuffle = 1;
         set_ctx(p, &first, 1);
+        p->ctx_albums = albums;
         build_order(p, 0, NULL, 0);
         if (p->n_order == 1) {
             p->user_start = p->user_end = 0;
@@ -828,13 +893,14 @@ void player_shuffle_all(player_t *p)
     if (library_list(p->lib, LIB_SONGS, 0, &l) <= 0) return;
     p->shuffle = 1;
     set_ctx(p, l.ids, l.n);
+    p->ctx_albums = albums;
     library_list_free(&l);
     build_order(p, -1, NULL, 0);
     p->user_start = p->user_end = 0;
     start_at(p, 0);
 }
 
-int player_shuffle_these(player_t *p, const int64_t *ids, int n, int songs)
+int player_shuffle_these(player_t *p, const int64_t *ids, int n, int albums)
 {
     p->all_pending = 0;
     if (n <= 0) return 0;
@@ -844,12 +910,8 @@ int player_shuffle_these(player_t *p, const int64_t *ids, int n, int songs)
     p->shuffle = 1;
     set_ctx(p, ids, n);
     p->ctx_chosen = 1;
-    p->ctx_songs = songs;
-    build_order(p, -1, NULL, 0);
-    if (p->n_order == 0) {                      /* only interludes: those, then */
-        p->ctx_all = 1;
-        build_order(p, -1, NULL, 0);
-    }
+    p->ctx_albums = albums;
+    build_order(p, -1, NULL, 0);                /* (only interludes: those, then) */
     p->shuffle = was;
     if (p->n_order == 0) return 0;
     p->user_start = p->user_end = 0;
@@ -1033,8 +1095,12 @@ void player_prev(player_t *p)
      * where the one before it had got to, which read as "well into this one:
      * back to its top") */
     uint32_t in = how == GO_CUE ? p->resume_ms : st.starting ? st.start_ms : st.pos_ms;
-    if (in > RESTART_MS || p->pos == 0) go_to(p, p->pos, 0, 0, how);   /* restart: from the top */
-    else go_to(p, p->pos - 1, 1, 0, how);
+    if (in <= RESTART_MS && p->pos > 0) { go_to(p, p->pos - 1, 1, 0, how); return; }
+    /* the first song with Repeat all: round to the last one (of the play
+     * order: shuffled, this cycle's last), as Next goes round from the last
+     * to the first; one a scan has removed since: this one restarted */
+    if (in <= RESTART_MS && p->repeat == REPEAT_ALL && p->n_order > 1 && go_to(p, p->n_order - 1, 1, 0, how)) return;
+    go_to(p, p->pos, 0, 0, how);        /* restart: from the top */
 }
 
 /* Where a jump of delta_ms from `from` lands in something len_ms long: not
@@ -1093,10 +1159,9 @@ void player_set_shuffle(player_t *p, int on)
     catch_up(p);
     p->shuffle = on;
     QCHANGED(p);
-    if (!p->have_cur || p->n == 0) return;
+    if (!p->have_cur || p->n == 0 || p->pos >= p->n_order) return;
     /* keep the current track playing; rebuild the order around it */
-    int cur_ctx = p->order[p->pos];
-    build_order(p, on ? cur_ctx : -1, NULL, 0);
+    int cur_ctx = build_order(p, p->order[p->pos], NULL, 0);   /* (off: `first` is only kept track of) */
     p->pos = 0;
     if (!on)
         for (int i = 0; i < p->n_order; i++)
@@ -1187,8 +1252,9 @@ void player_play_next(player_t *p, const int64_t *ids, int n)
     if (start_queue_if_empty(p, ids, n)) return;
     catch_up(p);                        /* (after what plays now) */
     user_norm(p);
-    if (insert_at(p, p->pos + 1, ids, n)) return;
-    p->user_start = p->pos + 1;         /* (with the ones queued before, wherever they are) */
+    int at = p->pos + 1 < p->n_order ? p->pos + 1 : p->n_order;   /* (an order a cycle left empty: its end) */
+    if (insert_at(p, at, ids, n)) return;
+    p->user_start = at;         /* (with the ones queued before, wherever they are) */
     p->user_end += n;
     queue_next(p);
 }
@@ -1206,6 +1272,8 @@ void player_add_to_queue(player_t *p, const int64_t *ids, int n)
     queue_next(p);
 }
 
+int player_queue_pending(const player_t *p) { return p->all_pending || p->job; }
+
 int player_queue_len(const player_t *p)
 {
     return p->have_cur && p->n_order > p->pos + 1 ? p->n_order - p->pos - 1 : 0;
@@ -1219,7 +1287,13 @@ int64_t player_queue_at(const player_t *p, int i)
 void player_queue_move(player_t *p, int i, int dir)
 {
     shuffle_all_rest(p);
+    /* i counts from the song playing as the list showed it: where that is in
+     * the order is taken before catching up with the engine, which may be on
+     * the next song already (gapless, the tick not there yet). That song,
+     * playing now, isn't moved, nor one past it. (Without catching up it
+     * jumped over the song moved after it, and that one never played.) */
     int a = p->pos + 1 + i, b = a + dir;
+    catch_up(p);
     if (a <= p->pos || b <= p->pos || a >= p->n_order || b >= p->n_order) return;
     QCHANGED(p);
     int t = p->order[a];
@@ -1231,9 +1305,11 @@ void player_queue_move(player_t *p, int i, int dir)
 void player_queue_remove(player_t *p, int i)
 {
     shuffle_all_rest(p);
-    int a = p->pos + 1 + i;
+    int a = p->pos + 1 + i;             /* (as player_queue_move) */
+    catch_up(p);
     if (a <= p->pos || a >= p->n_order) return;
     QCHANGED(p);
+    p->ctx[p->order[a]] = 0;            /* (out of the context too: not back at the next cycle, or with Shuffle turned on or off) */
     memmove(&p->order[a], &p->order[a + 1], (size_t)(p->n_order - a - 1) * sizeof *p->order);
     p->n_order--;
     if (p->user_end > a) p->user_end--;
@@ -1253,7 +1329,7 @@ void player_queue_clear(player_t *p)
      * all the context) */
     QCHANGED(p);
     p->ctx[0] = p->ctx[p->order[p->pos]];
-    p->n = 1;
+    p->n = p->n_base = 1;
     p->order[0] = 0;
     p->n_order = 1;
     p->pos = 0;
@@ -1299,7 +1375,7 @@ static int order_is_identity(const player_t *p)
 
 static uint64_t queue_hash(const player_t *p)
 {
-    const int head[4] = {p->shuffle, (int)p->repeat, p->n, p->n_order};   /* (not the place: that's PATH.pos's) */
+    const int head[8] = {p->shuffle, (int)p->repeat, p->n, p->n_order, p->ctx_albums, p->ctx_chosen, p->ctx_all, p->n_base};   /* (not the place: that's PATH.pos's) */
     uint64_t h = fnv64(FNV64_START, head, sizeof head);
     h = fnv64(h, p->ctx, (size_t)p->n * sizeof *p->ctx);
     h = fnv64(h, p->order, (size_t)p->n_order * sizeof *p->order);
@@ -1328,7 +1404,7 @@ static uint64_t queue_hash(const player_t *p)
  * queue file without the line, from before, is restored as it was.) */
 #define QCHECK 3
 typedef struct { int n; int64_t id[QCHECK]; uint32_t hash[QCHECK]; int64_t lib; } qcheck_t;   /* (lib: library_identity, 0 = none) */
-typedef struct { int shuffle, repeat, pos, user_end, n, n_order, identity; uint32_t at; qcheck_t chk; } qhead_t;
+typedef struct { int shuffle, repeat, pos, user_end, n, n_order, identity; uint32_t at; qcheck_t chk; int albums, chosen, every, base; } qhead_t;
 typedef struct qjob {
     char path[600];
     int has_queue;                 /* a queue to write (h, ctx, order), then the place */
@@ -1342,6 +1418,7 @@ static struct {
     pthread_mutex_t m;
     pthread_cond_t c;
     int on, busy, failed, hold;    /* (hold: tests, the writer waits before writing) */
+    int pos_failed;                /* a place's record it couldn't write (the next save writes it again) */
     qjob_t *job;                   /* waiting: a newer place replaces its place, a newer queue its queue */
 } g_qw = {.m = PTHREAD_MUTEX_INITIALIZER, .c = PTHREAD_COND_INITIALIZER};
 
@@ -1390,7 +1467,7 @@ static int queue_check_differs(library_t *lib, const qcheck_t *c)
 static int queue_write(const char *path, const qhead_t *h, const int64_t *ctx, const int *order)
 {
     char tmp[620];
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    if (file_tmp_name(tmp, sizeof tmp, path)) return -1;
     FILE *f = fopen(tmp, "we");
     if (!f) return -1;
     fprintf(f, "fathom-queue 1\nshuffle %d\nrepeat %d\npos %d\nuser_end %d\nposition_ms %u\nctx %d",
@@ -1426,6 +1503,15 @@ static int queue_write(const char *path, const qhead_t *h, const int64_t *ctx, c
     fprintf(f, "\ncheck %d", h->chk.n);
     for (int i = 0; i < h->chk.n; i++) fprintf(f, " %lld %08x", (long long)h->chk.id[i], (unsigned)h->chk.hash[i]);
     if (h->chk.lib) fprintf(f, "\nlibrary %lld", (long long)h->chk.lib);
+    if (h->albums) fputs("\nalbums 1", f);         /* (whole albums shuffled: so after a restart too; older players stop before it) */
+    /* (chosen: spoken word kept in, an audiobook shuffled by name; every: short songs too, all
+     * it had. Lost at a restart, the next cycle left out every song: an empty order. Words
+     * that start with letters of their own: a word fscanf fails on takes nothing of the next) */
+    if (h->chosen) fputs("\nchosen 1", f);
+    if (h->every) fputs("\nevery 1", f);
+    /* (where the context ends, songs queued by hand after it: restored as context, a
+     * song from Play next was in the cycle twice, ctx_compact's once only lost) */
+    if (h->base < h->n) fprintf(f, "\nbase %d", h->base);
     fputc('\n', f);
     return file_commit(f, 1, tmp, path);
 }
@@ -1456,16 +1542,17 @@ static void *qw_thread(void *arg)
         g_qw.job = NULL;
         g_qw.busy = 1;
         pthread_mutex_unlock(&g_qw.m);
-        int bad = j->has_queue && queue_write(j->path, &j->h, j->ctx, j->order) != 0;
+        int bad = j->has_queue && queue_write(j->path, &j->h, j->ctx, j->order) != 0, pos_bad = 0;
         if (j->has_pos && !bad) {                 /* (the place after its queue, never one for a queue not written) */
             char pp[620];
             pos_path(j->path, pp, sizeof pp);
-            file_put_small(pp, j->rec, 1);
+            pos_bad = file_put_small(pp, j->rec, 1) != 0;
         }
         qjob_free(j);
         pthread_mutex_lock(&g_qw.m);
         g_qw.busy = 0;
         if (bad) g_qw.failed = 1;                 /* (the next save writes it whole again) */
+        if (pos_bad) g_qw.pos_failed = 1;
         pthread_cond_broadcast(&g_qw.c);
     }
     return NULL;
@@ -1563,6 +1650,14 @@ static uint32_t queue_position(const player_t *p, const eng_status_t *st)
 
 void player_settle(player_t *p) { shuffle_all_rest(p); }
 
+/* The place's record just written (or handed to the writer, which says so if
+ * it couldn't: pos_failed) to the file named by path_hash rec_path */
+static void rec_saved(player_t *p, const char *rec, uint32_t rec_path)
+{
+    snprintf(p->saved_rec, sizeof p->saved_rec, "%s", rec);
+    p->saved_rec_path = rec_path;
+}
+
 static int queue_save(player_t *p, const char *path, int later)
 {
     if (!later) player_save_flush();              /* (here: after anything the writer has, never under it) */
@@ -1571,16 +1666,18 @@ static int queue_save(player_t *p, const char *path, int later)
     shuffle_all_rest_soon(p);
     if (!p->have_cur || !p->n_order) return 0;
     pthread_mutex_lock(&g_qw.m);
-    int failed = g_qw.failed;
-    g_qw.failed = 0;
+    int failed = g_qw.failed, pos_failed = g_qw.pos_failed;
+    g_qw.failed = g_qw.pos_failed = 0;
     pthread_mutex_unlock(&g_qw.m);
     if (failed) p->saved_hash = 0;                /* (the writer's last didn't make it: whole again) */
+    if (failed || pos_failed) p->saved_rec[0] = '\0';
     eng_status_t st;
     engine_status(p->eng, &st);
     uint32_t at = queue_position(p, &st);
     char rec[64], pp[620];
     pos_record(p, at, rec, sizeof rec);
     pos_path(path, pp, sizeof pp);
+    uint32_t rec_path = path_hash(path);
     /* the same queue: where it is, only. Unchanged as far as QCHANGED knows: no hash
      * (but every HASH_EVERY-th time, in case a change wasn't marked) */
     int same = p->saved_hash && p->qgen == p->saved_qgen && ++p->hash_skips % HASH_EVERY;
@@ -1591,22 +1688,27 @@ static int queue_save(player_t *p, const char *path, int later)
         if (same) p->saved_qgen = p->qgen;
     }
     if (same) {
-        if (later && qw_hand(p, path, NULL, rec) == 0) return 0;
-        file_put_small(pp, rec, 1);
+        /* (nor the place, if it hasn't moved: the radio or an episode on, the
+         * queue's place stays put, and the same 64 bytes were written and
+         * synced to the card every 10 s for as long as they played) */
+        if (rec_path == p->saved_rec_path && !strcmp(rec, p->saved_rec)) return 0;
+        if ((later && qw_hand(p, path, NULL, rec) == 0) || file_put_small(pp, rec, 1) == 0) rec_saved(p, rec, rec_path);
         return 0;
     }
-    qhead_t h = {p->shuffle, (int)p->repeat, p->pos, p->user_end, p->n, p->n_order, order_is_identity(p), at, {0}};
+    qhead_t h = {p->shuffle, (int)p->repeat, p->pos, p->user_end, p->n, p->n_order, order_is_identity(p), at, {0}, p->ctx_albums, p->ctx_chosen, p->ctx_all, p->n_base};
     queue_check(p, &h.chk);
     if (later && qw_hand(p, path, &h, rec) == 0) {
         p->saved_hash = hash;
         p->saved_qgen = p->qgen;
+        rec_saved(p, rec, rec_path);
         return 0;
     }
     player_save_flush();                          /* (one handed over, older, not after this one) */
+    p->saved_rec[0] = '\0';                       /* (whatever happens to the file now) */
     if (queue_write(path, &h, p->ctx, p->order)) return -1;
     p->saved_hash = hash;
     p->saved_qgen = p->qgen;
-    file_put_small(pp, rec, 1);
+    if (file_put_small(pp, rec, 1) == 0) rec_saved(p, rec, rec_path);
     return 0;
 }
 
@@ -1658,6 +1760,12 @@ int player_restore(player_t *p, const char *path)
         long long lid;
         if (ok && fscanf(f, " library %lld", &lid) == 1) chk.lib = lid;
     }
+    int albums = 0, chosen = 0, every = 0;           /* (an album shuffle's queue: whole albums at its next cycle too) */
+    if (ok && fscanf(f, " albums %d", &albums) != 1) albums = 0;
+    if (ok && fscanf(f, " chosen %d", &chosen) != 1) chosen = 0;
+    if (ok && fscanf(f, " every %d", &every) != 1) every = 0;
+    int base = n;                                    /* (none written: all context, as before) */
+    if (ok && (fscanf(f, " base %d", &base) != 1 || base < 1 || base > n)) base = n;
     fclose(f);
     if (ok && queue_check_differs(p->lib, &chk)) {
         fprintf(stderr, "player: the saved queue's songs are other files in this library (made again?): not restored\n");
@@ -1692,12 +1800,17 @@ int player_restore(player_t *p, const char *path)
     free(p->ctx);
     free(p->order);
     p->ctx = ctx; p->n = p->cap_ctx = n;
+    p->n_base = base;
     p->n_ahead = 0;
     p->order = order; p->n_order = p->cap_order = no;
     p->shuffle = !!shuffle;
+    p->ctx_chosen = chosen == 1;
+    p->ctx_all = every == 1;
+    p->ctx_albums = albums == 1;
     p->repeat = repeat >= REPEAT_OFF && repeat <= REPEAT_ONE ? (repeat_t)repeat : REPEAT_OFF;
     p->pos = pos;
-    p->user_end = user_end;
+    /* (a header's own, its place's record not this queue's: kept within the order, as that record's is) */
+    p->user_end = user_end < pos + 1 ? pos + 1 : user_end > no ? no : user_end;
     p->user_start = pos + 1;
     p->cur = t;
     p->have_cur = 1;
@@ -1706,6 +1819,13 @@ int player_restore(player_t *p, const char *path)
     p->saved_qgen = p->qgen;
     p->seq++;
     return 0;
+}
+
+void player_restore_albums(player_t *p)
+{
+    if (!p->shuffle || p->ctx_albums) return;
+    p->ctx_albums = 1;
+    QCHANGED(p);                                     /* (saved with "albums 1" from now on) */
 }
 
 /* ---------- internet radio ---------- */
@@ -1960,6 +2080,7 @@ static void pod_start(player_t *p)
     engine_set_speed(p->eng, p->speed ? p->speed : 100);
     p->own_start = 1;
     p->ep_ended = 0;
+    p->ep_failed = 0;
     engine_play_at(p->eng, p->ep.path, POD_ENGINE_ID, 1.0f, stream ? 0 : p->ep_pos, 0);   /* (from there: nothing before it heard) */
     p->seq++;
 }
@@ -1985,6 +2106,7 @@ static void pod_leave(player_t *p)
     engine_set_speed(p->eng, 100);                /* music as it is */
     p->pod = 0;
     p->ep_ended = 0;
+    p->ep_failed = 0;
     p->seq++;
 }
 
@@ -2015,11 +2137,28 @@ int player_episode_ended(player_t *p)
     return 1;
 }
 
+int player_stream_why(int net_down, int decoder_why)
+{
+    if (net_down) return PLAYER_STREAM_NO_NET;        /* (whatever the decoder made of it) */
+    if (decoder_why == DECODER_WHY_NET) return PLAYER_STREAM_UNREACHABLE;
+    if (decoder_why == DECODER_WHY_REFUSED) return PLAYER_STREAM_REFUSED;
+    return PLAYER_STREAM_FAILED;
+}
+
 static void pod_tick(player_t *p, const eng_status_t *st)
 {
     p->eng_seq = st->seq;
     p->own_start = 0;
     if (st->starting) return;
+    /* a streamed one that couldn't be opened: stopped with an error, as the
+     * radio finds its station's (no stop counted: it never started). Said
+     * why, where it showed as stopped and nothing more. */
+    if (is_http(p->ep.path) && !p->ep_failed && st->state == ENG_STOPPED && st->error && !st->connecting) {
+        p->ep_failed = player_stream_why(p->r_down, st->error_why);
+        p->ep_fail_seq++;
+        p->seq++;
+        return;
+    }
     if (st->state != ENG_STOPPED && st->track_id == POD_ENGINE_ID) {
         p->ep_pos = st->pos_ms;
         if (st->len_ms) p->ep.len_ms = st->len_ms;
@@ -2071,6 +2210,7 @@ static void skip_failed(player_t *p)
     p->fail_track = p->cur.id;
     p->fail_output = st.error_output;
     p->fail_memory = st.error_memory;
+    p->fail_cover = st.error_cover;
     p->fail_all = p->fails >= p->n_order;   /* every one in the queue, in a row */
     p->fail_end = stop && !p->fail_all;     /* the last one, others before it played: stopped there */
     fprintf(stderr, "player: track %lld couldn't be played: %s\n", (long long)p->cur.id, stop ? "stopped" : "skipped");
@@ -2172,6 +2312,13 @@ void player_tick(player_t *p)
             p->seq++;
         }
         engine_stop(p->eng);
+    } else if ((p->all_pending || p->job) && p->pos + 1 >= p->n_order) {
+        /* the first song of a Shuffle all ended before the rest of its order
+         * was made (a short one: an album's first track; the H2 busy): wait
+         * for it, then on. (Playback stopped there, a queue of one.) */
+        finished(p);
+        shuffle_all_rest(p);
+        if (p->pos + 1 < p->n_order) start_at(p, p->pos + 1);
     } else if (p->repeat == REPEAT_ALL && p->shuffle && p->pos + 1 >= p->n_order) {
         finished(p);                    /* shuffle cycle ran out: a fresh one */
         if (new_cycle(p) == 0) start_at(p, 0);
@@ -2213,6 +2360,7 @@ static lib_track_t *now_stream(player_now_t *now, const eng_status_t *st, const 
 
 void player_meter_on(player_t *p, int on) { if (p && p->eng) engine_meter_on(p->eng, on); }
 int player_meter(player_t *p, uint8_t *bands) { return p && p->eng ? engine_meter(p->eng, bands) : 0; }
+int player_level(player_t *p, uint8_t out[3]) { return p && p->eng ? engine_level(p->eng, out) : 0; }
 
 void player_now(player_t *p, player_now_t *now)
 {
@@ -2227,6 +2375,7 @@ void player_now(player_t *p, player_now_t *now)
     now->fail_track = p->fail_track;
     now->fail_output = p->fail_output;
     now->fail_memory = p->fail_memory;
+    now->fail_cover = p->fail_cover;
     now->fail_all = p->fail_all;
     now->fail_end = p->fail_end;
     /* The engine's figures are for what it plays: not yet this item while it
@@ -2276,6 +2425,8 @@ void player_now(player_t *p, player_now_t *now)
         snprintf(t->album, sizeof t->album, "%s", p->ep.show);
         now->podcast = 1;
         now->podcast_stream = is_http(p->ep.path);
+        now->podcast_failed = p->ep_failed;
+        now->podcast_fail_seq = p->ep_fail_seq;
         now->stopped = st.state == ENG_STOPPED && !st.starting;
         now->pos_ms = theirs ? st.pos_ms : p->ep_pos;
         now->len_ms = theirs && st.len_ms ? st.len_ms : p->ep.len_ms;

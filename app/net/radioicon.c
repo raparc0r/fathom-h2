@@ -55,8 +55,8 @@ static struct {
     unsigned seq;
 } R = {.mu = PTHREAD_MUTEX_INITIALIZER};
 
-static http_get_fn g_fetch = http_get;
-void ricon_set_fetch(http_get_fn fn) { g_fetch = fn ? fn : http_get; }
+static http_get_fn g_fetch = http_get_public;          /* (meant to stay public: http.h) */
+void ricon_set_fetch(http_get_fn fn) { g_fetch = fn ? fn : http_get_public; }
 
 void ricon_id(const char *icon_url, char id[13])
 {

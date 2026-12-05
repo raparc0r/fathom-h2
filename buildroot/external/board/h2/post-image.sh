@@ -15,8 +15,12 @@ entry=$("$readelf" -h "$vmlinux" | sed -n 's/.*Entry point address: *0x\(fffffff
 load=0x80100000
 
 gzip -9 -n -c "$BINARIES_DIR/vmlinux.bin" > "$BINARIES_DIR/vmlinux.bin.gz"
+# Named with the last commit's time when build.sh gives it (SOURCE_DATE_EPOCH;
+# mkimage puts it in the header too), so two builds of one commit make the
+# same file; else, as before, this build's
+built=$(date -u ${SOURCE_DATE_EPOCH:+-d "@$SOURCE_DATE_EPOCH"} +%Y%m%d-%H%M)
 "$HOST_DIR/bin/mkimage" -A mips -O linux -T kernel -C gzip -a "$load" -e "$entry" \
-    -n "Fathom $(date -u +%Y%m%d-%H%M)" -d "$BINARIES_DIR/vmlinux.bin.gz" "$sd/uImage" >/dev/null
+    -n "Fathom $built" -d "$BINARIES_DIR/vmlinux.bin.gz" "$sd/uImage" >/dev/null
 
 # Console on the USB gadget's serial port only (there's no text console on the
 # screen: h2boot's logo stays until the player; messages are in dmesg and pstore).

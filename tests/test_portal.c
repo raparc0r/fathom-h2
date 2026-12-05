@@ -23,11 +23,13 @@ int main(void)
     CHECK(v("HTTP/1.1 200 OK\r\n\r\nsuccess, almost: sign in first") == PORTAL_SIGNIN);
     CHECK(v("HTTP/1.1 200 OK\r\n\r\n<meta http-equiv=\"refresh\" content=\"0; url=http://10.0.0.1/\">") == PORTAL_SIGNIN);
     CHECK(v("HTTP/1.1 511 Network Authentication Required\r\n\r\n<html>") == PORTAL_SIGNIN);
+    CHECK(v("HTTP/1.1 302 Found\r\nLocation: //portal.example.net/login\r\n\r\n") == PORTAL_SIGNIN);   /* (no scheme: another host) */
 
     /* says nothing: Mozilla's page moved within its own host, an error, nothing yet, not HTTP */
     CHECK(v("HTTP/1.1 301 Moved Permanently\r\nLocation: https://detectportal.firefox.com/success.txt\r\n\r\n") == PORTAL_UNKNOWN);
     CHECK(v("HTTP/1.1 301 Moved Permanently\r\nLocation: HTTPS://DetectPortal.Firefox.com:443/x\r\n\r\n") == PORTAL_UNKNOWN);
     CHECK(v("HTTP/1.1 302 Found\r\nLocation: /success.txt\r\n\r\n") == PORTAL_UNKNOWN);
+    CHECK(v("HTTP/1.1 302 Found\r\nLocation: //detectportal.firefox.com/success.txt\r\n\r\n") == PORTAL_UNKNOWN);
     CHECK(v("HTTP/1.1 302 Found\r\n\r\n") == PORTAL_UNKNOWN);                   /* (nowhere said) */
     CHECK(v("HTTP/1.1 404 Not Found\r\n\r\nnot here") == PORTAL_UNKNOWN);
     CHECK(v("HTTP/1.1 503 Service Unavailable\r\n\r\n") == PORTAL_UNKNOWN);
@@ -39,5 +41,9 @@ int main(void)
     /* not NUL-terminated: only n bytes read */
     const char cut[] = "HTTP/1.1 200 OK\r\n\r\nsuccess\nXYZ";
     CHECK(portal_verdict(cut, sizeof cut - 4) == PORTAL_OPEN);
+    /* ...the status line's number too, where the n bytes end in it ("511",
+     * with a digit after it in memory: read as 5110, it said nothing) */
+    const char status_cut[] = "HTTP/1.1 5110";
+    CHECK(portal_verdict(status_cut, sizeof status_cut - 2) == PORTAL_SIGNIN);
     return t_result();
 }

@@ -2,6 +2,7 @@
 /* Additional terms under GPLv3 section 7: see LICENSE. */
 /* Genres, Composers, Years and Folders (app/library/library.c), on a small
  * generated library in nested folders. */
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,6 +59,26 @@ static const char *row(library_t *lib, const lib_list_t *l, int i, char *meta)
     return main;
 }
 
+/* One thread's lists: an artist's songs on an album, over and over, on a
+ * connection of its own; how many weren't that album's */
+typedef struct { const char *db, *art; int64_t artist, album; int want, wrong; } list_job_t;
+
+static void *list_job(void *arg)
+{
+    list_job_t *j = arg;
+    library_t *l = library_open(j->db, j->art);
+    for (int i = 0; l && i < 3000; i++) {
+        lib_list_t t;
+        int n = library_list_credit_tracks(l, j->artist, j->album, &t);
+        for (int k = 0; k < t.n; k++) j->wrong += library_track_album(l, t.ids[k]) != j->album;
+        j->wrong += n != j->want;
+        library_list_free(&t);
+    }
+    if (!l) j->wrong = -1;
+    library_close(l);
+    return NULL;
+}
+
 int main(void)
 {
     char dir[200];
@@ -93,6 +114,29 @@ int main(void)
     lib_list_t t;
     CHECK(library_list_composer_tracks(lib, l.ids[1], a.ids[0], &t) == 2);
     CHECK(!strcmp(row(lib, &t, 0, NULL), "Suite 1: Prelude") && !strcmp(row(lib, &t, 1, NULL), "Suite 1: Air"));
+    /* ...and what Now Playing shows of a song beyond its title: its album's artist, genre,
+     * composer and file's size (none of them: empty) */
+    CHECK(library_list(lib, LIB_SONGS, 0, &t) == N);
+    int seen = 0;
+    for (int i = 0; i < t.n; i++) {
+        lib_track_t tk;
+        lib_track_more_t more;
+        CHECK(library_track(lib, t.ids[i], &tk) == 0 && library_track_more(lib, t.ids[i], &more) == 0);
+        struct stat fs;
+        CHECK(stat(tk.path, &fs) == 0 && more.size == (int64_t)fs.st_size);
+        if (!strcmp(tk.title, "Suite 1: Air")) {
+            CHECK(!strcmp(more.album_artist, "Some Ensemble") && !strcmp(more.genre, "Classical") &&
+                  !strcmp(more.composer, "J. S. Bach"));
+            seen++;
+        }
+        if (!strcmp(tk.title, "Loose Song")) {
+            CHECK(!strcmp(more.album_artist, "Nobody") && !more.genre[0] && !more.composer[0]);
+            seen++;
+        }
+    }
+    CHECK(seen == 2);
+    lib_track_more_t none;
+    CHECK(library_track_more(lib, 999999, &none) == -1 && !none.album_artist[0] && none.size == 0);
     library_list_free(&t);
     library_list_free(&a);
     library_list_free(&l);
@@ -246,6 +290,124 @@ int main(void)
         library_list_free(&songs);
         library_close(lb);
         library_close(la);
+    }
+
+    /* An artist's songs on an album, listed on two threads at once (each its
+     * own connection): each its own album's (the album was a variable of the
+     * library's file, set around the call) */
+    {
+        library_t *lt = library_open(db, art);
+        lib_list_t songs;
+        CHECK(lt && library_list(lt, LIB_SONGS, 0, &songs) == N);
+        list_job_t jobs[2] = {{.db = db, .art = art}, {.db = db, .art = art}};
+        for (int i = 0; i < songs.n; i++) {
+            lib_track_t tr;
+            if (library_track(lt, songs.ids[i], &tr)) continue;
+            if (!strcmp(tr.title, "Morning")) jobs[0] = (list_job_t){db, art, tr.artist_id, tr.album_id, 2, 0};
+            if (!strcmp(tr.title, "Evening")) jobs[1] = (list_job_t){db, art, tr.artist_id, tr.album_id, 1, 0};
+        }
+        library_list_free(&songs);
+        library_close(lt);
+        CHECK(jobs[0].album && jobs[1].album && jobs[0].album != jobs[1].album);
+        pthread_t th[2];
+        for (int i = 0; i < 2; i++) CHECK(pthread_create(&th[i], NULL, list_job, &jobs[i]) == 0);
+        for (int i = 0; i < 2; i++) pthread_join(th[i], NULL);
+        CHECKF(jobs[0].wrong == 0 && jobs[1].wrong == 0, "lists of another album: %d and %d", jobs[0].wrong, jobs[1].wrong);
+    }
+
+    /* Songs not grouped yet (album_id, artist_id NULL: new songs a scan hasn't
+     * grouped yet, a card too full for the groups): in shuffle form each album's
+     * songs share a key of their own, apart from other albums' (all were album 0,
+     * and an album shuffle played them as one), and the artist's id it has */
+    {
+        library_t *lg = library_open(db, art);
+        shuf_track_t *all = NULL;
+        int na = library_shuffle_tracks(lg, &all);
+        CHECK(na == N);
+        uint32_t ana = 0, first_light = 0;
+        for (int i = 0; i < na; i++) {
+            lib_track_t tr;
+            if (library_track(lg, all[i].id, &tr) == 0 && !strcmp(tr.title, "Morning")) {
+                ana = all[i].artist;
+                first_light = all[i].album;
+            }
+        }
+        CHECK(ana && first_light);
+        free(all);
+        library_close(lg);
+        sqlite3 *raw2 = NULL;
+        CHECK(sqlite3_open(db, &raw2) == SQLITE_OK &&
+              sqlite3_exec(raw2, "UPDATE tracks SET album_id=NULL, artist_id=NULL WHERE artist='Ana Ruiz' COLLATE NOCASE", NULL, NULL, NULL) == SQLITE_OK);
+        sqlite3_close(raw2);
+        lg = library_open(db, art);
+        na = library_shuffle_tracks(lg, &all);
+        CHECK(na == N);
+        uint32_t al[3] = {0, 0, 0};
+        int64_t ids[N];
+        for (int i = 0; i < na; i++) {
+            lib_track_t tr;
+            ids[i] = all[i].id;
+            if (library_track(lg, all[i].id, &tr)) continue;
+            int k = !strcmp(tr.title, "Morning") ? 0 : !strcmp(tr.title, "Noon") ? 1 : !strcmp(tr.title, "Evening") ? 2 : -1;
+            if (k < 0) {
+                CHECK(all[i].album && all[i].album != first_light);
+                continue;
+            }
+            al[k] = all[i].album;
+            CHECKF(all[i].artist == ana, "a song not grouped yet: artist %u, not its artist's id %u", all[i].artist, ana);
+            CHECK(all[i].track == (k == 1 ? 2 : 1) && all[i].disc == 0);    /* (its place in its album) */
+            if (k == 1) CHECK(i > 0 && all[i - 1].album == al[0]);            /* (an album's songs together) */
+        }
+        CHECKF(al[0] && al[0] == al[1] && al[2] && al[2] != al[0], "albums not grouped yet: %u %u %u", al[0], al[1], al[2]);
+        /* the same asked for by id */
+        shuf_track_t by[N];
+        CHECK(library_shuffle_tracks_for(lg, ids, na, by) == na);
+        for (int i = 0; i < na; i++) CHECK(!memcmp(&by[i], &all[i], sizeof by[i]));
+        /* an album shuffle: First Light's two songs one after the other */
+        shuf_opts_t o;
+        shuf_default_opts(&o, 1764700000);
+        o.mode = SHUF_MODE_ALBUMS;
+        uint32_t out[N];
+        long c = shuf_build(all, (size_t)na, &o, 7, NULL, 0, out);
+        CHECK(c == N);
+        for (long i = 0; i + 1 < c; i++)
+            if (all[out[i]].album == al[0]) { CHECK(all[out[i + 1]].album == al[0]); break; }
+        free(all);
+        library_close(lg);
+    }
+
+    /* A read error part of the way (here a damaged page of the indexes Songs
+     * and Shuffle all read): no list at all, not the part read before it */
+    {
+        sqlite3 *raw3 = NULL;
+        sqlite3_stmt *q3 = NULL;
+        int pages[2] = {0, 0}, page_size = 0;
+        CHECK(sqlite3_open(db, &raw3) == SQLITE_OK &&
+              sqlite3_prepare_v2(raw3, "SELECT (SELECT rootpage FROM sqlite_master WHERE name='tracks_order'),"
+                                       " (SELECT rootpage FROM sqlite_master WHERE name='tracks_shuffle'),"
+                                       " (SELECT page_size FROM pragma_page_size)", -1, &q3, NULL) == SQLITE_OK &&
+              sqlite3_step(q3) == SQLITE_ROW);
+        pages[0] = sqlite3_column_int(q3, 0);
+        pages[1] = sqlite3_column_int(q3, 1);
+        page_size = sqlite3_column_int(q3, 2);
+        sqlite3_finalize(q3);
+        sqlite3_close(raw3);                         /* (the last connection: the log copied in) */
+        CHECK(pages[0] > 1 && pages[1] > 1 && page_size >= 512);
+        FILE *fd = fopen(db, "r+b");
+        CHECK(fd != NULL);
+        for (int i = 0; fd && i < 2; i++) {          /* (a page kind no b-tree page has) */
+            CHECK(fseek(fd, (long)(pages[i] - 1) * page_size, SEEK_SET) == 0 && fputc(0x55, fd) == 0x55);
+        }
+        if (fd) fclose(fd);
+        library_t *lb = library_open(db, art);
+        CHECK(lb != NULL);
+        lib_list_t songs;
+        CHECKF(library_list(lb, LIB_SONGS, 0, &songs) == -1 && songs.n == 0 && !songs.ids,
+               "a list that couldn't be read: %d songs", songs.n);
+        library_list_free(&songs);
+        shuf_track_t *all = (shuf_track_t *)&songs;
+        CHECK(library_shuffle_tracks(lb, &all) == -1 && all == NULL);
+        library_close(lb);
     }
 
     return t_result();

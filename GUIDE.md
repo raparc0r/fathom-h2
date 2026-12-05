@@ -16,7 +16,9 @@ does.
 | Prev / Next | previous or next track | seek |
 | Power | screen off or on | switch off (2 seconds) |
 
-With the screen off, Play, Prev, Next and the volume keys still work.
+With the screen off, Play, Prev, Next and the volume keys still work. To keep presses in a
+pocket or bag from doing anything, turn any of them off in Settings → Display → Keys with
+screen off (Power and headphone buttons always work).
 
 ## Adding music
 
@@ -87,7 +89,13 @@ words, out of focus and shaded so they stay easy to read.
 
 When a song has none, **Play** on that screen looks them up on
 [LRCLIB](https://lrclib.net), a free collection of lyrics that needs no account. This
-needs Wi-Fi, and sends the song's artist, title, album and length. What it finds is saved
+needs Wi-Fi, and sends the song's artist, title, album and length. Lyrics with times are
+taken first: when LRCLIB has only the words for your recording, Fathom looks through its
+other recordings of the song for timed lyrics of the same length (give or take three
+seconds), and keeps the words alone only if there are none. Words alone found this way
+are looked at again: when you open their lyrics with Wi-Fi connected, Fathom asks LRCLIB
+for timed ones (at most once a month a song), and if it now has them they replace the
+words on the screen and on the card. What it finds is saved
 in the card's `fathom/lyrics/` folder, never beside your music, so it's there the next
 time without Wi-Fi. A track of an album ripped as one file with a CUE sheet only has
 lyrics found this way: the file's tags and its `.lrc` are the whole album's.
@@ -111,10 +119,12 @@ year's) or only **Inside artists** (an artist's albums, with Albums itself stayi
 list). The wheel goes from one album to the
 next and a quick turn from one letter to the next (the alphabet runs along the bottom,
 the album's letter lit); Play opens the album and Menu is its menu, as in the list. **Home screen items** lists everything
-Home can show: Play shows or hides an item, and Menu → Move, then the wheel, puts it
-somewhere else (Settings always stays). Your own themes go in the card's `fathom/themes/` folder
+Home can show: Play shows or hides an item, and Menu picks it up to move: it says
+**Moving**, with arrows up and down in place of its icon, the other items are dimmed, and the wheel takes it up or down
+the list; Menu again (or Play, or Back) puts it down (Settings always stays). Menu on an item on Home itself hides it (**Hide
+from Home**), and its last entry, **Edit home screen**, opens this page. Your own themes go in the card's `fathom/themes/` folder
 ([THEMES.md](THEMES.md) explains every option); restart the H2 to see a new one.
-To make your own theme on the H2: Settings → Interface → Theme → **New theme**, or
+To make your own theme on the H2: Settings → Interface → Theme → **New basic theme**, or
 **Menu** on a theme to change it (a built-in one opens as a copy). Choose dark or light and
 an accent colour, then, if you like, each colour (Play, then turn the wheel through 134
 named colours: greys, and each accent from pale to night), the shapes, the font and the

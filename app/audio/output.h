@@ -62,6 +62,13 @@ typedef struct {
      * next write. FREE and BACK only from the thread that writes, with no
      * write under way. NULL: none (Bluetooth, SDL...). */
     int  (*idle)(void *ctx, int what);
+    /* Optional: 1 when a pause should fade to silence first (the H2's DAC:
+     * its I2S repeats the last sample while paused, a level the DAC's own
+     * volume moves, with a click at each step). The engine then fades what's
+     * playing out (flush_soft, so it must have that too), pauses once that
+     * has played, and resumes from what was heard. NULL or 0: paused at once
+     * (Bluetooth: its pause ends the stream). */
+    int  (*pause_fades)(void *ctx);
 } audio_output_t;
 
 enum { OUT_IDLE_ASK, OUT_IDLE_FREE, OUT_IDLE_BACK };
@@ -72,6 +79,8 @@ int  out_sdl_create(audio_output_t *out);
 int  out_alsa_create(audio_output_t *out, const char *device);
 /* For engine_switch_output(): arg is the new device path (output closed). */
 void out_alsa_set_device(void *ctx, void *device);
+/* Closed, and everything it holds given back (ctx is gone): an output made for a while (USB DAC mode). */
+void out_alsa_destroy(void *ctx);
 /* For an output that never fades (flush_soft unused: USB DAC mode's relay):
  * 0, no copy of what's queued is kept for it (350-450 KB on the H2's DAC). */
 void out_alsa_set_history(void *ctx, int on);
