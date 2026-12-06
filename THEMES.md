@@ -1,22 +1,45 @@
 # Making a Fathom theme
 
-A theme changes how Fathom looks: colours, the selection shape, corners, motion, icons and,
-if you like, its own font. A theme in a folder can also lay out Now Playing and the header
-itself and say how its lists and Home look, with its own pictures ([Layouts](#layouts), below).
-It can't change how the keys work, so every theme stays familiar. Themes are plain text and
-pictures: no code runs.
+Until now, themes could mostly change colors. With its new theme engine, Fathom can now change the
+whole interface, not just its colors. Fathom now includes four additional themes that use the new
+theme engine.
 
-Want an AI assistant to write one for you? Give it the theme kit,
-`fathom-theme-kit-VERSION.zip`, a download in each
-[release](https://github.com/raparc0r/fathom-h2/releases/latest): it holds the brief for the
-assistant (`AGENTS_fathom_themes.md`), the checker (`fathom_theme_check.py`) and Fathom's
-fonts.
+The real power of the theme engine is in designing your own themes: give the theme kit
+(`fathom-theme-kit-VERSION.zip`, included in each
+[release](https://github.com/raparc0r/fathom-h2/releases) page) to any AI agent and create your
+theme together. Be as specific or general as you want. Give it a palette, an image for
+inspiration, describe the feel you want... your imagination is the only limit. You can create
+themes with any level of customization and complexity: from a text-only theme with minimal
+information, to a theme like the provided Side B, which has buttons that depress as you press
+play/pause/prev/next and a tape animation where the spools turn and the tape switches from one
+spool to the other as a song plays. Or anything in between!
 
-You don't need a computer for most themes: on the H2, Settings → Interface → Theme →
-**New basic theme** (or **Menu** on a theme without layouts) opens the theme editor. Pick dark or light and an
-accent, pick any colour from 134 named ones, and choose the shapes, the font and the text
-size; a preview shows it as you go, and it warns when text gets too faint
-to read. **Save** writes it here as `Name.theme`, which you can then edit as below.
+## How to make a theme
+
+### With an AI agent (Claude or any other)
+
+Download the theme kit (`fathom-theme-kit-VERSION.zip`) from the
+[release page](https://github.com/raparc0r/fathom-h2/releases/tag/v0.26.0) and give the whole zip
+to the agent. It has an md file that describes the theme format and a python script that checks
+the theme and draws a picture of it. Tell it what you'd like ("a clean flat dark theme with pastel
+colors", "a terminal-like theme"), give it a picture of a design you drew, an image for
+inspiration or describe a theme in great detail. How you do it is up to you! The agent will tell
+you what can be changed, ask a few questions, and show you a picture before writing anything. You
+can keep working with the agent until it looks exactly like you want it to. If your agent can't
+run python, you can run the checker yourself:
+
+```
+python3 fathom_theme_check.py --mockup pictures "My Theme"
+```
+
+and open the svg it writes in a browser.
+
+### With a text editor
+
+This document explains every setting. The easiest way to start is the
+[complete example theme](#where-themes-go) in THEMES.md: save it as
+`fathom/themes/My Theme.theme`, give it a name of its own, and make it yours. The checker from the
+theme kit works for this too.
 
 ## Where themes go
 

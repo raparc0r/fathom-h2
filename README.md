@@ -6,7 +6,7 @@ Latest version: [0.26.0](https://github.com/raparc0r/fathom-h2/releases/tag/v0.2
 
 [Features](#features) · [Themes](#themes) · [Compatibility](#compatibility) · [Installing](#installing) · [Navigation](#navigation) · [Licence](#licence) · [How it was made](#how-it-was-made)
 
-**New in 0.26.0: the theme engine.** Themes can now change the whole interface, not just its
+**New in 0.26.0: the [theme engine](THEMES.md).** Themes can now change the whole interface, not just its
 colors. Fathom now includes four additional [themes](#themes) that use the new theme engine.
 The real power of the theme engine is in designing your own themes: give the theme kit
 (`fathom-theme-kit-VERSION.zip`, included in each release page) to any AI agent and create
