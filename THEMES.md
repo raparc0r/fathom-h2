@@ -7,8 +7,8 @@ It can't change how the keys work, so every theme stays familiar. Themes are pla
 pictures: no code runs.
 
 Want an AI assistant to write one for you? Give it the theme kit,
-`fathom-theme-kit-VERSION.zip`, a download beside each
-[release](https://github.com/raparc0r/fathom-h2/releases/latest)'s: it holds the brief for the
+`fathom-theme-kit-VERSION.zip`, a download in each
+[release](https://github.com/raparc0r/fathom-h2/releases/latest): it holds the brief for the
 assistant (`AGENTS_fathom_themes.md`), the checker (`fathom_theme_check.py`) and Fathom's
 fonts.
 
