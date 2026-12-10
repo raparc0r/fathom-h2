@@ -8,7 +8,8 @@
 # The build tree lives in the Docker cache volume (case-sensitive ext4, fast);
 # the files for the SD card are copied to build/images/ in the repo.
 set -eu
-out=/cache/br-h2
+out=${FATHOM_BR_OUT:-/cache/br-h2}
+defconfig=${FATHOM_DEFCONFIG:-fathom_h2_defconfig}
 # Two builds of one commit make the same kernel image (uImage): the times the
 # build would write into it are the last commit's (SOURCE_DATE_EPOCH, what
 # reproducible builds go by; docker/run.sh passes it, else git here). mkimage
@@ -27,7 +28,7 @@ else
     unset SOURCE_DATE_EPOCH
     echo "build.sh: no commit date (git can't read /work): the kernel image carries this build's time" >&2
 fi
-make -C /work/buildroot/buildroot BR2_EXTERNAL=/work/buildroot/external O="$out" fathom_h2_defconfig >/dev/null
+make -C /work/buildroot/buildroot BR2_EXTERNAL=/work/buildroot/external O="$out" "$defconfig" >/dev/null
 make -C "$out" "$@"
 mkdir -p /work/build/images
 rm -rf /work/build/images/sd                      # no leftovers from earlier builds
