@@ -14,7 +14,8 @@
 #                compressed bootloader at 26 KiB (both from bootloader.erosq)
 #   update.txt   the updater's list: only "bootloader", with its MD5
 #   version.txt  the model the updater checks: erosq_2024, hardware revision 4
-#                (older revisions have other names, so they refuse it)
+#                (older revisions have other names, so they refuse it). For hw2
+#                (stock V1.4-V1.6) it is "erosq"; set UPT_MODEL to override.
 # Nothing from the stock firmware is in it. One difference from Rockbox's: the
 # version date is the release commit's (the time it's made, run by itself),
 # not a fixed 2024 one, in case an updater refuses a version older than what
@@ -28,6 +29,7 @@ set -eu
 [ $# -eq 2 ] || { echo "usage: $0 bootloader.erosq OUT.upt" >&2; exit 2; }
 blfile=$1
 out=$2
+model=${UPT_MODEL:-erosq_2024}
 fail() { echo "make-upt: $1" >&2; exit 1; }
 [ -f "$blfile" ] || fail "no $blfile"
 
@@ -66,7 +68,7 @@ epoch=${SOURCE_DATE_EPOCH:-$(date +%s)}
 ver=$(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%S 2>/dev/null || date -u -r "$epoch" +%Y-%m-%dT%H:%M:%S)
 cat > "$work/iso/version.txt" <<EOF
 version={
-        name=erosq_2024
+        name=$model
         ver=$ver+00:00
 }
 EOF

@@ -4,9 +4,10 @@
 # Build the H2 bootloader inside the Docker build image:
 #   docker/run.sh bootloader/build.sh
 #
-# Builds Rockbox's X1000 bootloader for the Eros Q hw4 ("erosqnative_v4") with
-# Fathom's fixes from bootloader/patches/ applied to a copy of the pinned
-# submodule (the submodule itself stays untouched).
+# Builds Rockbox's X1000 bootloader for the Eros Q hardware revision named by
+# H2_BOOTLOADER_TARGET (default erosqnative_v4; hw2 = "erosqnative", which
+# also covers hw1 and hw2) with Fathom's fixes from bootloader/patches/ applied
+# to a copy of the pinned submodule (the submodule itself stays untouched).
 #
 # Output: build/bootloader/bootloader.erosq (load it with jztool)
 set -eu
@@ -15,7 +16,7 @@ repo=/work
 pristine=$repo/bootloader/rockbox
 src=/cache/rockbox-src
 out=$repo/build/bootloader
-target=erosqnative_v4
+target=${H2_BOOTLOADER_TARGET:-erosqnative_v4}
 
 # Patched copy of the submodule
 rsync -a --delete --exclude .git "$pristine/" "$src/"
