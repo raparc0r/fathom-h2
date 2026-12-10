@@ -23,7 +23,7 @@ static struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     int want, pending;
-    char password[32];
+    char password[65];          /* (up to 64 bytes: one hand-written in settings.ini, not cut) */
     int state;                  /* UI_SSH_* */
     unsigned seq;
 } S = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
@@ -64,7 +64,7 @@ static void *worker(void *arg)
             else look = mono_cond_wait_ms(&S.cv, &S.mu, SH_LOOK_MS) != 0;
         }
         int asked = S.pending, want = S.want;
-        char pass[32];
+        char pass[65];
         snprintf(pass, sizeof pass, "%s", S.password);
         S.pending = 0;
         pthread_mutex_unlock(&S.mu);

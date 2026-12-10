@@ -1,0 +1,28 @@
+From: Fathom
+Subject: [PATCH] tiny_ttf: a glyph's last point starting a contour off the
+ curve isn't read past
+
+stb_truetype starts a contour whose first point is off the curve from the
+point after it. When that point is the glyph's last (a contour of one
+point, off the curve: ZapfDingbats has one), the point after it is one
+past the vertex array stb allocated, so it read a few bytes of the heap
+past its block. It now starts such a contour at the point itself.
+
+Found by fathom's font fuzzer (tools/fuzz, the "font" target) under ASan.
+
+--- a/src/libs/tiny_ttf/stb_truetype_htcw.h
++++ b/src/libs/tiny_ttf/stb_truetype_htcw.h
+@@ -1985,7 +1985,12 @@
+                     // where we can start, and we need to save some state for when we wraparound.
+                     scx = x;
+                     scy = y;
+-                    if(!(vertices[off + i + 1].type & 1)) {
++                    if(i + 1 >= n) {
++                        // a contour of one point, the glyph's last: no point after it to read
++                        sx = x;
++                        sy = y;
++                    }
++                    else if(!(vertices[off + i + 1].type & 1)) {
+                         // next point is also a curve point, so interpolate an on-point curve
+                         sx = (x + (stbtt_int32)vertices[off + i + 1].x) >> 1;
+                         sy = (y + (stbtt_int32)vertices[off + i + 1].y) >> 1;

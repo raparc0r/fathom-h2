@@ -96,35 +96,51 @@ static uint32_t isqrt32(uint32_t v)
     return r;
 }
 
-/* How well the piece at offset k continues the last one's end: correlation for its energy */
-static int32_t match(const tempo_t *t, long k)
+/* How well the piece at offset k continues the last one's end: correlation for
+ * its energy (norm: the energy of the k's every-DECIM-th frames, as match_norm
+ * gives it) */
+static int32_t match_with(const tempo_t *t, long k, int32_t norm)
+{
+    const int16_t *c = t->cand + k, *m = t->mid_mono;
+    /* 32 bits are enough: the rate is capped (tempo_new) so that ov / DECIM is at
+     * most 204 terms, each at most 2048 * 2048 = 2^22: |sum| < 8.6e8 < 2^31. On
+     * the X1000 a 64-bit sum went through HI/LO twice a term (the same result) */
+    int32_t corr = 0;
+    for (long i = 0, n = t->ov / DECIM; i < n; i++) corr += c[i * DECIM] * m[i];
+    uint32_t r = isqrt32((uint32_t)norm);
+    return (int32_t)((int64_t)corr * 256 / ((int64_t)r + 1));
+}
+
+static int32_t match_norm(const tempo_t *t, long k)
 {
     const int16_t *c = t->cand + k;
-    int64_t corr = 0, norm = 0;           /* 64 bits: at 352.8 kHz and up the sums pass 2^31 */
-    for (long i = 0, n = t->ov / DECIM; i < n; i++) {
-        int32_t v = c[i * DECIM];
-        corr += v * t->mid_mono[i];
-        norm += v * v;
-    }
-    uint32_t r = isqrt32(norm > UINT32_MAX ? UINT32_MAX : (uint32_t)norm);
-    return (int32_t)(corr * 256 / ((int64_t)r + 1));
+    int32_t norm = 0;
+    for (long i = 0, n = t->ov / DECIM; i < n; i++) norm += c[i * DECIM] * c[i * DECIM];
+    return norm;
 }
 
 /* Where (0..seek-1) the piece starting at p best continues the last one's end:
- * every 4th offset first, then those around the best */
+ * every 4th offset first, then those around the best. (DECIM is 4: each coarse
+ * offset's frames are the last one's but its first, and one more at the end, so
+ * its energy is the last one's with those two taken out and put in: exact) */
+_Static_assert(DECIM == 4, "the coarse search steps by DECIM frames for its running energy");
 static long best_offset(tempo_t *t, const int32_t *p)
 {
     for (long i = 0; i < t->seek + t->ov; i++) t->cand[i] = mono(p + i * t->ch, t->ch);
-    long best = 0;
-    int32_t bs = INT32_MIN;
+    long best = 0, n = t->ov / DECIM;
+    int32_t bs = INT32_MIN, norm = match_norm(t, 0);
     for (long k = 0; k < t->seek; k += 4) {
-        int32_t sc = match(t, k);
+        if (k) {
+            int32_t out = t->cand[k - 4], in = t->cand[k - 4 + n * DECIM];
+            norm += in * in - out * out;
+        }
+        int32_t sc = match_with(t, k, norm);
         if (sc > bs) { bs = sc; best = k; }
     }
     long lo = best - 3 < 0 ? 0 : best - 3, hi = best + 3 >= t->seek ? t->seek - 1 : best + 3, b2 = best;
     for (long k = lo; k <= hi; k++) {
         if (k == best) continue;
-        int32_t sc = match(t, k);
+        int32_t sc = match_with(t, k, match_norm(t, k));
         if (sc > bs) { bs = sc; b2 = k; }
     }
     return b2;

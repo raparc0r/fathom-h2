@@ -20,11 +20,64 @@
  * tiny_ttf itself logs an error for every missing glyph; checking coverage
  * first means it is only asked for glyphs it has.
  */
+/* What tiny_ttf said of a character followed by another: kept, each pair in its
+ * place by a hash (a new pair in that place takes it). tiny_ttf's own answer
+ * costs two looks in its glyph cache, a walk of the font's GPOS table for the
+ * kerning and float maths (soft-float on the H2), for every letter of every
+ * text measured or drawn: with kerning off a fast spin on Albums went from 26
+ * to 30 fps on the H2. 512 places, ~20 KB, made the first time a font is asked;
+ * 64 (2.5 KB) for an icon font or one behind another (a glyph cache under
+ * PAIRS_SMALL_CACHE: they're asked few characters). Given back at every
+ * change of theme (ui_font_pairs_trim): the font sets are kept for the
+ * session, and with them the tables of every theme tried. */
+#define PAIRS_BITS 9
+#define PAIRS_BITS_SMALL 6
+#define PAIRS_SMALL_CACHE 64
 typedef struct {
+    uint32_t cp, next;         /* (cp 0: an empty place; tiny_ttf isn't asked below 0x20) */
+    lv_font_glyph_dsc_t dsc;
+} pair_t;
+
+typedef struct wrap {
     lv_font_t font;            /* must be first: LVGL sees this */
     lv_font_t *inner;          /* the tiny_ttf font (owns the glyph caches) */
     font_cov_t *cov;
+    pair_t *pairs;             /* (NULL until asked: or if there was no memory for it) */
+    int pairs_tried, pairs_bits;
+    struct wrap *prev, *next;  /* every font made (ui_font_pairs_trim) */
 } wrap_t;
+
+static wrap_t *g_wraps;
+
+static unsigned g_pair_hits, g_pair_asks;   /* (ui_font_pair_stats) */
+
+void ui_font_pair_stats(unsigned *hits, unsigned *asks)
+{
+    *hits = g_pair_hits;
+    *asks = g_pair_asks;
+}
+
+/* tiny_ttf's answer for cp followed by next, from the pairs kept if it's there */
+static bool inner_dsc(wrap_t *w, lv_font_glyph_dsc_t *out, uint32_t cp, uint32_t next)
+{
+    if (!w->pairs && !w->pairs_tried) {
+        w->pairs_tried = 1;
+        w->pairs = calloc((size_t)1 << w->pairs_bits, sizeof *w->pairs);
+    }
+    g_pair_asks++;
+    if (!w->pairs || cp < 0x20) return w->inner->get_glyph_dsc(&w->font, out, cp, next);
+    pair_t *p = &w->pairs[((cp * 0x9E3779B1u) ^ (next * 0x85EBCA77u)) >> (32 - w->pairs_bits)];
+    if (p->cp == cp && p->next == next) {
+        g_pair_hits++;
+        *out = p->dsc;
+        return true;
+    }
+    if (!w->inner->get_glyph_dsc(&w->font, out, cp, next)) return false;
+    p->cp = cp;
+    p->next = next;
+    p->dsc = *out;
+    return true;
+}
 
 /* Glyph id of the placeholder box ("tofu"); tiny_ttf glyph ids are 16-bit. */
 #define TOFU_GID 0x7FFFFFFFu
@@ -49,12 +102,12 @@ static uint32_t substitute(const wrap_t *w, uint32_t cp)
 
 static bool wrap_glyph_dsc(const lv_font_t *font, lv_font_glyph_dsc_t *out, uint32_t cp, uint32_t next)
 {
-    const wrap_t *w = (const wrap_t *)font;
+    wrap_t *w = (wrap_t *)(void *)(uintptr_t)font;   /* (the font is the wrapper's first member: its pairs change) */
     if (next && !font_cov_has(w->cov, next)) next = 0;   /* no kerning against a missing glyph */
 
     if (cp < 0x20 || cp == 0x200B || cp == 0x200C || cp == 0x200D || cp == 0xFEFF ||
         font_cov_has(w->cov, cp))
-        return w->inner->get_glyph_dsc(font, out, cp, next);
+        return inner_dsc(w, out, cp, next);
 
     uint32_t sub = substitute(w, cp);
     if (sub == 0xFFFFFFFFu) {                     /* soft hyphen and the like: draw nothing */
@@ -122,7 +175,28 @@ lv_font_t *ui_font_ttf(const void *ttf, size_t len, int px, const lv_font_t *fal
     w->font.fallback = fallback;
     w->inner = inner;
     w->cov = cov;
+    w->pairs_bits = cache < PAIRS_SMALL_CACHE ? PAIRS_BITS_SMALL : PAIRS_BITS;
+    w->next = g_wraps;
+    if (g_wraps) g_wraps->prev = w;
+    g_wraps = w;
     return &w->font;
+}
+
+size_t ui_font_pairs_bytes(void)
+{
+    size_t b = 0;
+    for (const wrap_t *w = g_wraps; w; w = w->next)
+        if (w->pairs) b += ((size_t)1 << w->pairs_bits) * sizeof *w->pairs;
+    return b;
+}
+
+void ui_font_pairs_trim(void)
+{
+    for (wrap_t *w = g_wraps; w; w = w->next) {
+        free(w->pairs);
+        w->pairs = NULL;
+        w->pairs_tried = 0;
+    }
 }
 
 void ui_font_ttf_free(const lv_font_t *font)
@@ -131,6 +205,9 @@ void ui_font_ttf_free(const lv_font_t *font)
     wrap_t *w = (wrap_t *)(void *)(uintptr_t)font;   /* (the font is the wrapper's first member) */
     lv_tiny_ttf_destroy(w->inner);
     font_cov_free(w->cov);
+    free(w->pairs);
+    if (w->prev) w->prev->next = w->next; else g_wraps = w->next;
+    if (w->next) w->next->prev = w->prev;
     free(w);
 }
 

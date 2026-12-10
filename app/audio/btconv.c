@@ -106,29 +106,51 @@ static int lowpass(int32_t *h, int max, double fs, double pass, double stop, dou
 
 /* The two inner loops. On MIPS32 the running sum stays in HI/LO (madd) for the
  * whole loop: compiled C moves it out after every madd, and each move waits for
- * the multiply to finish. */
+ * the multiply to finish. Four taps a turn, each load's offset in the
+ * instruction (one pointer and count update per four, and the loads of the next
+ * pair while the multiply works on the last), then the rest one by one. */
 /* sum of s[t] * h[t], t < n */
 static inline int64_t dot(const int32_t *s, const int32_t *h, int n)
 {
 #if defined(__mips__) && !defined(__mips64)
     uint32_t lo, hi;
-    int32_t a, b;
+    int32_t a, b, c, d, n4 = n & ~3, r = n & 3;
     __asm__ volatile(
         ".set push\n\t.set reorder\n\t"
         "mtlo $zero\n\tmthi $zero\n\t"
-        "blez %[n], 2f\n"
+        "blez %[n4], 3f\n"
         "1:\n\t"
+        "lw %[a], 0(%[s])\n\t"
+        "lw %[b], 0(%[h])\n\t"
+        "lw %[c], 4(%[s])\n\t"
+        "lw %[d], 4(%[h])\n\t"
+        "madd %[a], %[b]\n\t"
+        "lw %[a], 8(%[s])\n\t"
+        "lw %[b], 8(%[h])\n\t"
+        "madd %[c], %[d]\n\t"
+        "lw %[c], 12(%[s])\n\t"
+        "lw %[d], 12(%[h])\n\t"
+        "madd %[a], %[b]\n\t"
+        "addiu %[s], %[s], 16\n\t"
+        "addiu %[h], %[h], 16\n\t"
+        "addiu %[n4], %[n4], -4\n\t"
+        "madd %[c], %[d]\n\t"
+        "bgtz %[n4], 1b\n"
+        "3:\n\t"
+        "blez %[r], 2f\n"
+        "4:\n\t"
         "lw %[a], 0(%[s])\n\t"
         "lw %[b], 0(%[h])\n\t"
         "addiu %[s], %[s], 4\n\t"
         "addiu %[h], %[h], 4\n\t"
-        "addiu %[n], %[n], -1\n\t"
+        "addiu %[r], %[r], -1\n\t"
         "madd %[a], %[b]\n\t"
-        "bgtz %[n], 1b\n"
+        "bgtz %[r], 4b\n"
         "2:\n\t"
         "mflo %[lo]\n\tmfhi %[hi]\n\t"
         ".set pop"
-        : [lo] "=r"(lo), [hi] "=r"(hi), [a] "=&r"(a), [b] "=&r"(b), [s] "+r"(s), [h] "+r"(h), [n] "+r"(n)
+        : [lo] "=r"(lo), [hi] "=r"(hi), [a] "=&r"(a), [b] "=&r"(b), [c] "=&r"(c), [d] "=&r"(d),
+          [s] "+r"(s), [h] "+r"(h), [n4] "+r"(n4), [r] "+r"(r)
         :
         : "hi", "lo", "memory");
     return (int64_t)(((uint64_t)hi << 32) | lo);
@@ -145,12 +167,40 @@ static inline int64_t dot_sym(const int32_t *lo_p, const int32_t *hi_p, const in
 {
 #if defined(__mips__) && !defined(__mips64)
     uint32_t lo, hi;
-    int32_t a, b, c;
+    int32_t a, b, c, d, e, f, n4 = n & ~3, r = n & 3;
     __asm__ volatile(
         ".set push\n\t.set reorder\n\t"
         "mtlo $zero\n\tmthi $zero\n\t"
-        "blez %[n], 2f\n"
+        "blez %[n4], 3f\n"
         "1:\n\t"
+        "lw %[a], 0(%[l])\n\t"
+        "lw %[b], 0(%[u])\n\t"
+        "lw %[c], 0(%[k])\n\t"
+        "lw %[d], -8(%[l])\n\t"
+        "lw %[e], 8(%[u])\n\t"
+        "lw %[f], 4(%[k])\n\t"
+        "addu %[a], %[a], %[b]\n\t"
+        "madd %[a], %[c]\n\t"
+        "addu %[d], %[d], %[e]\n\t"
+        "lw %[a], -16(%[l])\n\t"
+        "lw %[b], 16(%[u])\n\t"
+        "lw %[c], 8(%[k])\n\t"
+        "madd %[d], %[f]\n\t"
+        "lw %[d], -24(%[l])\n\t"
+        "lw %[e], 24(%[u])\n\t"
+        "lw %[f], 12(%[k])\n\t"
+        "addu %[a], %[a], %[b]\n\t"
+        "madd %[a], %[c]\n\t"
+        "addu %[d], %[d], %[e]\n\t"
+        "addiu %[l], %[l], -32\n\t"
+        "addiu %[u], %[u], 32\n\t"
+        "addiu %[k], %[k], 16\n\t"
+        "addiu %[n4], %[n4], -4\n\t"
+        "madd %[d], %[f]\n\t"
+        "bgtz %[n4], 1b\n"
+        "3:\n\t"
+        "blez %[r], 2f\n"
+        "4:\n\t"
         "lw %[a], 0(%[l])\n\t"
         "lw %[b], 0(%[u])\n\t"
         "lw %[c], 0(%[k])\n\t"
@@ -158,14 +208,14 @@ static inline int64_t dot_sym(const int32_t *lo_p, const int32_t *hi_p, const in
         "addiu %[l], %[l], -8\n\t"
         "addiu %[u], %[u], 8\n\t"
         "addiu %[k], %[k], 4\n\t"
-        "addiu %[n], %[n], -1\n\t"
+        "addiu %[r], %[r], -1\n\t"
         "madd %[a], %[c]\n\t"
-        "bgtz %[n], 1b\n"
+        "bgtz %[r], 4b\n"
         "2:\n\t"
         "mflo %[lo]\n\tmfhi %[hi]\n\t"
         ".set pop"
-        : [lo] "=r"(lo), [hi] "=r"(hi), [a] "=&r"(a), [b] "=&r"(b), [c] "=&r"(c),
-          [l] "+r"(lo_p), [u] "+r"(hi_p), [k] "+r"(k), [n] "+r"(n)
+        : [lo] "=r"(lo), [hi] "=r"(hi), [a] "=&r"(a), [b] "=&r"(b), [c] "=&r"(c), [d] "=&r"(d),
+          [e] "=&r"(e), [f] "=&r"(f), [l] "+r"(lo_p), [u] "+r"(hi_p), [k] "+r"(k), [n4] "+r"(n4), [r] "+r"(r)
         :
         : "hi", "lo", "memory");
     return (int64_t)(((uint64_t)hi << 32) | lo);
@@ -251,18 +301,22 @@ static const int32_t *rational_table(unsigned fam, unsigned link, int *L, int *M
     return poly;
 }
 
-static void hb_design(struct halfband *b, double fs, double pass)
+/* 0, or -1: the design's working memory wasn't there (no filter: its history
+ * would be written past, n being 0) */
+static int hb_design(struct halfband *b, double fs, double pass)
 {
     int32_t h[HB_TAPS];
     int n = taps_for(fs, pass, fs / 2 - pass);
     while ((n - 3) % 4) n += 2;                    /* 4m + 3: the outermost taps aren't zero */
     if (n > HB_TAPS) n = HB_TAPS - (HB_TAPS - 3) % 4;
     n = lowpass(h, HB_TAPS, fs, pass, fs / 2 - pass, 1.0, n);
+    if (n < 3) return -1;
     b->n = n;
     b->c = (n - 1) / 2;
     b->mid = h[b->c];
     b->nk = 0;
     for (int j = 1; j <= b->c; j += 2) b->k[b->nk++] = h[b->c + j];
+    return 0;
 }
 
 /* One input frame (Q31) into a halving stage; 1 and the output in y when one falls due. */
@@ -300,8 +354,11 @@ btconv_t *btconv_create(unsigned in_rate, int channels, unsigned link_rate)
      * stops at fam - 20 kHz, where aliases would land below 20 kHz; a first
      * one (from 4 x fam) stops at 2 fam - 20 kHz, beyond what the last removes.
      * (20 kHz, or what fam can carry: pass_for.) */
-    if (c->factor == 4) hb_design(&c->hb[c->n_hb++], 4.0 * fam, pass_for(fam));
-    if (c->factor >= 2) hb_design(&c->hb[c->n_hb++], 2.0 * fam, pass_for(fam));
+    if ((c->factor == 4 && hb_design(&c->hb[c->n_hb++], 4.0 * fam, pass_for(fam))) ||
+        (c->factor >= 2 && hb_design(&c->hb[c->n_hb++], 2.0 * fam, pass_for(fam)))) {
+        btconv_destroy(c);
+        return NULL;
+    }
     /* 2 */
     if (fam != link_rate) {
         c->poly = rational_table(fam, link_rate, &c->L, &c->M, &c->K);
@@ -400,6 +457,8 @@ long btconv_run(btconv_t *c, const int32_t *in, long n, int16_t *out)
     if (c->eq) eq_run(c->eq, f, w);
     /* (TPDF dither and rounding; a sample already 16 bits, as a 16-bit track
      * at the link's rate with nothing changed, goes as it is) */
-    for (long i = 0; i < 2 * w; i++) out[i] = pcm_to16_dither(f[i], &c->rng);
+    uint32_t rng = c->rng;                                 /* (in a register, not stored a sample) */
+    for (long i = 0; i < 2 * w; i++) out[i] = pcm_to16_dither(f[i], &rng);
+    c->rng = rng;
     return w;
 }

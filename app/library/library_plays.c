@@ -135,7 +135,7 @@ static library_t *plays_open(const char *db_path)
     c->plays_conn = 1;
     snprintf(c->db_path, sizeof c->db_path, "%s", db_path);
     if (sqlite3_open_v2(db_path, &c->db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK ||
-        sqlite3_busy_timeout(c->db, 10000) != SQLITE_OK ||
+        (LIB_SIDE_LOOKASIDE(c->db), sqlite3_busy_timeout(c->db, 10000) != SQLITE_OK) ||
         sqlite3_exec(c->db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; " LIB_WAL_LIMIT_PRAGMA " PRAGMA cache_size=-64;", NULL, NULL, NULL) != SQLITE_OK) {
         fprintf(stderr, "library: the plays' connection to %s: %s\n", db_path, c->db ? sqlite3_errmsg(c->db) : "no memory");
         library_close(c);

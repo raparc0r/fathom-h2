@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Additional terms under GPLv3 section 7: see LICENSE. */
 #include "engine.h"
+#include "core/thread.h"
 #include "gain.h"
 #include "tempo.h"
 #include "crossfeed.h"
@@ -102,6 +103,8 @@ struct engine {
                                 * "starting" (the status, a pause); a stop clears it (the open is dropped) */
     uint32_t open_start_ms;    /* ...and where it starts from, for the status meanwhile */
     int seeking;               /* a seek under way: where to (seek_to), for the status meanwhile */
+    int start_missed;          /* the track's start part-way in failed (eng_status_t) */
+    int end_lost;              /* the stream stopped because its connection was lost (eng_status_t) */
     int draining;              /* the output plays out its queue (the end of the last track) */
     int pause_fade;            /* paused on an output that fades: the engine's thread fades it, then pauses it */
     uint32_t seek_to;
@@ -629,6 +632,8 @@ static void *run(void *arg)
         if (e->cmd_play.valid) {
             pending_t p = e->cmd_play;
             e->cmd_play.valid = 0;
+            e->start_missed = 0;               /* (the last track's: not this one's, while it connects or opens) */
+            e->end_lost = 0;
             LAT("engine: play %s", p.path);
             decoder_t *nd = NULL;
             audio_format_t nf;
@@ -644,7 +649,7 @@ static void *run(void *arg)
                     e->dec_net = 0;
                 }
                 e->state = ENG_STOPPED;
-                e->net_abort = 0;
+                flag_set(&e->net_abort, 0);
                 e->connecting = 1;
                 e->meta[0] = e->meta_url[0] = '\0';
                 e->meta_seq++;
@@ -657,7 +662,7 @@ static void *run(void *arg)
                 audio_thread_priority(1);
                 pthread_mutex_lock(&e->mu);
                 e->connecting = 0;
-                if (e->cmd_play.valid || e->net_abort || e->quit) {   /* replaced or stopped meanwhile */
+                if (e->cmd_play.valid || flag_get(&e->net_abort) || e->quit) {   /* replaced or stopped meanwhile */
                     if (nd) decoder_close(nd);
                     if (!e->cmd_play.valid) e->start_paused = 0;      /* (else it is the new command's) */
                     continue;
@@ -696,12 +701,16 @@ static void *run(void *arg)
                 e->start_paused = 0;
                 /* From where it was left, before a sample is written (this thread
                  * writes nothing until it's done). A pause or a stop meanwhile
-                 * acts on the state just set, as for any track. */
-                if (p.start_ms && !e->dec_net && e->fmt.rate) {
+                 * acts on the state just set, as for any track. A streamed
+                 * episode too: FFmpeg asks its server for the file from there
+                 * (a server that can't: from its start, which the status shows) */
+                e->start_missed = 0;
+                if (p.start_ms && e->fmt.rate) {
                     decoder_t *dec = e->dec;
                     uint64_t frame = (uint64_t)p.start_ms * e->fmt.rate / 1000;
                     int rc = seek_unlocked(e, frame, p.start_ms);
                     if (dec != e->dec || e->cmd_play.valid || e->quit) continue;   /* (replaced meanwhile) */
+                    e->start_missed = rc != 0;
                     if (e->cmd_seek) rc = -1;                 /* (a seek asked meanwhile: that one next) */
                     if (rc == 0) e->pos_frames = frame;
                     e->tempo_dirty = 1;
@@ -1017,6 +1026,7 @@ static void *run(void *arg)
             } else {
                 e->state = ENG_STOPPED;
                 e->ended = 1;
+                e->end_lost = e->dec_net && decoder_net_lost(dec);
                 e->stop_seq++;
             }
         }
@@ -1057,7 +1067,7 @@ void engine_free(engine_t *e)
     if (!e) return;
     pthread_mutex_lock(&e->mu);
     e->quit = 1;
-    e->net_abort = 1;
+    flag_set(&e->net_abort, 1);
     pthread_cond_signal(&e->cv);
     pthread_mutex_unlock(&e->mu);
     /* The thread may be blocked in out.write() waiting for paused audio to
@@ -1111,7 +1121,7 @@ void engine_play_at(engine_t *e, const char *path, int64_t id, float gain, uint3
     e->n_next = 0;
     e->bad.valid = 0;
     e->cmd_seek = 0;   /* (a seek still pending was for the old track; a resume seeks after this) */
-    if (e->connecting || e->dec_net) e->net_abort = 1;   /* stop waiting on the network */
+    if (e->connecting || e->dec_net) flag_set(&e->net_abort, 1);   /* stop waiting on the network */
     pthread_cond_signal(&e->cv);
     pthread_mutex_unlock(&e->mu);
 }
@@ -1221,7 +1231,7 @@ void engine_stop(engine_t *e)
     e->bad.valid = 0;
     e->cmd_play.valid = 0;
     e->opening = 0;                     /* (a file being opened for a play command: dropped, as the command) */
-    if (e->connecting || e->dec_net) e->net_abort = 1;
+    if (e->connecting || e->dec_net) flag_set(&e->net_abort, 1);
     if (e->out_open) {
         e->cut++;                       /* a write this cuts short isn't an unplugged device */
         e->out.flush(e->out.ctx);
@@ -1343,8 +1353,7 @@ static void dop_to_pcm(engine_t *e)
     if (d) decoder_close(d);
     decoder_close(e->dec);
     e->dec = NULL;
-    e->state = ENG_STOPPED;
-    e->error = 1;
+    failed(e, 0);       /* (stop_seq: the player told, as for any track that fails, and on to the next) */
 }
 
 void engine_set_speed(engine_t *e, int speed_pct)
@@ -1451,6 +1460,8 @@ static void status_locked(engine_t *e, eng_status_t *st)
     /* a jump under way (or asked): where it's going, at once (not where it was) */
     if (e->cmd_seek && e->dec) st->pos_ms = e->seek_ms;
     else if (e->seeking) st->pos_ms = e->seek_to;
+    st->start_missed = e->start_missed && !e->cmd_play.valid && !e->opening && !e->connecting;
+    st->net_lost = e->end_lost && e->state == ENG_STOPPED;
     if (e->cmd_play.valid) st->start_ms = e->cmd_play.start_ms;
     else if (e->opening) st->start_ms = e->open_start_ms;
 }

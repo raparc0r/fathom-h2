@@ -91,10 +91,10 @@ static long frame_of(const int32_t *s) { return (long)(s[0] >> 16) | (long)(s[1]
 typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
-    int paused, gate, in_write;   /* gate: the test holds writes up */
+    _Atomic int paused, gate, in_write;   /* gate: the test holds writes up */
     int late;                     /* a write waiting wakes only after the flush's PREPARE:
                                      its chunk goes into the fresh buffer (ALSA can) */
-    unsigned flushes;
+    _Atomic unsigned flushes;
     long queued;                  /* frames written since the last flush (what would play) */
     unsigned long long frames;
     unsigned only_rate;           /* opens only this rate (0: any) */
@@ -104,7 +104,7 @@ typedef struct {
     int watch;                    /* from al_watch(): the earliest track frame written, and how many */
     long first_frame;
     unsigned long long watched;
-    unsigned soft;                /* flush_soft()s (al_flush_soft) */
+    _Atomic unsigned soft;                /* flush_soft()s (al_flush_soft) */
     unsigned drains;
 } alsa_like_t;
 
@@ -261,11 +261,22 @@ static void test_play_at(const char *dir)
         s = status(e);
         CHECK(s.track_id == 2 && s.pos_ms >= 3000);
     }
+    /* a start that couldn't be made where asked (past the end here; a stream
+     * whose server can't jump on the H2) says so, and the next play command
+     * doesn't, from the moment it's given (a stream's connecting included) */
+    engine_play_at(e, a, 5, 1.0f, 60000, 1);
+    WAIT(status(e).track_id == 5 && !status(e).starting, 2000);
+    CHECK(status(e).start_missed);
+    engine_play_at(e, a, 6, 1.0f, 1000, 1);
+    CHECK(!status(e).start_missed);
+    WAIT(status(e).track_id == 6 && !status(e).starting, 2000);
+    CHECK(!status(e).start_missed);
     /* a seek: where it's going, before the thread has got there */
     engine_pause(e, 1);
     engine_seek_ms(e, 1234);
     eng_status_t s = status(e);
-    CHECK(s.pos_ms == 1234 || (s.pos_ms >= 1234 && s.pos_ms < 1400));
+    /* (or there already, on a player of one core, where the thread runs first: on a whole frame, 1233.99 ms) */
+    CHECK(s.pos_ms >= 1233 && s.pos_ms < 1400);
     engine_free(e);
     unlink(a);
 }
@@ -351,12 +362,12 @@ static void test_crossfeed(const char *dir)
     engine_play(e, a, 1);
     engine_pause(e, 1);
     WAIT(st.opens >= 1, 2000);
-    CHECK(st.fmt.bits == 16 && status(e).untouched && status(e).crossfeed == XF_OFF);
+    CHECK(st.bits == 16 && status(e).untouched && status(e).crossfeed == XF_OFF);
     engine_set_crossfeed(e, XF_MEDIUM);
     engine_pause(e, 0);
-    WAIT(st.fmt.bits == 24, 2000);
+    WAIT(st.bits == 24, 2000);
     eng_status_t s = status(e);
-    CHECK(st.fmt.bits == 24 && s.crossfeed == XF_MEDIUM && !s.untouched);
+    CHECK(st.bits == 24 && s.crossfeed == XF_MEDIUM && !s.untouched);
     engine_set_crossfeed(e, XF_OFF);
     WAIT(status(e).crossfeed == XF_OFF, 2000);
     s = status(e);
@@ -500,14 +511,14 @@ typedef struct {
     unsigned rate;
     double start;                 /* when frame `base` of what's written was heard */
     unsigned long long written;   /* frames queued since start */
-    int paused;
+    _Atomic int paused;
     long base;                    /* the track frame heard at start */
-    long heard_at_pause, first_after; /* the frame heard as it paused; the first written after */
+    long heard_at_pause; _Atomic long first_after; /* the frame heard as it paused; the first written after */
     int stall;                    /* the link takes nothing: the next write fails and the stream goes */
     long lost;                    /* ...what was queued then, reported as the delay (as out_bt) */
     long heard_at_stall;
-    unsigned flushes;
-    int draining;                 /* bl_drain is waiting for the queue to play out */
+    _Atomic unsigned flushes;
+    _Atomic int draining;                 /* bl_drain is waiting for the queue to play out */
 } bt_like_t;
 
 static long bl_played(bt_like_t *b)
@@ -922,7 +933,7 @@ static void test_pause_fades(const char *dir)
 
 typedef struct {
     const char *fifo, *src;       /* src NULL: not a FLAC file */
-    volatile int go, fed;
+    _Atomic int go, fed;
     pthread_t th;
 } feed_t;
 
@@ -1143,13 +1154,13 @@ static void test_slow_open(const char *dir)
 
 typedef struct {
     pthread_mutex_t mu;
-    unsigned rate;
+    _Atomic unsigned rate;
     double start;                  /* when what's written started to play */
     unsigned long long written;    /* frames written since */
-    long deep, enough;             /* what it holds; what join_depth says */
+    _Atomic long deep, enough;             /* what it holds; what join_depth says */
     long max_q;                    /* the most seen queued since it was last zeroed */
     long last;                     /* the track frame written last (-1: none) */
-    long q_at_join;                /* what was queued as a track's first frames came after another's (-1: not yet) */
+    _Atomic long q_at_join;                /* what was queued as a track's first frames came after another's (-1: not yet) */
     int ran_dry;                   /* writes that found the queue played out */
 } deep_like_t;
 
@@ -1447,7 +1458,7 @@ static void test_pause_while_connecting(const char *dir)
 
 typedef struct {
     pthread_mutex_t mu;
-    unsigned rate, bits;          /* what it was opened for */
+    _Atomic unsigned rate, bits;          /* what it was opened for */
     double start, paused_at;      /* when what's written started to play (pauses taken out) */
     int paused;
     unsigned long long written;   /* frames written since */
@@ -1462,7 +1473,7 @@ typedef struct {
     long first_after;
     double first_at;              /* ...and when */
     long last;                    /* the track frame written last (-1: none) */
-    long q_at_join;               /* what was queued as a track's first frames came after another's (-1: not yet) */
+    _Atomic long q_at_join;               /* what was queued as a track's first frames came after another's (-1: not yet) */
 } pl_like_t;
 
 static long pl_queued(pl_like_t *p)            /* (mu held) */
@@ -2081,11 +2092,11 @@ typedef struct {
     long base;
     int paused;
     double paused_at;
-    long heard_at_pause, first_after; /* the frame heard as it paused; the first written after a drop */
-    unsigned flushes, soft;
-    int mem;                      /* its memory for the queue is there */
-    int frees, backs;             /* given back, made again */
-    int wrote_without, soft_without, freed_with_queue;   /* (each must stay 0) */
+    long heard_at_pause; _Atomic long first_after; /* the frame heard as it paused; the first written after a drop */
+    _Atomic unsigned flushes, soft;
+    _Atomic int mem;                      /* its memory for the queue is there */
+    _Atomic int frees, backs;             /* given back, made again */
+    _Atomic int wrote_without, soft_without, freed_with_queue;   /* (each must stay 0) */
     long join;                    /* what join_depth says (0: none) */
     int watch;                    /* from hl_watch(): what's written must follow on, track after track */
     long last, track_end;         /* the frame written last; a track's last frame (where the next may start at 0) */

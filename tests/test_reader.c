@@ -23,6 +23,7 @@
 
 #include "core/clock.h"
 #include "library/library.h"
+#include "core/thread.h"   /* flag_set: the stop flags, set as the player sets its own */
 #include "library/reader.h"
 #include "test_db.h"
 #include "test_flac.h"
@@ -73,7 +74,7 @@ static void *stop_soon(void *arg)
 {
     (void)arg;
     usleep(400 * 1000);
-    g_stop = 1;
+    flag_set(&g_stop, 1);
     return NULL;
 }
 
@@ -86,7 +87,7 @@ static void test_stopped(const char *music)
     unsigned char *b = NULL;
     size_t n = 0;
     pthread_t th;
-    g_stop = 0;
+    flag_set(&g_stop, 0);
     double t0 = clock_fsec();
     pthread_create(&th, NULL, stop_soon, NULL);
     int r = reader_call_long(1, hang, 0, 60000, &g_stop, &st, &b, &n);
@@ -99,7 +100,7 @@ static void test_stopped(const char *music)
     r = reader_call_long(1, good, 0, 60000, &g_stop, &st, &b, &n);
     CHECK(r == READER_STOPPED);
     /* and the next request is answered, by a new helper */
-    g_stop = 0;
+    flag_set(&g_stop, 0);
     r = reader_call_long(1, good, 0, 60000, &g_stop, &st, &b, &n);
     CHECK(r == 0 && st == 0 && b != NULL && reader_starts() > starts);
     free(b);
@@ -140,7 +141,7 @@ static void test_remove_cover(const char *dir, const char *music)
     CHECK(lg && sm && library_store_found_cover(lib, id, lg, sm) == 0 && library_album_cover(lib, id) == LIB_COVER_PICKED);
     /* the helper busy with a file it never answers for */
     snprintf(g_busy_path, sizeof g_busy_path, "%s/Slow/01 HANG.flac", music);
-    g_busy_stop = 0;
+    flag_set(&g_busy_stop, 0);
     pthread_t th;
     pthread_create(&th, NULL, keep_busy, NULL);
     usleep(300 * 1000);
@@ -150,7 +151,7 @@ static void test_remove_cover(const char *dir, const char *music)
     CHECK(took < 1.0);                                           /* (not when the helper is free again) */
     if (took >= 1.0) fprintf(stderr, "Remove cover waited %.1f s for the helper\n", took);
     CHECK(library_album_cover(lib, id) == LIB_COVER_OWN);        /* its own, made here */
-    g_busy_stop = 1;
+    flag_set(&g_busy_stop, 1);
     pthread_join(th, NULL);
     /* its own can't be made with little memory to spare (the helper dies on
      * it, and wasn't given much): no cover for now, and not "it has none" */

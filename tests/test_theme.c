@@ -52,6 +52,25 @@ int main(void)
     CHECKF(u.font_px[1] == 22 && !strcmp(u.icon[0], "icons/play.png"), "sizes and icons kept");
     CHECKF(theme_format(&t, text, 64) == -1, "too small a buffer says so");
 
+    /* [popup] bar_color and bar_bg (the volume and brightness bar's lit part and its track): a
+     * colour of [color] by its name, which may come after it, or #RRGGBB; written back; wrong, refused */
+    {
+        static const char head[] = "[theme]\nname = P\n";
+        static const char cols[] = "[color]\nbg = #101010\nsurface = #303030\ntext = #F0F0F0\ntext_muted = #B0B0B0\n"
+                                   "select_bg = #F0F0F0\nselect_fg = #101010\nsignal = #80D0FF\n";
+        char ini[1024];
+        theme_t p, q;
+        snprintf(ini, sizeof ini, "%s[popup]\nbar_color = text\nbar_bg = #223344\n%s", head, cols);
+        CHECKF(theme_parse(ini, &p, err, sizeof err) == 0, "popup bar: %s", err);
+        CHECKF(p.popup.has_bar_color && p.popup.bar_color == 0xF0F0F0 && p.popup.has_bar_bg && p.popup.bar_bg == 0x223344, "popup bar colours");
+        CHECKF(theme_format(&p, text, sizeof text) > 0 && theme_parse(text, &q, err, sizeof err) == 0 &&
+               q.popup.has_bar_color && q.popup.role_bar_color == p.popup.role_bar_color && q.popup.bar_bg == 0x223344, "popup bar written back: %s", err);
+        snprintf(ini, sizeof ini, "%s%s", head, cols);
+        CHECKF(theme_parse(ini, &p, err, sizeof err) == 0 && !p.popup.has_bar_color && !p.popup.has_bar_bg, "no popup bar said: %s", err);
+        snprintf(ini, sizeof ini, "%s[popup]\nbar_bg = red\n%s", head, cols);
+        CHECKF(theme_parse(ini, &p, err, sizeof err) != 0 && strstr(err, "[popup] bar_bg = red"), "a wrong popup bar colour: %s", err);
+    }
+
     /* a file saved with a byte-order mark (Notepad's "UTF-8") reads the same: its
      * first line was "not key = value", and the theme refused */
     CHECKF(theme_format(&t, text, sizeof text) > 0, "format");

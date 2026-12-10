@@ -723,8 +723,8 @@ static void test_card(void)
         CHECK(kind_of(card, "update.upt", &kind) == UPT_OK && kind == UPT_FATHOM);
     }
 
-    /* put in the Music folder through the network drive: found there, moved to the
-     * card's top as update.upt, and back into Music on cancel */
+    /* put in the Music folder (the network drive's): not looked for there (the
+     * owner's call of 2026-12-07); one at the card's top is, the Music one aside */
     clear_card(card);
     {
         char music[700], m1[33];
@@ -733,22 +733,12 @@ static void test_card(void)
         hiby_at(card, "Music/H2-Firmware-V2.3.upt", "erosq_2024");
         card_file(p, sizeof p, card, "Music/H2-Firmware-V2.3.upt");
         md5_file(p, m1);
-        CHECK(uninstall_find(card, name, sizeof name, &why) == UNI_OK);
-        CHECK(!strcmp(name, "Music/H2-Firmware-V2.3.upt"));
-        CHECK(upt_open(&u, p, 1) == UPT_OK && upt_check(&u, NULL, NULL) == UPT_OK);
-        CHECK(uninstall_apply(card, name, &u, &why) == UNI_OK);
-        upt_close(&u);
-        CHECK(!t_exists(p));
-        CHECK(kind_of(card, "update.upt", &kind) == UPT_OK && kind == UPT_HIBY_PATCHED);
-        CHECK(uninstall_cancel(card) == 0);
-        md5_file(p, before);
-        CHECK(!strcmp(m1, before));
-        card_file(p, sizeof p, card, "update.upt");
-        CHECK(!t_exists(p));
-        /* one at the top and one in Music: which? */
+        CHECK(uninstall_find(card, name, sizeof name, &why) == UNI_NONE);
         hiby_at(card, "H2-Firmware-V2.2.upt", "erosq_2024");
-        CHECK(uninstall_find(card, name, sizeof name, &why) == UNI_SEVERAL);
-        card_file(p, sizeof p, card, "Music/H2-Firmware-V2.3.upt");
+        CHECK(uninstall_find(card, name, sizeof name, &why) == UNI_OK);
+        CHECK(!strcmp(name, "H2-Firmware-V2.2.upt"));
+        md5_file(p, before);
+        CHECK(!strcmp(m1, before));                /* (the one in Music untouched) */
         unlink(p);
         rmdir(music);
     }

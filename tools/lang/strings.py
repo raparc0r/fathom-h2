@@ -27,7 +27,7 @@ SOURCES = ['app/ui/ui_internal.h', 'app/ui/ui.c', 'app/ui/ui_covers.c', 'app/ui/
            'device/bt.c', 'device/wifi.c', 'device/share.c', 'device/ssh.c']
 # Sources whose other strings are SQL, logs or file formats: only the texts on
 # a line that translates (or, in the updater, says why an update failed)
-TR_ONLY = ['app/library/library.c', 'app/net/update.c', 'app/net/packfetch.c', 'app/net/netclock.c', 'device/updater.c', 'app/sys/hibyupt.c',
+TR_ONLY = ['app/library/library.c', 'app/library/library_browse.c', 'app/net/update.c', 'app/net/packfetch.c', 'app/net/netclock.c', 'device/updater.c', 'app/sys/hibyupt.c',
            'app/sys/uninstall.c']
 TRANSLATES = re.compile(r'\b(tr|tr_fill|tr_num|N_|fail_locked)\(')
 PRINTF = re.compile(r'%[-+ #0]*\d*(\.\d+)?(hh|h|ll|l|z)?[diouxXeEfgGcp%\[]')
@@ -49,6 +49,11 @@ def decode(lit):
                 m = re.match(r'[0-9a-fA-F]{1,2}', lit[i + 2:])
                 raw.append(int(m.group(0), 16))
                 i += 2 + len(m.group(0))
+                continue
+            if n in 'uU':                                       # “: a character, as UTF-8
+                d = 4 if n == 'u' else 8
+                raw += chr(int(lit[i + 2:i + 2 + d], 16)).encode('utf-8')
+                i += 2 + d
                 continue
             raw += {'n': b'\\n', 't': b'\t', '"': b'"', '\\': b'\\', "'": b"'"}.get(n, n.encode())
             i += 2
@@ -171,9 +176,30 @@ def texts():
                 s = decode(m.group(1))
                 if s.endswith('\\n'):       # one line of a text of several (Tips): looked up without its line break
                     s = s[:-2]
+                if s != s.strip():
+                    # a language file's line loses the spaces at a text's ends (lang.c), so tr(" mono")
+                    # can't be found: the space goes outside the text (" %s", tr("mono"))
+                    if translated and for_people(s.strip(), translated):
+                        print('%s: "%s" can\'t be translated: a space at its start or end' % (rel, s), file=sys.stderr)
+                    continue
                 if for_people(s, translated) and s not in seen:
                     seen.append(s)
     return seen
+
+
+def unlisted():
+    """Sources that translate texts (tr(), N_()...) but aren't in SOURCES or TR_ONLY: their texts would be missed
+    (library_browse.c's smart lists' names were, after it was cut out of library.c)."""
+    listed = set(SOURCES + TR_ONLY)
+    for top in ('app', 'device'):
+        for d, _, files in os.walk(os.path.join(ROOT, top)):
+            for name in files:
+                rel = os.path.relpath(os.path.join(d, name), ROOT)
+                if name.endswith(('.c', '.h')) and rel not in listed and rel not in ('app/core/lang.h', 'app/core/lang.c'):
+                    with open(os.path.join(d, name), encoding='utf-8', errors='replace') as f:
+                        if any(TRANSLATES.search(code_of(line)) for line in f
+                               if not line.lstrip().startswith(('#define', '*', '/*'))):
+                            yield rel
 
 
 def escape(s):
@@ -181,6 +207,8 @@ def escape(s):
 
 
 def main():
+    for rel in unlisted():
+        print('%s translates texts but isn\'t in SOURCES or TR_ONLY: its texts are left out' % rel, file=sys.stderr)
     found = texts()
     if len(sys.argv) == 3 and sys.argv[1] == '--update':
         have = set()

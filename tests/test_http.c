@@ -148,6 +148,26 @@ static void test_tries(void)
 static void test_downgraded(void)
 {
     /* sent on from https to plain http: refused */
+    /* a failed request's host for the log: no login, port, path or key */
+    {
+        char h[32];
+        http_host("https://Feeds.Example.org:8443/show.xml?key=abc", h, sizeof h);
+        CHECK(!strcmp(h, "feeds.example.org"));
+        http_host("https://me:secret@example.org/a@b", h, sizeof h);
+        CHECK(!strcmp(h, "example.org"));
+        http_host("http://[::1]:8080/x", h, sizeof h);
+        CHECK(!strcmp(h, "[::1]"));
+        http_host("example.org/x", h, sizeof h);
+        CHECK(!strcmp(h, "example.org"));
+        http_host("http://example.org?x=1", h, sizeof h);
+        CHECK(!strcmp(h, "example.org"));
+        http_host("https://a-host-with-a-name-longer-than-the-buffer.example.org/", h, 8);
+        CHECK(!strcmp(h, "a-host-"));
+        http_host(NULL, h, sizeof h);
+        CHECK(!h[0]);
+        http_host("https:///x", h, sizeof h);
+        CHECK(!h[0]);
+    }
     CHECK(http_downgraded("https://coverartarchive.org/release/x/front", "http://ia800.us.archive.org/x.jpg"));
     CHECK(http_downgraded("HTTPS://example.com/a.png", "HTTP://example.com/a.png"));
     CHECK(http_downgraded("https://radio.example/favicon.ico", "http://192.168.1.20/favicon.ico"));

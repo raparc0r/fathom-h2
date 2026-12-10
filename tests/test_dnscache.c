@@ -25,10 +25,11 @@
 static uint32_t t_now = 1000;
 static uint32_t fake_clock(void) { return t_now; }
 
-static int lookups, frees, fail_with;
+static _Atomic int lookups;
+static int frees, fail_with;
 static char last_node[256];
 static int last_family = -1;       /* the hints' family at the last lookup (-1: no hints) */
-static volatile int hold;          /* lookups don't come back while it's set (a slow router) */
+static _Atomic int hold;          /* lookups don't come back while it's set (a slow router) */
 
 /* Until the background has nothing left to look up */
 static void settle(void)
@@ -39,7 +40,7 @@ static void settle(void)
 /* "Resolves" any name to 10.0.0.N (N: the name's length), two addresses (v4, v6) */
 static int fake_resolve(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res)
 {
-    __sync_fetch_and_add(&lookups, 1);
+    lookups++;
     snprintf(last_node, sizeof last_node, "%s", node ? node : "");
     last_family = hints ? hints->ai_family : -1;
     for (int i = 0; i < 5000 && hold; i++) usleep(1000);
@@ -325,6 +326,97 @@ static void test_ipv4_only(void)
     dnscache_freeaddrinfo(r, fake_free);
 }
 
+/* The radio taken while a name was asked (dnscache_radio: Bluetooth calling
+ * headphones on the H2's one chip): a lookup left unanswered meanwhile waits
+ * for it and asks once more, where it failed */
+static int radio_says, radio_asked, radio_frees_after, radio_sets_after;
+static volatile int *radio_sets;                     /* (a flag set at its radio_sets_after-th look: an abort meanwhile) */
+static int fake_radio(uint32_t since)
+{
+    (void)since;
+    radio_asked++;
+    if (radio_sets && radio_asked >= radio_sets_after) *radio_sets = 1;
+    if (radio_says == 2 && radio_frees_after && radio_asked > radio_frees_after) {
+        radio_says = 1;
+        fail_with = 0;                               /* (Wi-Fi's again: the router answers) */
+    }
+    return radio_says;
+}
+
+static void test_radio(void)
+{
+    struct addrinfo *r = NULL;
+    dnscache_test_reset();
+    lookups = frees = 0;
+    dnscache_radio(fake_radio);
+    /* not taken: a lookup that isn't answered fails as before, asked once */
+    radio_says = 0; radio_asked = 0; radio_frees_after = 0;
+    fail_with = EAI_AGAIN;
+    CHECK(ask("packs.example.net", "443", &r) == EAI_AGAIN && !r && lookups == 1 && radio_asked == 1);
+    /* taken, and still: waited for (three looks here), then asked again and answered */
+    radio_says = 2; radio_asked = 0; radio_frees_after = 3;
+    CHECK(ask("packs.example.net", "443", &r) == 0 && r && port_of(r) == 443 && lookups == 3);
+    dnscache_freeaddrinfo(r, fake_free);
+    CHECK(radio_says == 1);
+    /* it was taken and is free again: asked again at once; still no answer: the failure, after two asks and no more */
+    dnscache_test_reset();
+    radio_says = 1; radio_asked = 0; radio_frees_after = 0;
+    fail_with = EAI_AGAIN;
+    r = NULL;
+    CHECK(ask("packs.example.net", "443", &r) == EAI_AGAIN && !r && lookups == 5);
+    /* a name that doesn't exist isn't asked again, whoever had the radio */
+    fail_with = EAI_NONAME;
+    CHECK(ask("nosuch.example.net", "443", &r) == EAI_NONAME && lookups == 6);
+    /* an address from before is given without waiting for the radio */
+    fail_with = 0;
+    CHECK(ask("radio.example.net", "443", &r) == 0 && lookups == 7);
+    dnscache_freeaddrinfo(r, fake_free);
+    t_now += DNSCACHE_STALE_MS / 2;                  /* (old: given at once, asked again behind) */
+    fail_with = EAI_AGAIN;
+    radio_says = 2; radio_asked = 0; radio_frees_after = 0;
+    r = NULL;
+    CHECK(ask("radio.example.net", "443", &r) == 0 && r);
+    dnscache_freeaddrinfo(r, fake_free);
+    settle();
+    CHECK(radio_asked == 0);
+    fail_with = 0;
+    /* a connection no longer wanted (dnscache_abort, this thread's): the radio isn't waited
+     * for and the name isn't asked again; wanted again, it is */
+    dnscache_test_reset();
+    static volatile int gone;
+    int before = lookups;
+    dnscache_abort(&gone);
+    gone = 1;
+    radio_says = 2; radio_asked = 0; radio_frees_after = 3;
+    fail_with = EAI_AGAIN;
+    r = NULL;
+    CHECK(ask("packs.example.net", "443", &r) == EAI_AGAIN && !r && lookups == before + 1 && radio_asked == 0);
+    gone = 0;
+    CHECK(ask("packs.example.net", "443", &r) == 0 && r && lookups == before + 3);
+    dnscache_freeaddrinfo(r, fake_free);
+    /* ...set while it waits for the radio: the wait ends, and no second asking */
+    dnscache_test_reset();
+    dnscache_abort(&gone);                           /* (the reset forgot it) */
+    before = lookups;
+    radio_says = 2; radio_asked = 0; radio_frees_after = 0; radio_sets = &gone; radio_sets_after = 3;
+    fail_with = EAI_AGAIN;
+    r = NULL;
+    CHECK(ask("packs.example.net", "443", &r) == EAI_AGAIN && !r && lookups == before + 1);
+    CHECK(gone == 1 && radio_asked >= 3 && radio_asked <= 5);
+    radio_sets = NULL; gone = 0;
+    dnscache_abort(NULL);
+    /* the player stopping (dnscache_hurry): the same, for every thread */
+    dnscache_test_reset();
+    before = lookups;
+    dnscache_hurry();
+    radio_says = 2; radio_asked = 0; radio_frees_after = 3;
+    fail_with = EAI_AGAIN;
+    CHECK(ask("packs.example.net", "443", &r) == EAI_AGAIN && lookups == before + 1 && radio_asked == 0);
+    dnscache_test_reset();
+    fail_with = 0;
+    dnscache_radio(NULL);
+}
+
 int main(void)
 {
     dnscache_test_clock(fake_clock);
@@ -335,5 +427,6 @@ int main(void)
     test_many_out();
     test_prefetch();
     test_ipv4_only();
+    test_radio();
     return t_result();
 }

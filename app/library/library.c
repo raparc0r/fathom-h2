@@ -4,6 +4,7 @@
 #define _DARWIN_C_SOURCE
 #define _GNU_SOURCE   /* strcasestr (glibc, musl) */
 #include "library.h"
+#include "core/thread.h"
 #include "library/library_int.h"
 #include "core/fsafe.h"
 #include "core/clock.h"
@@ -14,6 +15,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -209,6 +211,9 @@ static void up_tick(void)
     if (g_up_cb) g_up_cb(++g_up_done, g_up_total, g_up_ctx);
 }
 
+/* 16's index: what a list's rows show of a song (INDEXES_7_8, library_open) */
+#define TRACKS_ROW_SQL "CREATE INDEX IF NOT EXISTS tracks_row ON tracks(id, title, duration_ms, album_id, artist)"
+
 /* 7: what each list, smart playlist and Shuffle all reads, found from an
  * index (most covering: the table's rows, ~640 bytes each, not read at all);
  * library_check_plans() and test_scan keep it so. (No ANALYZE: its statistics
@@ -235,6 +240,11 @@ static const char *const INDEXES_7_8[] = {
     "CREATE INDEX IF NOT EXISTS albums_order ON albums(sort, year)",
     "CREATE INDEX IF NOT EXISTS tracks_artist ON tracks(artist_id)",
     "CREATE INDEX IF NOT EXISTS tracks_search ON tracks(search)",       /* (9: what a search reads) */
+    /* (16: what a list's rows show of a song, read by id as the wheel turns, from an index of
+     * ~60 bytes a song instead of the table's ~640-byte rows: with 50,000 songs the table is
+     * 32 MB, so each row looked up was a page read from the card; INDEXED BY in library_open,
+     * as SQLite looks a row up by its id in the table itself) */
+    TRACKS_ROW_SQL,
 };
 
 static void migrate(library_t *lib, int version)
@@ -401,6 +411,19 @@ static void migrate(library_t *lib, int version)
             " WHERE rg_state=1 AND NOT rg_track BETWEEN -24 AND 24;"
             "UPDATE tracks SET rg_album=NULL, rg_album_peak=NULL WHERE NOT rg_album BETWEEN -24 AND 24",
             NULL, NULL, NULL);
+    /* 16: a CUE sheet over an MP3 whose length is a guess (tags.h: duration_guess) splits it where
+     * the sheet says, past the guess too, which reached only albums scanned since: one read before
+     * stayed one long song (the guess ended before the sheet's second track), or lost its last
+     * tracks, as a sheet and a file as they were aren't read again. Read again at the next scan,
+     * once: the MP3s a sheet splits, and every sheet that names a file it doesn't split (a sheet
+     * taken as changed claims its files anew). A few files in most libraries. */
+    if (version < 16)
+        sqlite3_exec(lib->db,
+            "UPDATE cues SET mtime=0 WHERE kind=1 AND path LIKE '%.mp3';"
+            "UPDATE cues SET mtime=0 WHERE kind=0"
+            " AND nfiles>(SELECT COUNT(*) FROM cues f WHERE f.kind=1 AND f.sheet=cues.path);"
+            "DELETE FROM meta WHERE key='scan_sig'",
+            NULL, NULL, NULL);
     sqlite3_exec(lib->db, "PRAGMA user_version=" LIB_STR(LIB_SCHEMA_V), NULL, NULL, NULL);
 }
 
@@ -421,6 +444,22 @@ static int sql_slow(unsigned type, void *ctx, void *p, void *x)
     return 0;
 }
 #endif
+
+/* A statement reading a song's row by id, from tracks_row (sql's %s: the
+ * INDEXED BY): the table itself if that index can't be had (a card too full
+ * to build it), as before it */
+static sqlite3_stmt *prep_row(sqlite3 *db, const char *sql)
+{
+    char *q = sqlite3_mprintf(sql, "INDEXED BY tracks_row ");
+    sqlite3_stmt *s = NULL;
+    if (q && sqlite3_prepare_v2(db, q, -1, &s, NULL) != SQLITE_OK) s = NULL;
+    sqlite3_free(q);
+    if (s) return s;
+    q = sqlite3_mprintf(sql, "");
+    s = q ? prep(db, q) : NULL;
+    sqlite3_free(q);
+    return s;
+}
 
 library_t *library_open(const char *db_path, const char *art_dir)
 {
@@ -445,6 +484,7 @@ library_t *library_open(const char *db_path, const char *art_dir)
         return NULL;
     }
     search_register(lib);
+    browse_register(lib);
     /* how names sort: albums (without "the"), and songs (as titled) */
     static int strip_the = 1;
     sqlite3_create_function(lib->db, "sortkey", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, &strip_the, sql_sortkey, NULL, NULL);
@@ -465,11 +505,14 @@ library_t *library_open(const char *db_path, const char *art_dir)
         if (version == 0) library_identity(lib);   /* (a new database: its identity with it) */
     }
     bulk_end(lib);                                 /* (a first scan cut short left its indexes to build: before any list is asked for) */
+    /* (16's index, if the upgrade couldn't build it, a card too full say: tried again at each
+     * start until it's there; prep_row reads the table meanwhile) */
+    sqlite3_exec(lib->db, TRACKS_ROW_SQL, NULL, NULL, NULL);
     lib->row_album = prep(lib->db, "SELECT al.title, al.year, ar.name FROM albums al"
                                     " LEFT JOIN artists ar ON ar.id=al.artist_id WHERE al.id=?");
     lib->row_artist = prep(lib->db, "SELECT name, nalbums FROM artists WHERE id=?");
     lib->row_credited = prep(lib->db, "SELECT name, ncredit_albums FROM artists WHERE id=?");
-    lib->row_track = prep(lib->db, "SELECT title, duration_ms FROM tracks WHERE id=?");
+    lib->row_track = prep_row(lib->db, "SELECT title, duration_ms FROM tracks %sWHERE id=?");
     lib->track_full = prep(lib->db,
         "SELECT t.path, t.title, t.artist, al.title, t.album_id, t.artist_id, t.disc, t.track, t.year,"
         " t.codec, t.rate, t.bits, t.channels, t.duration_ms"
@@ -477,9 +520,9 @@ library_t *library_open(const char *db_path, const char *art_dir)
     lib->album_name = prep(lib->db, "SELECT title FROM albums WHERE id=?");
     lib->artist_name = prep(lib->db, "SELECT name FROM artists WHERE id=?");
     lib->row_playlist = prep(lib->db, "SELECT name, ntracks FROM playlists WHERE id=?");
-    lib->row_pl_track = prep(lib->db, "SELECT title, duration_ms, artist FROM tracks WHERE id=?");
+    lib->row_pl_track = prep_row(lib->db, "SELECT title, duration_ms, artist FROM tracks %sWHERE id=?");
     lib->row_plays = prep(lib->db, "SELECT title, play_count, artist FROM tracks WHERE id=?");   /* (Most played) */
-    lib->track_album = prep(lib->db, "SELECT album_id FROM tracks WHERE id=?");
+    lib->track_album = prep_row(lib->db, "SELECT album_id FROM tracks %sWHERE id=?");
     lib->playlist_name = prep(lib->db, "SELECT name FROM playlists WHERE id=?");
     lib->row_genre = prep(lib->db, "SELECT name, nalbums FROM genres WHERE id=?");
     lib->row_composer = prep(lib->db, "SELECT name, nalbums FROM composers WHERE id=?");
@@ -509,10 +552,16 @@ library_t *library_open_reader(const library_t *of)
     lib->art_fd[0] = lib->art_fd[1] = lib->tiny_fd = -1;
     snprintf(lib->db_path, sizeof lib->db_path, "%s", of->db_path);
     snprintf(lib->art_dir, sizeof lib->art_dir, "%s", of->art_dir);
-    if (sqlite3_open_v2(lib->db_path, &lib->db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+    /* NOMUTEX: a reader belongs to one thread at a time (Search's, opened and
+     * closed on it; Shuffle all's worker, handed it at its start), so its
+     * connection takes no lock at each step and each column: Shuffle all's rows
+     * on 50,000 songs read in 0.29 s, not 0.70 (on the H2). The main connection
+     * keeps its lock: the covers' thread uses it too. */
+    if (sqlite3_open_v2(lib->db_path, &lib->db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL) != SQLITE_OK) {
         library_close(lib);
         return NULL;
     }
+    LIB_SIDE_LOOKASIDE(lib->db);
     sqlite3_busy_timeout(lib->db, 10000);
     /* (a small cache: it reads its tables through once, and its memory comes on top
      * of the main connection's while a big Shuffle all's order is made) */
@@ -520,6 +569,8 @@ library_t *library_open_reader(const library_t *of)
     static int strip_the = 1;                      /* (as library_open: in case a statement sorts by them) */
     sqlite3_create_function(lib->db, "sortkey", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, &strip_the, sql_sortkey, NULL, NULL);
     sqlite3_create_function(lib->db, "songkey", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, sql_sortkey, NULL, NULL);
+    search_register(lib);                          /* (Search's own thread searches through one: library_search) */
+    browse_register(lib);
     return lib;
 }
 
@@ -992,6 +1043,24 @@ static void look_tell(int checking)
     else t_look.cb(t_look.found, 0, "looking", t_look.ctx);
 }
 
+/* A file's path the library can hold: 1,023 bytes. Each folder's name, a CUE
+ * track's ("::NN@start-end" after it), a playlist's entry and a favourite's key
+ * are kept in buffers that hold it, and each cut a longer one short without a
+ * word (a CUE sheet's tracks folded into one row, a song in a folder above its
+ * own, an entry gone from its playlist). Longer: left out, and said, the
+ * first few of a walk. (The walks' own 2,048 bytes: a path cut there is over
+ * this too.) */
+#define LIB_PATH_MAX 1023
+static _Thread_local int t_too_long;
+
+static int path_too_long(const char *path)
+{
+    size_t n = strlen(path);
+    if (n <= LIB_PATH_MAX) return 0;
+    if (t_too_long++ < 5) fprintf(stderr, "library: a path of %zu bytes (over %d) left out: %.80s...\n", n, LIB_PATH_MAX, path);
+    return 1;
+}
+
 static int walk_error(int e)
 {
     return e == EIO || e == ENOMEM || e == EMFILE || e == ENFILE;
@@ -1000,7 +1069,7 @@ static int walk_error(int e)
 static void walk(const char *dir, pathvec_t *pv, pathvec_t *plv, pathvec_t *cv, pathvec_t *iv, int depth,
                  const volatile int *cancel)
 {
-    if (depth > 16 || *cancel) return;
+    if (depth > 16 || flag_get(cancel)) return;
     DIR *d = opendir(dir);
     if (!d) {
         if (walk_error(errno)) pv->failed = 1;
@@ -1016,6 +1085,7 @@ static void walk(const char *dir, pathvec_t *pv, pathvec_t *plv, pathvec_t *cv, 
         }
         if (e->d_name[0] == '.') continue;
         snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+        if (path_too_long(path)) continue;          /* (a folder: all in it longer still) */
         /* the listing says what's a folder: only music, playlists and CUE sheets are looked up */
         int kind = file_kind(path);
         if (kind == FILE_IMAGE && !iv) kind = FILE_OTHER;   /* (no images wanted from here) */
@@ -1055,6 +1125,7 @@ typedef struct { pathvec_t *pv, *plv, *cv, *iv; const volatile int *cancel; } fw
 static int fw_file(const char *path, int64_t mtime, int64_t size, void *ctx)
 {
     fw_ctx_t *c = ctx;
+    if (path_too_long(path)) return flag_get(c->cancel);
     struct stat st = {0};
     st.st_mtime = (time_t)mtime;
     st.st_size = (off_t)size;
@@ -1067,7 +1138,7 @@ static int fw_file(const char *path, int64_t mtime, int64_t size, void *ctx)
     else if (kind == FILE_LIST) pv_push(c->plv, path, &st);
     else if (kind == FILE_SHEET) pv_push(c->cv, path, &st);
     else if (kind == FILE_IMAGE) pv_push(c->iv, path, &st);
-    return *c->cancel;
+    return flag_get(c->cancel);
 }
 
 /* The music files in `pv` and sheets in `cv` (both sorted) against the
@@ -2987,11 +3058,29 @@ static long rd_budget(int *is_short)
     long avail = 0;
     if (g_test_budget >= 0) avail = g_test_budget + RD_RESERVE_KB;
     else {
-        FILE *f = fopen("/proc/meminfo", "re");
-        char line[128];
-        while (f && fgets(line, sizeof line, f))
-            if (sscanf(line, "MemAvailable: %ld", &avail) == 1) break;
-        if (f) fclose(f);
+        /* Read again after 100 ms: /proc/meminfo costs 110 us a read on the H2,
+         * ~5.5 s of a 50,000-song first scan when read for every file (a song's
+         * tags take ~7 ms, so about one read in 15 now). Only a figure with
+         * room to spare is used again: one near "short" could be gone in
+         * those 100 ms (Shuffle all taking 8 MB while a scan runs), and a
+         * cap set on it could get the helper, or the player, killed. A read
+         * that failed isn't kept (0 would be no cap at all). */
+        static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+        static double at = -1;
+        static long had;
+        double now = clock_fsec();
+        pthread_mutex_lock(&mu);
+        if (at >= 0 && now - at < 0.1 && now >= at && had >= RD_RESERVE_KB + 4 * RD_FULL_KB) avail = had;
+        else {
+            FILE *f = fopen("/proc/meminfo", "re");
+            char line[128];
+            while (f && fgets(line, sizeof line, f))
+                if (sscanf(line, "MemAvailable: %ld", &avail) == 1) break;
+            if (f) fclose(f);
+            had = avail;
+            at = avail > 0 ? now : -1;
+        }
+        pthread_mutex_unlock(&mu);
     }
     *is_short = 0;
     if (avail <= 0) return 0;
@@ -4042,7 +4131,9 @@ static int cue_write(cue_stmts_t *c, pent_t *f, const cue_sheet_t *s, int fi, co
                      int kind, const char *sheet)
 {
     int idx[CUE_MAX_TRACKS], n = 0;
-    uint64_t len = (uint64_t)t->duration_ms * CUE_FPS / 1000;   /* the file's, in CD frames (0: unknown) */
+    /* the file's length, in CD frames (0: unknown; a guessed one is: an MP3 with no Info frame, whose guess
+     * from its first frame can end before the sheet's second track, and the album stayed one song) */
+    uint64_t len = t->duration_guess ? 0 : (uint64_t)t->duration_ms * CUE_FPS / 1000;
     for (int i = 0; i < s->n; i++) {
         const cue_track_t *ct = &s->tracks[i];
         if (ct->file != fi || (len && ct->start >= len)) continue;   /* past the end: a sheet for another rip */
@@ -4481,7 +4572,7 @@ static void bulk_begin(library_t *lib)
     if (sqlite3_exec(db, "BEGIN IMMEDIATE;"
                          "CREATE TABLE IF NOT EXISTS bulk_idx(name TEXT, sql TEXT);"
                          "INSERT INTO bulk_idx SELECT name, sql FROM sqlite_master"
-                         " WHERE type='index' AND tbl_name='tracks' AND sql IS NOT NULL;", NULL, NULL, NULL) != SQLITE_OK) {
+                         " WHERE type='index' AND tbl_name='tracks' AND sql IS NOT NULL AND name<>'tracks_row';", NULL, NULL, NULL) != SQLITE_OK) {
         fprintf(stderr, "library: indexes not set aside: %s\n", sqlite3_errmsg(db));
         sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
         return;
@@ -4604,6 +4695,7 @@ static int scan_once(library_t *lib, const char *root, lib_progress_cb cb, void 
     t_look.cb = cb;                                /* (the listing's own count: look_tell) */
     t_look.ctx = ctx;
     t_look.found = t_look.checked = 0;
+    t_too_long = 0;
     t_look.at = clock_fsec();
     /* the library's files as they are aren't held by name (known_build) */
     known_t *known = known_build(lib->db);

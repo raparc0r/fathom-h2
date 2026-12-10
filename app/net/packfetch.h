@@ -57,9 +57,14 @@ int pack_remove(const char *dir, const pack_info_t *p);
  * packs_busy: fetching now. At the player's end: packs_stop_ask, then
  * packs_stop_wait (1: the thread has ended; 0: not within ms, and it is left). */
 enum { PACK_ABSENT, PACK_GETTING, PACK_THERE, PACK_FAILED };
+/* A fetch's progress before its first bytes are here: the name is being
+ * looked up, the server connected to, or a try that failed tried again (which
+ * can be seconds, and a minute on a network that hardly answers: "0%" all
+ * that time read as a download that had stalled) */
+#define PACK_CONNECTING (-1)
 typedef struct {
     int state;              /* PACK_ABSENT... */
-    int percent;            /* PACK_GETTING */
+    int percent;            /* PACK_GETTING: 0..100, or PACK_CONNECTING while nothing of it has come yet */
     char why[64];           /* PACK_FAILED: for the screen, in English */
 } pack_status_t;
 

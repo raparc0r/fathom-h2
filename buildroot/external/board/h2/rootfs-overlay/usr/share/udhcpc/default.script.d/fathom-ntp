@@ -15,14 +15,26 @@
 # (this script again, "loop", in the background; $LOCK holds its pid): a new
 # address while it waits only wakes it (SIGUSR1) to try now; losing the address
 # (deconfig) ends it. The tries without an answer are counted in $FAILS: after
-# a few the player asks an HTTPS server the time instead (device/main.c).
+# a few the player asks an HTTPS server the time instead (device/clockset.c).
+#
+# A try is ntpd asked up to three times, for 10 s, 10 s, then 30 s (what a try
+# was: a network slow enough to need it still has it), not once for 30 s: ntpd
+# that gets no answer to its first packets waits 16 s for it and asks again
+# half a minute later at the soonest, so one lost packet was the whole try
+# lost, and the next a minute away. And the first packets are lost at every
+# start with the headphones of last time off: Bluetooth calls them just as
+# Wi-Fi gets its address, for about 6 s, on the radio the two share, and next
+# to nothing of Wi-Fi's gets through meanwhile (seen on the H2, 2026-12-09:
+# the clock set a minute and a half after the start, where an answer takes 2
+# or 3 s; 7 to 10 s when it does get through during the call). Asked again
+# 10 s on, the call is over: 12 s there, where the old try gave up and waited.
 RUN=/var/run
 CARRIER=/sys/class/net/wlan0/carrier       # 1 while a network is joined
 LOCK=$RUN/fathom-ntp.lock                  # the loop's: its pid in $LOCK/pid
 PEERS=$RUN/fathom-ntp.peers                # the servers to ask, from the latest lease
 FAILS=$RUN/fathom-ntp-fails                # tries without an answer, so far
 WAITS="60 300 900 1800"                    # seconds before each next try (the last repeats)
-TRY=30                                     # seconds a try is given
+ASKS="10 10 30"                            # a try: ntpd asked this many times, for these seconds each
 
 # The loop's pid, $p, still the loop: a loop killed outright (for memory)
 # leaves its lock, and by the next address its number may be another
@@ -50,9 +62,15 @@ if [ "$1" = loop ]; then
     while :; do
         c=; read -r c 2>/dev/null < $CARRIER
         [ "$c" = 1 ] || exit 0              # Wi-Fi gone: the next address starts again
-        peers=; read -r peers 2>/dev/null < $PEERS
-        if run timeout $TRY ntpd -n -q $peers > /dev/null 2>&1; then
-            logger -t fathom-ntp "clock set: $(date)"
+        k=0; set=
+        for t in $ASKS; do
+            k=$((k + 1))
+            peers=; read -r peers 2>/dev/null < $PEERS             # (the latest lease's: a new address meanwhile)
+            run timeout $t ntpd -n -q $peers > /dev/null 2>&1 && { set=1; break; }
+        done
+        if [ -n "$set" ]; then
+            [ $k -gt 1 ] && k=" (asked $k times)" || k=
+            logger -t fathom-ntp "clock set: $(date)$k"
             rm -f $FAILS
             date +%s > $RUN/fathom-clock    # the player saves it (clock.last)
             exit 0

@@ -56,6 +56,7 @@
 #endif
 
 #include "core/datetime.h"
+#include "core/thread.h"
 #include "core/tz.h"
 #include "core/lang.h"
 #include "core/settings.h"
@@ -107,7 +108,7 @@ static int sim_radio_remove(const char *url) { return g_shots ? 0 : radio_remove
 static int g_dir_fail, g_dir_slow;
 static long sim_dir_fetch(const char *url, char *buf, size_t cap, const volatile int *abort)
 {
-    while (g_dir_slow && !(abort && *abort)) {
+    while (g_dir_slow && !flag_get(abort)) {
         struct timespec t = {0, 20 * 1000 * 1000L};
         nanosleep(&t, NULL);
     }
@@ -152,12 +153,12 @@ static long sim_pod_fetch(const char *url, char *buf, size_t cap, const volatile
 static int64_t sim_pod_download(const char *url, const char *path, http_progress_fn progress, void *ctx,
                                 const volatile int *abort)
 {
-    for (int i = 1; i <= 20 && !(abort && *abort); i++) {
+    for (int i = 1; i <= 20 && !flag_get(abort); i++) {
         if (progress) progress((uint64_t)i * 5, 100, ctx);
         struct timespec t = {0, 100 * 1000 * 1000L};
         nanosleep(&t, NULL);
     }
-    if (abort && *abort) return -1;
+    if (flag_get(abort)) return -1;
     FILE *f = fopen(path, "wb");
     if (!f) return -1;
     fprintf(f, "%s\n", url);
@@ -657,12 +658,12 @@ static int sim_battery_report(batrep_t *rep, int days)
         int hour = (int)(t / 3600 % 24), min = (int)(t / 60 % 60), day = (int)((now - t) / 86400);
         int charging = hour < 6 || (day == 2 && hour == 13 && min < 40);
         if (day == 4 && hour >= 12 && hour < 15) {          /* off */
-            if (last_flags >= 0 && r[n - 1].kind != BL_OFF) r[n++] = (batrec_t){t, (uint8_t)last_pct, (uint8_t)last_flags, BL_OFF, 0};
+            if (last_flags >= 0 && r[n - 1].kind != BL_OFF) r[n++] = (batrec_t){t, (uint8_t)last_pct, (uint8_t)last_flags, BL_OFF, 0, 0};
             level -= 0.3 / 60;
             continue;
         }
         if (n && r[n - 1].kind == BL_OFF) {                 /* on again: its clock where it stopped */
-            r[n++] = (batrec_t){t, (uint8_t)last_pct, (uint8_t)last_flags, BL_BOOT, 0};
+            r[n++] = (batrec_t){t, (uint8_t)last_pct, (uint8_t)last_flags, BL_BOOT, 0, 0};
             last_flags = -1;
         }
         int act = hour >= 22 ? BL_ACT_PAUSED : min < 10 ? BL_ACT_SCREEN : BL_ACT_PLAYING;
@@ -673,7 +674,7 @@ static int sim_battery_report(batrep_t *rep, int days)
         int pct = (int)ceil(level - 1e-9);
         int flags = (charging ? BL_CHARGING : 0) | (act == BL_ACT_SCREEN ? BL_SCREEN | BL_PLAYING : act == BL_ACT_PLAYING ? BL_PLAYING : 0);
         if ((pct != last_pct || flags != last_flags || t + 60 > now) && n < 8000) {
-            r[n++] = (batrec_t){t, (uint8_t)pct, (uint8_t)flags, BL_SAMPLE, 0};
+            r[n++] = (batrec_t){t, (uint8_t)pct, (uint8_t)flags, BL_SAMPLE, 0, 0};
             last_pct = pct, last_flags = flags;
         }
     }
@@ -809,6 +810,15 @@ static int screenshots(const char *dir, theme_t *themes, const ui_fonts_t *fonts
     ui_set_battery(86, 1);   /* the desktop has no H2 battery: a fixed sample value, charging (two icons) */
     ui_set_bt_link(UI_BT_LINK_CONNECTED);   /* and headphones, so the header shows every kind of icon */
     ui_volume(60, 100, -2000, NULL, 0);   /* (a sample volume: no mixer here) */
+    /* FATHOM_SIM_OUTPUT: wired headphones of that name in place of the Bluetooth ones (a theme's {output},
+     * and what it shows with no Bluetooth icon); FATHOM_SIM_PURE: Pure mode with it, bit-perfect;
+     * FATHOM_SIM_BT_NAME: the Bluetooth ones named */
+    if (getenv("FATHOM_SIM_OUTPUT")) {
+        ui_set_bt_link(UI_BT_LINK_NONE);
+        ui_set_output(getenv("FATHOM_SIM_OUTPUT"));
+        if (getenv("FATHOM_SIM_PURE")) ui_set_pure(1, 1);
+    }
+    else if (getenv("FATHOM_SIM_BT_NAME")) ui_set_output(getenv("FATHOM_SIM_BT_NAME"));   /* (the Bluetooth headphones' name, as the player has it) */
     ui_test_meter(SIM_METER);   /* (a sample of music for a spectrum meter: pictures that are the same each time) */
 
     /* FATHOM_SIM_FLOW_FRAMES=1: not the screenshots but the cover flow in
@@ -2785,6 +2795,56 @@ static void uc_piles(void)
     advance(400);
     UC(ui_list_state(NULL, NULL, NULL) == 2 && library_playlist_count_writable(g_lib) == 0);
 
+    /* A new playlist made from a list opened from Playlists (a smart one, its song's Add to
+     * playlist > New playlist): back in Playlists it's there (Playlists under the menu kept
+     * the rows it had read, on the H2 2026-12-06) */
+    ui_show("smartopen");
+    advance(400);
+    int pls_n = 0;
+    if (ui_list_state(NULL, NULL, NULL) == 3) {
+        ui_key(UI_KEY_BACK);
+        advance(400);
+        ui_list_state(NULL, &pls_n, NULL);
+        ui_key(UI_KEY_OK);                        /* (the smart list again) */
+        advance(400);
+        UC(uc_menu("Add to playlist") == 0);
+        ui_key(UI_KEY_OK);                        /* New playlist */
+        advance(400);
+        UC(library_playlist_count_writable(g_lib) == 1);
+        ui_key(UI_KEY_BACK);
+        advance(400);
+        int back_n = 0;
+        UC(ui_list_state(NULL, &back_n, NULL) == 2 && back_n == pls_n + 1);
+        /* the new playlist emptied (its song's Remove from playlist): it says it's empty, not
+         * that its songs aren't on the card (on the H2 2026-12-06) */
+        lib_list_t mine;
+        int64_t new_id = 0;
+        if (library_list(g_lib, LIB_PLAYLISTS, 0, &mine) >= 0) {
+            for (int i = 0; i < mine.n; i++)
+                if (library_playlist_writable(g_lib, mine.ids[i])) new_id = mine.ids[i];
+            library_list_free(&mine);
+        }
+        char new_name[256] = "";
+        UC(new_id && library_playlist_name(g_lib, new_id, new_name, sizeof new_name) == 0);
+        int at = ui_test_row(new_name);
+        UC(at >= 0);
+        if (at >= 0) uc_row(at);
+        ui_key(UI_KEY_OK);
+        advance(400);
+        UC(ui_list_state(NULL, NULL, NULL) == 3);
+        UC(uc_menu("Remove from playlist") == 0);
+        const char *e = ui_test_empty();
+        UC(e && strstr(e, "No songs yet"));
+        ui_key(UI_KEY_BACK);
+        advance(400);
+        lib_list_t pl;
+        if (library_list(g_lib, LIB_PLAYLISTS, 0, &pl) >= 0) {   /* (gone again: the checks after count none) */
+            for (int i = 0; i < pl.n; i++)
+                if (library_playlist_writable(g_lib, pl.ids[i])) library_playlist_delete(g_lib, pl.ids[i]);
+            library_list_free(&pl);
+        }
+    } else UC(!"smartopen");
+
     /* The ten levels in use, by going from page to page in the lists (a
      * song's artist, an album of theirs, a song's artist...): <Menu> on Now
      * Playing opens nothing, and stays there; the lists are as they were. */
@@ -3326,6 +3386,35 @@ static void uc_welcome_menu(void)
     advance(400);
 }
 
+/* Uninstall's screen ("No HiBy update file": copy one to the card) is over
+ * everything: a cable plugged in then put the computer's question under it,
+ * unseen, and Back took the question instead of the page. The question now
+ * comes over it; answered, Uninstall's screen is back. */
+static void uc_uninstall_usb(void)
+{
+    ui_uninstall_t keep = g_sim_uni;
+    g_sim_uni = (ui_uninstall_t){.state = UI_UNI_FAILED, .message = "No HiBy update file on the card", .no_file = 1};
+    ui_show("home");
+    advance(400);
+    ui_show("uninstall");
+    ui_uninstall_changed();
+    advance(400);
+    int d = ui_list_state(NULL, NULL, NULL);
+    UC(ui_test_uninstall_screen());
+    ui_usb_prompt();
+    advance(400);
+    UC(!ui_test_uninstall_screen() && ui_list_state(NULL, NULL, NULL) == d + 1);
+    ui_key(UI_KEY_BACK);                          /* the question's Back */
+    advance(400);
+    UC(ui_test_uninstall_screen() && ui_list_state(NULL, NULL, NULL) == d);
+    ui_key(UI_KEY_BACK);                          /* the screen's own: the page goes */
+    advance(400);
+    UC(!ui_test_uninstall_screen() && ui_list_state(NULL, NULL, NULL) == d - 1);
+    g_sim_uni = keep;
+    ui_show("home");
+    advance(400);
+}
+
 /* U10: the question asked when a computer is connected goes when the cable
  * comes out, also from under quick settings opened over it (it stayed there,
  * and the next cable put a second one on top) */
@@ -3503,6 +3592,15 @@ static void uc_packs_page(void)
     ui_key(UI_KEY_OK);                            /* not there: download */
     advance(200);
     UC(g_sim_pack_did == UI_PACK_GET && g_sim_packs[0].state == UI_PACK_GETTING);
+    UC(!strcmp(ui_test_row_meta(0), "42%"));
+    g_sim_packs[0].percent = -1;                  /* nothing of it here yet: connecting, not "0%" */
+    ui_packs_changed(0);
+    advance(100);
+    UC(!strcmp(ui_test_row_meta(0), "Connecting\xE2\x80\xA6"));
+    g_sim_packs[0].percent = 0;                   /* its first bytes */
+    ui_packs_changed(0);
+    advance(100);
+    UC(!strcmp(ui_test_row_meta(0), "0%"));
     ui_key(UI_KEY_OK);                            /* downloading: cancel */
     advance(200);
     UC(g_sim_pack_did == UI_PACK_CANCEL && g_sim_packs[0].state == UI_PACK_ABSENT);
@@ -4742,11 +4840,11 @@ static void uc_lyrics_long_line(void)
  * level closed at once while it was looked up): it isn't taken, and nothing
  * stays in memory for it. (Taken, a list of its shows, 29 KB, was made
  * again and held until Podcasts was opened and left once more.) */
-static volatile int g_pod_slow_go;
+static _Atomic int g_pod_slow_go;
 static long uc_pod_slow_fetch(const char *url, char *buf, size_t cap, const volatile int *abort)
 {
     (void)url;
-    for (int i = 0; i < 400 && !g_pod_slow_go && !(abort && *abort); i++) usleep(5000);
+    for (int i = 0; i < 400 && !g_pod_slow_go && !flag_get(abort); i++) usleep(5000);
     return snprintf(buf, cap, "{\"resultCount\":1,\"results\":[{\"collectionName\":\"Slow Show\",\"artistName\":\"X\","
                               "\"feedUrl\":\"https://example.com/slow.rss\"}]}");
 }
@@ -4845,9 +4943,64 @@ static void uc_theme_preview(void)
     advance(300);
 }
 
+/* A saved theme changed and changed back (Selection twice) isn't "Not saved": one
+ * <Back> leaves the editor (it said "Not saved: press <Back> again" for any change made) */
+static void uc_theme_unchanged(void)
+{
+    int was = 0;
+    ui_test_theme(&was);
+    ui_show("themeedit");                         /* (a new theme: saved first) */
+    advance(300);
+    int row = ui_test_row("Save");
+    UC(row >= 0);
+    if (row < 0) return;
+    uc_row(row);
+    ui_key(UI_KEY_OK);
+    advance(500);
+    UC(!strcmp(uc_toast_says(), "Saved, and in use"));
+    row = ui_test_row("Selection");
+    uc_row(row);
+    char before[32];
+    snprintf(before, sizeof before, "%s", ui_test_row_meta(row));
+    ui_key(UI_KEY_OK);                            /* Pill or Bar, */
+    advance(200);
+    UC(strcmp(ui_test_row_meta(row), before));
+    ui_key(UI_KEY_OK);                            /* ...and back */
+    advance(200);
+    UC(!strcmp(ui_test_row_meta(row), before));
+    int depth = ui_list_state(NULL, NULL, NULL);
+    ui_key(UI_KEY_BACK);
+    advance(300);
+    UC(ui_list_state(NULL, NULL, NULL) == depth - 1);
+    /* (gone again, and the theme the checks were in) */
+    ui_show("themes");
+    advance(300);
+    row = ui_test_row("Harbour");
+    UC(row >= 0);
+    if (row >= 0) {
+        uc_row(row);
+        ui_key(UI_KEY_MENU);                      /* edit it */
+        advance(300);
+        row = ui_test_row("Delete this theme");
+        UC(row >= 0);
+        if (row >= 0) {
+            uc_row(row);
+            ui_key(UI_KEY_OK);
+            ui_key(UI_KEY_OK);
+            advance(500);
+            UC(!strcmp(uc_toast_says(), "Theme deleted"));
+        }
+    }
+    ui_set_theme(was);
+    ui_show("home");
+    advance(300);
+}
+
 /* A theme whose Home is tiles, 3 across and 2 rows a screen, in the scratch
  * folder: added to the themes before the UI starts (uc_home_tiles uses it) */
 #define UC_TILES "Tiles Check"
+#define UC_DIAL "Dial Check"
+#define UC_DISC "Disc Check"
 static void uc_tiles_theme(void)
 {
     static theme_t found[UI_MAX_THEMES];
@@ -4885,9 +5038,219 @@ static void uc_tiles_theme(void)
               "[text ly]\nx = 150\ny = 160\nw = 160\ntext = {lyric}\nwhen = lyric\n", f);
         fclose(f);
     }
+    /* ...and one whose dial is the song's place, with discs for its lists' pictures (uc_dial_seek) */
+    if (!mkdir("uc-themes/" UC_DIAL, 0755)) {
+        if ((f = fopen("uc-themes/" UC_DIAL "/theme.ini", "w"))) {
+            fputs("[theme]\nname = " UC_DIAL "\n[color]\nbg = #101010\nsurface = #303030\ntext = #F0F0F0\ntext_muted = #B0B0B0\n"
+                  "select_bg = #F0F0F0\nselect_fg = #101010\nsignal = #80D0FF\n", f);
+            fclose(f);
+        }
+        if ((f = fopen("uc-themes/" UC_DIAL "/nowplaying.layout", "w"))) {
+            fputs("[layout]\nformat = 1\n[text t]\nx = 10\ny = 10\ntext = {title}\n"
+                  "[dial d]\nx = 100\ny = 60\nsize = 120\nsource = position\nfrom = 0\nto = 360\n"
+                  /* (a picture in one colour, another while seeking: uc_image_state) */
+                  "[image h]\nx = 10\ny = 200\nfile = heart.png\ncolor = #FF0000\ncolor.scrubbing = #0000FF\n", f);
+            fclose(f);
+        }
+        FILE *in = fopen(FATHOM_ASSETS_DIR "/themes/heart.png", "rb");
+        if (in && (f = fopen("uc-themes/" UC_DIAL "/heart.png", "wb"))) {
+            char buf[4096];
+            size_t got;
+            while ((got = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, got, f);
+            fclose(f);
+        }
+        if (in) fclose(in);
+        if ((f = fopen("uc-themes/" UC_DIAL "/list.layout", "w"))) {
+            fputs("[layout]\nformat = 1\n[list]\nrows = 4\ncover = 44\ncover_radius = pill\n", f);
+            fclose(f);
+        }
+        /* (its header in the cover's colour: uc_header_art) */
+        if ((f = fopen("uc-themes/" UC_DIAL "/header.layout", "w"))) {
+            fputs("[layout]\nformat = 1\n[screen]\nheight = 24\nbg = surface\n"
+                  "[box band]\nx = 0\ny = 0\nw = 320\nh = 24\nbg = surface\nbg.cover = art\n", f);
+            fclose(f);
+        }
+    }
+    /* ...and one whose Albums alone has 4 rows of discs, as large as the other lists' pictures (uc_disc_rows) */
+    if (!mkdir("uc-themes/" UC_DISC, 0755)) {
+        if ((f = fopen("uc-themes/" UC_DISC "/theme.ini", "w"))) {
+            fputs("[theme]\nname = " UC_DISC "\n[color]\nbg = #101010\nsurface = #303030\ntext = #F0F0F0\ntext_muted = #B0B0B0\n"
+                  "select_bg = #F0F0F0\nselect_fg = #101010\nsignal = #80D0FF\n", f);
+            fclose(f);
+        }
+        if ((f = fopen("uc-themes/" UC_DISC "/albums.layout", "w"))) {
+            fputs("[layout]\nformat = 1\n[list]\nrows = 4\ncover_radius = pill\n", f);
+            fclose(f);
+        }
+    }
     int n = ui_load_themes(FATHOM_ASSETS_DIR, "uc-themes", found, UI_MAX_THEMES);
     for (int i = 0; i < n && g_n_themes < UI_MAX_THEMES; i++)
-        if (!strcmp(found[i].name, UC_TILES)) g_themes[g_n_themes++] = found[i];
+        if (!strcmp(found[i].name, UC_TILES) || !strcmp(found[i].name, UC_DIAL) || !strcmp(found[i].name, UC_DISC))
+            g_themes[g_n_themes++] = found[i];
+}
+
+/* A dial of the song's place is at the marker's while seeking, as the times are (it stayed at the
+ * song's: nothing moved under the wheel), and back at the song's when the marker is let go; and a
+ * list whose pictures are discs ([list] cover_radius = pill) draws them at a size of its own. */
+static void uc_dial_seek(void)
+{
+    int t = -1;
+    for (int i = 0; i < g_n_themes; i++)
+        if (!strcmp(g_themes[i].name, UC_DIAL)) t = i;
+    UC(t >= 0);
+    if (t < 0) return;
+    player_now_t now;
+    ui_set_theme(t);
+    uc_cue(0);                                    /* cued, at 0:00 */
+    ui_show("nowplaying");
+    advance(400);
+    player_now(g_player, &now);
+    int len = (int)(now.len_ms / 1000);
+    UC(len > 5 && ui_test_dial() == 0);
+    ui_key(UI_KEY_DOWN);                          /* the marker: 5 s on */
+    advance(50);
+    UC(len > 5 && ui_test_dial() == 3600 * 5 / len);
+    ui_key(UI_KEY_BACK);                          /* let go */
+    advance(50);
+    UC(ui_test_dial() == 0);
+    ui_show("albums");
+    advance(400);
+    int cover = 0;
+    ui_test_rows(NULL, &cover);
+    UC(cover == 44);
+    ui_set_theme(0);
+    ui_show("home");
+    advance(400);
+}
+
+/* A list after another whose pictures are as large, with other corners and fewer rows (a theme whose
+ * Albums alone has 4 rows of discs): the pictures are made again for the rows there are now. (They
+ * were only shaped again, for 7 where 6 had been made: written past their memory, and a row not
+ * made yet asked to draw, which stopped the player.) */
+static void uc_disc_rows(void)
+{
+    int t = -1;
+    for (int i = 0; i < g_n_themes; i++)
+        if (!strcmp(g_themes[i].name, UC_DISC)) t = i;
+    UC(t >= 0);
+    if (t < 0) return;
+    ui_set_theme(t);
+    ui_show("albums");
+    advance(400);
+    int cover = 0, rows = ui_test_rows(NULL, &cover);
+    UC(rows == 4 && ui_test_cover_slots() == 6);
+    ui_key(UI_KEY_BACK);                          /* the list above it: Fathom's own rows */
+    advance(400);
+    int cover2 = 0, rows2 = ui_test_rows(NULL, &cover2);
+    UC(rows2 > rows && cover2 == cover);
+    UC(ui_test_cover_slots() == 0 || ui_test_cover_slots() == rows2 + 2);
+    ui_key(UI_KEY_OK);                            /* and into Albums again */
+    advance(400);
+    UC(ui_test_rows(NULL, NULL) == 4 && ui_test_cover_slots() == 6);
+    ui_set_theme(0);
+    ui_show("home");
+    advance(400);
+}
+
+/* A layout's picture in one colour takes that colour's states (`color.scrubbing`), as texts, bars and dials
+ * do: it kept the colour it was built with. Its rows while seeking are not those at rest, and are again
+ * once the marker is let go. */
+static uint32_t uc_rows_sum(int y0, int y1);
+static void uc_image_state(void)
+{
+    int t = -1;
+    for (int i = 0; i < g_n_themes; i++)
+        if (!strcmp(g_themes[i].name, UC_DIAL)) t = i;
+    UC(t >= 0);
+    if (t < 0) return;
+    ui_set_theme(t);
+    uc_cue(0);
+    ui_show("nowplaying");
+    advance(400);
+    uint32_t rest = uc_rows_sum(196, 236);
+    UC(rest != uc_rows_sum(150, 190));            /* (the picture is there: not rows of the ground alone... */
+    ui_key(UI_KEY_DOWN);                          /* the marker */
+    advance(50);
+    UC(uc_rows_sum(196, 236) != rest);
+    ui_key(UI_KEY_BACK);                          /* let go */
+    advance(50);
+    UC(uc_rows_sum(196, 236) == rest);
+    ui_set_theme(0);
+    ui_show("home");
+    advance(400);
+}
+
+/* A header in the cover's colours takes them over a list too, at a new song and after a start: it took them
+ * on Now Playing only (the theme's own colour after a start, the last album's after a song, until Now Playing
+ * was opened). The header's pixels over Albums before Now Playing has been seen with this song, and after. */
+static void uc_header_art(void)
+{
+    int t = -1;
+    for (int i = 0; i < g_n_themes; i++)
+        if (!strcmp(g_themes[i].name, UC_DIAL)) t = i;
+    UC(t >= 0);
+    if (t < 0) return;
+    ui_set_theme(t);                              /* (its Now Playing made anew: no cover read yet) */
+    lib_list_t songs;
+    if (library_list(g_lib, LIB_SONGS, 0, &songs) <= 0) { UC(!"songs"); return; }
+    int n_songs = songs.n, differ = 0;
+    library_list_free(&songs);
+    uint32_t first = 0;
+    for (int k = 0; k < 6; k++) {                 /* (songs across the library: of several albums) */
+        uc_cue(k * (n_songs - 1) / 5);
+        ui_show("albums");
+        advance(400);
+        uint32_t before = uc_rows_sum(0, 20);
+        ui_show("nowplaying");
+        advance(400);
+        ui_show("albums");
+        advance(400);
+        UC(before == uc_rows_sum(0, 20));
+        if (!k) first = before;
+        else if (before != first) differ = 1;
+    }
+    UC(differ);                                   /* (covers of more than one colour among them) */
+    uc_cue(0);
+    ui_set_theme(0);
+    ui_show("home");
+    advance(400);
+}
+
+/* A header's `cover` state over a list is the answer its art colours come from: a station playing, its
+ * song's cover come while a list is the screen, and the header's `bg.cover = art` takes it; gone, it is
+ * the plain ground again. (The state was the picture as Now Playing last drew it: the band stayed plain
+ * until Now Playing was opened.) */
+static void uc_header_cover(void)
+{
+    int t = -1;
+    for (int i = 0; i < g_n_themes; i++)
+        if (!strcmp(g_themes[i].name, UC_DIAL)) t = i;
+    UC(t >= 0 && g_player);
+    if (t < 0 || !g_player) return;
+    ui_set_theme(t);                              /* (its Now Playing made anew: no picture shown) */
+    ui_show("albums");
+    advance(400);
+    static radio_station_t st[1];
+    memset(st, 0, sizeof st);
+    snprintf(st[0].name, sizeof st[0].name, "Check FM");
+    snprintf(st[0].url, sizeof st[0].url, "http://127.0.0.1:9/none");   /* (nothing answers there) */
+    player_radio_play(g_player, st, 1, 0);
+    ui_tick();
+    advance(600);
+    uint32_t plain = uc_rows_sum(0, 20);
+    static uint16_t red[LIB_ART_LARGE * LIB_ART_LARGE];
+    for (size_t i = 0; i < sizeof red / sizeof red[0]; i++) red[i] = 0xF800;
+    ui_set_radio_art(red);
+    advance(600);
+    UC(uc_rows_sum(0, 20) != plain);
+    ui_set_radio_art(NULL);
+    advance(600);
+    UC(uc_rows_sum(0, 20) == plain);
+    uc_cue(0);
+    advance(4000);                                /* (anything said of the station: gone) */
+    ui_set_theme(0);
+    ui_show("home");
+    advance(400);
 }
 
 /* Two themes for what the layouts draw and move (uc_marks, uc_still_under, uc_graph_ground,
@@ -5673,6 +6036,28 @@ static lv_draw_buf_t *uc_screen(void);
 /* Two sets of rows kept (rows_build): in a theme whose Home has rows of its own,
  * Home and a list each shown again from the set kept for it, drawn as a set made
  * afresh (the theme applied again drops them) draws it: the screen and each row. */
+/* The fonts' tables of character pairs (fonts.c) don't pile up: the font sets are kept for
+ * the session, and each table with its font (20 KB), so every theme tried added its fonts'
+ * (1-3 MB once all of them had been chosen). Given back at each change of theme: what
+ * they hold after all the themes is about what one theme's fonts make. */
+static void uc_font_pairs(void)
+{
+    int was = 0;
+    ui_test_theme(&was);
+    size_t most = 0;
+    for (int t = 0; t < g_n_themes; t++) {
+        ui_set_theme(t);
+        ui_show("albums"); advance(300);
+        ui_show("home"); advance(300);
+        size_t b = ui_font_pairs_bytes();
+        if (b > most) most = b;
+        if (getenv("UC_DEBUG")) fprintf(stderr, "ui-checks: theme %d: font pairs %zu bytes\n", t, b);
+    }
+    UC(most > 0 && most <= 512 * 1024);   /* (piled up, all the themes' made over 2 MB) */
+    ui_set_theme(was);
+    advance(300);
+}
+
 static void uc_rows_kept(void)
 {
     static char da[16384], db[16384];
@@ -5816,6 +6201,100 @@ static lv_draw_buf_t *uc_screen(void)
  * theme, in Albums (covers: every other album has one, the rest a plain
  * square), Songs (the playing one marked, covers in themes that show them) and
  * Artists. Last of the checks: it adds 36 songs to the library. */
+/* Search on a thread of its own, as the H2 has it (ui_search_worker_start):
+ * the answer shown is the one for all that's typed, however the letters and
+ * the answers cross, and <Menu> to the results waits for one on its way.
+ * (On the UI's thread each letter froze the H2's wheel for 0.4-0.5 s with
+ * 50,000 songs, 2026-12-06.) */
+static int uc_search_count(const char *q)
+{
+    lib_search_t r;
+    int n = library_search(g_lib, q, &r);
+    library_search_free(&r);
+    return n;
+}
+
+static int uc_search_rows_become(int rows)
+{
+    for (int i = 0; i < 300; i++) {               /* (the thread's own time: real time, up to 3 s) */
+        int n = 0;
+        ui_list_state(NULL, &n, NULL);
+        if (n == rows) return 1;
+        usleep(10000);
+        advance(20);
+    }
+    return 0;
+}
+
+static void uc_search_thread(void)
+{
+    setenv("FATHOM_SIM_SEARCH", "d", 1);
+    ui_show("search");                            /* (searched here: no thread yet) */
+    advance(400);
+    int n0 = 0;
+    ui_list_state(NULL, &n0, NULL);
+    UC(uc_search_count("d") > 0 && n0 == 1 + uc_search_count("d"));
+    ui_search_worker_start();
+    for (int i = 0; i < 'u' - 'e'; i++) ui_key(UI_KEY_DOWN);   /* (the wheel on e) */
+    ui_key(UI_KEY_OK);                            /* "du": searched on the thread */
+    UC(ty_is("du", 2));
+    UC(uc_search_rows_become(1 + uc_search_count("du")));
+    UC(uc_search_count("du") < uc_search_count("d"));
+    ui_key(UI_KEY_UP);
+    ui_key(UI_KEY_UP);
+    ui_key(UI_KEY_OK);                            /* "dus", */
+    ui_key(UI_KEY_MENU);                          /* and to the results at once: those of "dus" */
+    int sel = 0, n = 0;
+    ui_list_state(&sel, &n, NULL);
+    UC(ty_is("dus", 3) && n == 1 + uc_search_count("dus") && sel == 1);
+    /* a scan that finds a song while the results are open: they're the library's
+     * new ones as soon as the lists are read again, not after the thread's answer */
+    int before = uc_search_count("dus");
+    UC(!uc_song_short("sr001", "Dusty Lanes", "Search Thread", "Search Sessions", 1, 0));
+    UC(library_scan(g_lib, "uc-music", NULL, NULL) > 0);
+    ui_library_changed();
+    ui_list_state(NULL, &n, NULL);
+    UC(uc_search_count("dus") == before + 1 && n == 1 + before + 1);
+    ui_key(UI_KEY_BACK);                          /* (up to the typing row) */
+    ui_key(UI_KEY_OK);                            /* (the letters again) */
+    for (int i = 0; i < 3; i++) ui_key(UI_KEY_BACK);   /* all deleted, quickly: no results, at once */
+    ui_list_state(NULL, &n, NULL);
+    UC(ty_is("", 0) && n == 1);
+    UC(uc_search_rows_become(1));                 /* (and none come in later from the letters before) */
+    /* the worker stopped with an answer it hadn't given yet (the simulator stops
+     * and starts it): asked again when it starts, not the list of the text before */
+    ui_key(UI_KEY_OK);                            /* (a letter: "d" was typed here first) */
+    const char *typed = ui_test_entry(NULL);
+    char q[8];
+    snprintf(q, sizeof q, "%s", typed);
+    usleep(300000);                               /* (answered on the thread; not taken: no advance) */
+    ui_search_worker_stop();
+    ui_list_state(NULL, &n, NULL);
+    UC(strlen(q) == 1 && n == 1);                 /* (the list still the empty text's) */
+    ui_search_worker_start();
+    UC(uc_search_count(q) > 0 && uc_search_rows_become(1 + uc_search_count(q)));
+    ui_key(UI_KEY_BACK);
+    UC(uc_search_rows_become(1));
+    ui_search_worker_stop();
+    /* stopped and started with nothing typed between, twice: nothing is asked again
+     * (the second stop took the first's count for a search not yet answered) */
+    ui_search_worker_start();                     /* (the empty text's answer, not taken at that stop: asked again) */
+    for (int i = 0; i < 300 && ui_test_search_asked(); i++) { usleep(10000); advance(20); }
+    advance(100);                                 /* (...and taken) */
+    UC(!ui_test_search_asked());
+    ui_search_worker_stop();
+    UC(!ui_test_search_asked());
+    ui_search_worker_start();
+    ui_search_worker_stop();
+    UC(!ui_test_search_asked());
+    ui_search_worker_start();
+    UC(!ui_test_search_asked());
+    ui_search_worker_stop();
+    setenv("FATHOM_SIM_SEARCH", "", 1);
+    ui_show("home");
+    advance(400);
+}
+
 static void uc_rows_move(void)
 {
     static const char *const W[] = {"Lantern", "Harbour", "Willow", "Copper", "Meadow", "Ember", "Signal", "Quarry", "Thistle"};
@@ -5839,6 +6318,7 @@ static void uc_rows_move(void)
     static const char *const LIST[] = {"albums", "songs", "artists"};
     static const int MOVES[][2] = {{12, 25}, {-4, 120}, {9, 25}, {1, 150}, {-1, 150}, {6, 40}};
     int bad = 0, moved0 = ui_test_rows_moved(), covers_seen = 0;
+    unsigned kept0 = ui_test_words_kept();
     for (int t = 0; t < g_n_themes; t++) {
         ui_set_theme(t);
         for (int li = 0; li < 3; li++) {
@@ -5887,10 +6367,11 @@ static void uc_rows_move(void)
     UC(covers_seen > 0);                          /* (covers moved with their rows: some to move) */
     int moved = ui_test_rows_moved() - moved0;
     UC(moved > g_n_themes * 3 * 8);               /* (most scrolling steps moved the rows: the check saw rows_move) */
+    UC(ui_test_words_kept() - kept0 > 0);         /* ([selection] bold's themes: their rows laid out again from the words kept) */
     int read = ui_test_covers_read() - read0, previews = ui_test_previews() - prev0;
     UC(read > 0);                                 /* (covers met while it spun came from the reader) */
     UC(previews > 0);                             /* (...their previews shown meanwhile) */
-    printf("rows moved: %d steps of %d themes' lists moved their rows; %d pictures with covers; %d read meanwhile, %d previews\n", moved, g_n_themes, covers_seen, read, previews);
+    printf("rows moved: %d steps of %d themes' lists moved their rows; %d pictures with covers; %d read meanwhile, %d previews; %u fills from kept words\n", moved, g_n_themes, covers_seen, read, previews, ui_test_words_kept() - kept0);
     ui_covers_reader_stop();
     ui_set_theme(0);
     ui_show("home");
@@ -6997,6 +7478,7 @@ static int ui_check(theme_t *themes, const ui_fonts_t *fonts)
     uc_help_again();
     uc_welcome_menu();
     uc_usb_question();
+    uc_uninstall_usb();
     uc_find_cover_np();
     uc_scan_still();
     uc_flow_new_cover();
@@ -7037,6 +7519,11 @@ static int ui_check(theme_t *themes, const ui_fonts_t *fonts)
     uc_eq_names();
     uc_still_lines();
     uc_own_volume();
+    uc_dial_seek();
+    uc_disc_rows();
+    uc_image_state();
+    uc_header_art();
+    uc_header_cover();
     uc_meter();
     uc_key_lights();
     uc_spin();
@@ -7050,15 +7537,18 @@ static int ui_check(theme_t *themes, const ui_fonts_t *fonts)
     uc_opens_more();
     uc_idle();
     uc_rows_kept();
+    uc_font_pairs();
     uc_home_hide();
     uc_home_move();
     uc_rows_move();                               /* (it adds songs) */
+    uc_search_thread();
     uc_home_shuffle_albums();
     uc_cf_status();
     uc_shuffle_icons();
     uc_old_icon_font();
     uc_shuffle_several();                         /* (it adds songs too) */
     uc_pod_stream_failed();                       /* (an episode left loaded: the Shuffle all next leaves it) */
+    uc_theme_unchanged();                         /* (late: a theme saved reads the themes again, without the checks' own) */
     uc_shuffling();                               /* (last: it starts a Shuffle all) */
     player_pause(g_player, 1);
     printf("ui-checks: %s\n", g_uc_bad ? "FAILED" : "ok");

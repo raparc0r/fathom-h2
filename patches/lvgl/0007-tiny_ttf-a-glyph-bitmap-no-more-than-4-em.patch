@@ -1,0 +1,72 @@
+From: Fathom
+Subject: [PATCH] tiny_ttf: a glyph's bitmap no more than 4 em a side
+
+After 0005 a glyph's bitmap could still be 1024 x 1024 px, a megabyte, at
+any size, and tiny_ttf's caches count glyphs, not bytes: a font made to
+have such glyphs filled the H2's memory 192 at a time (a set's text
+cache). The box is now also held to 4 times the font's size a side (32 px
+at least): of 13 fonts tried the widest glyph was 2.3 em (Ark Pixel), and
+one past the limit is drawn as nothing, its advance kept, as in 0005.
+
+Found by fathom's review of 2026-12-07.
+
+--- a/src/libs/tiny_ttf/lv_tiny_ttf.c
++++ b/src/libs/tiny_ttf/lv_tiny_ttf.c
+@@ -63,6 +63,7 @@
+     float scale;
+     int ascent;
+     int descent;
++    int32_t font_size;
+ 
+     lv_font_kerning_t kerning;
+ 
+@@ -127,6 +128,7 @@
+         return;
+     }
+     ttf_font_desc_t * dsc = (ttf_font_desc_t *)font->dsc;
++    dsc->font_size = font_size;
+     dsc->scale = stbtt_ScaleForMappingEmToPixels(&dsc->info, font_size);
+     int line_gap = 0;
+     stbtt_GetFontVMetrics(&dsc->info, &dsc->ascent, &dsc->descent, &line_gap);
+@@ -449,12 +451,20 @@
+ /* A glyph's bitmap no bigger than TINY_TTF_BOX_MAX px a side. A font's box (up to
+  * 65535 units across, at a size over its units per em) can be far bigger, and
+  * its w * h bytes, counted in 32 bits, can come round to a small buffer that the
+- * glyph is then drawn past. */
++ * glyph is then drawn past. Nor more than TINY_TTF_BOX_EMS times the font's size
++ * a side (TINY_TTF_BOX_MIN at least): the caches count glyphs, not bytes, so a
++ * font's glyphs of a megabyte each would fill the memory 192 at a time; a real
++ * font's are within 2.5 em. */
+ #define TINY_TTF_BOX_MAX 1024
+-static bool tiny_ttf_box_ok(int x1, int y1, int x2, int y2)
++#define TINY_TTF_BOX_EMS 4
++#define TINY_TTF_BOX_MIN 32
++static bool tiny_ttf_box_ok(const ttf_font_desc_t * dsc, int x1, int y1, int x2, int y2)
+ {
+     int64_t w = (int64_t)x2 - x1 + 1, h = (int64_t)y2 - y1 + 1;
+-    return w >= 1 && h >= 1 && w <= TINY_TTF_BOX_MAX && h <= TINY_TTF_BOX_MAX;
++    int64_t most = (int64_t)dsc->font_size * TINY_TTF_BOX_EMS;
++    if(most < TINY_TTF_BOX_MIN) most = TINY_TTF_BOX_MIN;
++    if(most > TINY_TTF_BOX_MAX) most = TINY_TTF_BOX_MAX;
++    return w >= 1 && h >= 1 && w <= most && h <= most;
+ }
+ 
+ static bool tiny_ttf_glyph_cache_create_cb(tiny_ttf_glyph_cache_data_t * node, void * user_data)
+@@ -486,7 +496,7 @@
+     }
+     /* precalculate no kerning value */
+     node->adv_w = advw;
+-    if(!tiny_ttf_box_ok(x1, y1, x2, y2)) {  /* drawn as nothing (no bitmap), its advance kept */
++    if(!tiny_ttf_box_ok(dsc, x1, y1, x2, y2)) {  /* drawn as nothing (no bitmap), its advance kept */
+         x1 = y1 = y2 = 0;
+         x2 = -1;
+     }
+@@ -530,7 +540,7 @@
+     const stbtt_fontinfo * info = (const stbtt_fontinfo *)&dsc->info;
+     int x1, y1, x2, y2;
+     stbtt_GetGlyphBitmapBox(info, g1, dsc->scale, dsc->scale, &x1, &y1, &x2, &y2);
+-    if(!tiny_ttf_box_ok(x1, y1, x2, y2)) return false;
++    if(!tiny_ttf_box_ok(dsc, x1, y1, x2, y2)) return false;
+     int w, h;
+     w = x2 - x1 + 1;
+     h = y2 - y1 + 1;

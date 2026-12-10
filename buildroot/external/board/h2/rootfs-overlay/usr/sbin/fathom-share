@@ -23,8 +23,11 @@
 # lighttpd and mdnsd and their libraries are in fathom/share (post-build.sh),
 # started only while the drive is on. Everything they write goes to RAM
 # (/var/run/fathom-share) except the files themselves: an upload is received
-# into a hidden file beside where it goes and then renamed into place
-# (lighttpd's patch 0002), so a big file never sits in memory. The player
+# into a file in the music folder's hidden .fathom-uploads (UPMUSIC) and then
+# renamed into place (lighttpd's patch 0002), so a big file never sits in
+# memory, and what an upload cut short (a power cut) leaves (up-XXXXXX) is deleted by the
+# next "on" or "off", not left beside the music (uploads_tidy: not one caught
+# while it was renamed). The player
 # reads the access log (methods and status codes only) to notice new music,
 # and empties it as it goes.
 #
@@ -39,7 +42,12 @@
 # from the card before, as root (its TLS module loads them at its start; it
 # doesn't look at them again). The card is mounted
 # writable for www-data's group (card.sh: on FAT every file has the same
-# owner), which nothing else runs as. NOTHING MAY EVER rm -r THIS FOLDER
+# owner), which nothing else runs as. mdnsd, which reads every Bonjour packet
+# anyone on the Wi-Fi sends, before any password, runs as nobody (no port
+# under 1024 to open; binding to wlan0 needs no privilege since Linux 5.7):
+# a flaw in its parser reaches nothing it can write. It can still read the
+# card, as anyone can (card.sh: fmask 0002), the drive's key and settings.ini
+# among it. NOTHING MAY EVER rm -r THIS FOLDER
 # while the drive is on: music/ IS the music folder. "off" unmounts them
 # before anything else, and "on" unmounts any left by a lighttpd that died.
 #
@@ -57,6 +65,7 @@ RUN=/var/run/fathom-share
 MUSIC=${2:-/mnt/sd/Music}
 FULL=${3:-}
 UP=$S/upload
+UPMUSIC=.fathom-uploads                           # (in the music folder: see above)
 CRT=/mnt/sd/fathom/keys/drive.crt
 KEY=/mnt/sd/fathom/keys/drive.key
 USER=fathom
@@ -65,6 +74,25 @@ DRIVE=www-data                                    # (uid and gid 33: card.sh's g
 export LD_LIBRARY_PATH=$S/usr/lib:$S/lib:$W/usr/lib:$W/lib:$BT/usr/lib:$BT/lib
 
 say() { echo "share: $1" >&2; }
+
+# What lighttpd left in the uploads folder $1: its files (up-XXXXXX), not
+# whatever someone put there. One marked up-XXXXXX.mv was being renamed into
+# place (patch 0002) when the power went: FAT may have both names on the same
+# clusters, the song's, so it is left alone (a computer's disk check mends it).
+uploads_tidy() {
+    for f in "${1:?}"/up-??????; do
+        [ -f "$f" ] || continue
+        if [ -e "$f.mv" ]; then
+            say "left ${f##*/}: it was being moved into place when the power went"
+        else
+            rm -f "$f"
+        fi
+    done
+    for m in "$1"/up-??????.mv; do
+        [ -e "$m" ] && [ ! -e "${m%.mv}" ] && rm -f "$m"
+    done
+    return 0
+}
 # Running: the process its pid file names, and that process is it. (lighttpd,
 # shut in its folder, can't remove its pid file: a lighttpd that died other than
 # by "off" leaves it, and the number may be another process's by then, which
@@ -99,7 +127,7 @@ case "$1" in
 on)
     alive lighttpd && { echo on; exit 0; }
     [ -x $S/usr/sbin/lighttpd ] || { say "no lighttpd in $S"; exit 1; }
-    [ -d $MUSIC ] || { say "no music folder ($MUSIC)"; exit 1; }
+    [ -d "$MUSIC" ] || { say "no music folder ($MUSIC)"; exit 1; }
     [ -s $CRT ] && [ -s $KEY ] || { say "no certificate ($CRT)"; exit 1; }
     read -r pass
     [ -n "$pass" ] || { say "no password"; exit 2; }
@@ -108,6 +136,11 @@ on)
     : > $RUN/dev/null; : > $RUN/dev/random
     chmod 755 $RUN
     rm -rf $UP && mkdir -p $UP                       # (pieces of an upload cut short)
+    # (only lighttpd's own files, up-XXXXXX: the folder is in the shared one,
+    # where a computer shows it, and whatever someone put there stays)
+    mkdir -p "${MUSIC:?}/$UPMUSIC" && uploads_tidy "${MUSIC:?}/$UPMUSIC" ||
+        say "no $UPMUSIC: uploads are received beside where they go"
+    printf '%s\n' "$MUSIC/$UPMUSIC" > $RUN/upmusic    # (for "off", which isn't told the folder)
     umask 077
     # lighttpd reads this once it is www-data, in its folder: root's, readable by its group
     printf '%s:%s\n' "$USER" "$pass" > $RUN/users          # (RAM; TLS keeps it off the network)
@@ -117,7 +150,7 @@ on)
     : > $RUN/error.log
     rm -f $RUN/db/*
     chown $DRIVE:$DRIVE $RUN/access.log $RUN/error.log $RUN/db
-    mount --bind $MUSIC $RUN/music && mount --bind $UP $RUN/upload && mount --bind /dev/null $RUN/dev/null &&
+    mount --bind "$MUSIC" $RUN/music && mount --bind $UP $RUN/upload && mount --bind /dev/null $RUN/dev/null &&
         mount --bind /dev/random $RUN/dev/random ||
         { unbind; say "couldn't mount $MUSIC for the drive"; exit 1; }
     cat > $RUN/lighttpd.conf <<CONF
@@ -168,9 +201,11 @@ CONF
     alive lighttpd || { unbind; rm -f $RUN/lighttpd.pid; say "lighttpd didn't start ($(tail -1 $RUN/error.log 2>/dev/null))"; exit 1; }
     # (mdnsd answers for the service's name as the host: fathom-h2.local)
     printf 'name fathom-h2\ntype _webdavs._tcp\nport 443\ntxt path=/\n' > $RUN/mdns.d/webdav.service
+    chmod 644 $RUN/mdns.d/webdav.service                # (umask 077 above: for nobody to read)
     if [ -x $S/usr/sbin/mdnsd ]; then
         mdnsd_stop
-        nice -n 19 $S/usr/sbin/mdnsd -n -i wlan0 $RUN/mdns.d > /dev/null 2>&1 &
+        # (start-stop-daemon without -b becomes mdnsd, as nobody: $! is mdnsd's pid)
+        nice -n 19 start-stop-daemon -S -c nobody:nobody -x $S/usr/sbin/mdnsd -- -n -i wlan0 $RUN/mdns.d > /dev/null 2>&1 &
         echo $! > $RUN/mdnsd.pid
     fi
     echo on
@@ -184,6 +219,9 @@ off)
     unbind                                           # (the card free again: USB drive mode, power off)
     rm -f $RUN/*.pid $RUN/users
     rm -rf $UP
+    um=$(cat $RUN/upmusic 2>/dev/null)
+    case "$um" in */$UPMUSIC) uploads_tidy "$um"; rmdir "$um" 2>/dev/null ;; esac   # (lighttpd's files, as at "on")
+    rm -f $RUN/upmusic
     sync
     echo off
     ;;

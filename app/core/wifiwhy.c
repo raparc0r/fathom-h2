@@ -76,7 +76,10 @@ void wifiwhy_line(wifiwhy_info_t *w, const char *line)
     }
     /* "Trying to associate with 11:22:.. (SSID='Home' freq=2472 MHz)": the channel */
     if (strstr(line, "Trying to associate") || strstr(line, "Trying to authenticate")) {
-        int c = wifiwhy_channel(number_after(line, "freq="));   /* (none: -1, channel 0) */
+        /* (the last "freq=": the network's name comes before it, and may hold one) */
+        const char *f = NULL;
+        for (const char *q = strstr(line, "freq="); q; q = strstr(q + 1, "freq=")) f = q;
+        int c = wifiwhy_channel(f ? number_after(f, "freq=") : -1);   /* (none: -1, channel 0) */
         if (c) w->channel = c;
         return;
     }

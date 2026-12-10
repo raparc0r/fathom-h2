@@ -13,9 +13,14 @@ LIBFREEAPTX_INSTALL_STAGING = YES
 
 LIBFREEAPTX_SO = libfreeaptx.so.$(LIBFREEAPTX_VERSION)
 
-# just the library (not the command line tools)
+# just the library (not the command line tools). At -O3, its own default
+# (Buildroot's flags would make it -O2): the encoder bluealsa runs for aptX
+# headphones took 13.8 % of the H2's CPU at -O2 and 11.1 % at -O3, the same
+# output (build/bench/aptx: 44.1 kHz stereo, the library's PIC code); 3.4 KB
+# more code. With 0001 (the prediction filter's sum kept in HI/LO): 9.7 %.
 define LIBFREEAPTX_BUILD_CMDS
 	$(TARGET_MAKE_ENV) $(MAKE) -C $(@D) $(TARGET_CONFIGURE_OPTS) PREFIX=/usr \
+		CFLAGS="$(TARGET_CFLAGS) -O3" \
 		$(LIBFREEAPTX_SO) libfreeaptx.so.0 libfreeaptx.so
 endef
 

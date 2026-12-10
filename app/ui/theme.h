@@ -68,6 +68,10 @@ typedef struct {
         int has_bg, has_color, has_border_color;
         int role_bg, role_color, role_border_color;
         uint32_t bg, color, border_color;
+        /* (the volume and brightness bar's: its lit part, Fathom's signal, and its track, Fathom's bg) */
+        int has_bar_color, has_bar_bg;
+        int role_bar_color, role_bar_bg;
+        uint32_t bar_color, bar_bg;
         int border;                                /* px, 0 to 6 (2) */
         int radius;                                /* px 0 to 40, THEME_POPUP_PILL, or -1: [shape] radius */
         int pad;                                   /* px at its sides, 0 to 24 (14) */

@@ -2,6 +2,7 @@
 /* Additional terms under GPLv3 section 7: see LICENSE. */
 /* Updates over Wi-Fi: versions, GitHub's answer, staging, installing (update.h). */
 #include "net/update.h"
+#include "core/thread.h"
 #include "core/fsafe.h"
 #include "core/lang.h"   /* N_(): the texts the UI translates */
 
@@ -176,7 +177,7 @@ int update_file_sha256(const char *path, char hex[65], http_progress_fn progress
     ssize_t k;
     int ok = 1;
     while ((k = read(fd, b, 32768)) > 0) {
-        if (abort && *abort) { ok = 0; break; }
+        if (flag_get(abort)) { ok = 0; break; }
         sha256_update(&s, b, (size_t)k);
         done += (uint64_t)k;
         if ((done & 0xFFFFF) < 32768) {             /* each MB */
@@ -486,7 +487,7 @@ int update_stage(const char *zip_path, const char *stage, http_progress_fn progr
         if (!r && fsync(k.fd)) { r = -1; k.werr = 1; }
         file_drop_cache(k.fd, 0, 0);
         if (close(k.fd)) { r = -1; k.werr = 1; }
-        if (abort && *abort) { err = UPDATE_ERR_CANCELLED; goto out; }
+        if (flag_get(abort)) { err = UPDATE_ERR_CANCELLED; goto out; }
         if (r) { err = k.werr ? UPDATE_ERR_WRITE : UPDATE_ERR_DAMAGED; goto out; }
         uint8_t d[32];
         char hex[65];
@@ -504,7 +505,7 @@ int update_stage(const char *zip_path, const char *stage, http_progress_fn progr
     top[strlen(top) - 1] = '\0';
     err = write_marker(path, top) ? UPDATE_ERR_WRITE : UPDATE_OK;
 out:
-    if (err != UPDATE_OK && abort && *abort) err = UPDATE_ERR_CANCELLED;
+    if (err != UPDATE_OK && flag_get(abort)) err = UPDATE_ERR_CANCELLED;
     free(sums);
     free(m.buf);
     zip_close(&z);

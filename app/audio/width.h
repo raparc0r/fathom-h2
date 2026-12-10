@@ -57,8 +57,10 @@ static inline void width_coeffs(int pct, int32_t *ka, int32_t *kb)
 static inline void width_run(int32_t *s, long n, int32_t ka, int32_t kb)
 {
     for (long i = 0; i < n; i++) {
-        int64_t l = s[2 * i], r = s[2 * i + 1];
-        int64_t nl = (ka * l + kb * r + (1 << 29)) >> 30, nr = (kb * l + ka * r + (1 << 29)) >> 30;
+        int32_t l = s[2 * i], r = s[2 * i + 1];       /* (32-bit, each product widened: a mult and a madd
+                                                     * on the X1000; as 64-bit values, 8 multiplies a frame) */
+        int64_t nl = ((int64_t)ka * l + (int64_t)kb * r + (1 << 29)) >> 30,
+                nr = ((int64_t)kb * l + (int64_t)ka * r + (1 << 29)) >> 30;
         s[2 * i] = pcm_sat32(nl);
         s[2 * i + 1] = pcm_sat32(nr);
     }

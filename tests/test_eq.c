@@ -94,6 +94,8 @@ int main(void)
     CHECKF(eq_parse("Preamp: nan dB\n", &p, err, sizeof err) < 0, "a preamp of nan is refused");
     CHECKF(eq_parse("Preamp: -NaN dB\nFilter 1: ON PK Fc 100 Hz Gain 2 dB Q 1\n", &p, err, sizeof err) < 0, "-NaN too");
     CHECKF(eq_parse("Preamp: inf dB\n", &p, err, sizeof err) < 0, "an infinite preamp is refused");
+    CHECKF(eq_parse("Preamp: 10 dB\n", &p, err, sizeof err) == 0 && p.preamp_db == 6,
+           "a preamp over +6 dB is taken as +6, the most the EQ holds (the curve then says so too)");
     CHECKF(eq_parse("Filter 1: ON PK Fc nan Hz Gain 2 dB Q 1\n", &p, err, sizeof err) < 0, "a band at nan Hz is refused");
     CHECKF(eq_parse("Filter 1: ON PK Fc 100 Hz Gain nan dB Q 1\n", &p, err, sizeof err) < 0, "a gain of nan is refused");
     /* what the H2's editor writes reads back the same */

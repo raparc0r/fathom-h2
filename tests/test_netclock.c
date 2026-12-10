@@ -104,8 +104,10 @@ static void floor_tests(void)
 {
     netclock_set_floor(0);
     int64_t now = (int64_t)time(NULL), f = netclock_floor();
-    CHECKF(f > now - 3 * 86400 && f <= now, "floor %lld, now %lld", (long long)f, (long long)now);
-    CHECK(f >= NETCLOCK_FLOOR);
+    /* (not "within days of now": an incremental build keeps netclock.o, and its
+     * __DATE__, for as long as the file is unchanged) */
+    CHECKF(f > NETCLOCK_FLOOR && f <= now && f % 86400 == 0, "floor %lld, now %lld",
+           (long long)f, (long long)now);
     CHECK(netclock_unset_at(f - 1) && !netclock_unset_at(f));
     CHECK(netclock_unset_at(utc(2025, 6, 1, 0, 0, 0)));        /* (built after then) */
     CHECK(!netclock_unset());
@@ -341,7 +343,7 @@ static void https_both(void)
 #endif
 
 /* netclock_ensure: a clock and a fetcher of the test's own */
-static volatile int64_t fake_t;
+static _Atomic long fake_t;   /* (long: a 64-bit atomic needs libatomic on the H2, 32-bit MIPS; these times fit) */
 static int fetch_calls, fetch_ok;
 static int64_t fake_now(void) { return fake_t; }
 static int fake_fetch(void)

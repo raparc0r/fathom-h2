@@ -1477,7 +1477,7 @@ format = 1
 [list]
 rows = 16
 gap = 6
-=== a-key-the-list-has-not @list | refused | line 4: [list] has no height (it has: rows, gap, margin, margin_left, margin_right, top, bottom, detail, font, value_font, face, color, value_color, artist_color, icon_color, mark_color, selected_color, cover, number, icons, mark, mark_image, mark_paused, mark_edge, mark_edge_w, text_right, text_left)
+=== a-key-the-list-has-not @list | refused | line 4: [list] has no height (it has: rows, gap, margin, margin_left, margin_right, top, bottom, detail, font, value_font, face, color, value_color, artist_color, icon_color, mark_color, selected_color, cover, cover_radius, number, icons, mark, mark_image, mark_paused, mark_edge, mark_edge_w, text_right, text_left, plain_left)
 [layout]
 format = 1
 [list]
@@ -2049,7 +2049,7 @@ tiles = 3
 gap = 12
 margin_left = 80
 margin_right = 80
-=== a-key-home-has-not @home | refused | line 4: [list] has no height (it has: rows, gap, margin, margin_left, margin_right, top, bottom, detail, font, value_font, face, color, value_color, artist_color, icon_color, mark_color, selected_color, cover, number, icons, mark, mark_image, mark_paused, mark_edge, mark_edge_w, text_right, text_left, tiles, tile_icon, tile_top, tile_pad, tile_wrap, tile_line_space)
+=== a-key-home-has-not @home | refused | line 4: [list] has no height (it has: rows, gap, margin, margin_left, margin_right, top, bottom, detail, font, value_font, face, color, value_color, artist_color, icon_color, mark_color, selected_color, cover, cover_radius, number, icons, mark, mark_image, mark_paused, mark_edge, mark_edge_w, text_right, text_left, plain_left, tiles, tile_icon, tile_top, tile_pad, tile_wrap, tile_line_space)
 [layout]
 format = 1
 [list]
@@ -2800,6 +2800,27 @@ text_left = 1
 format = 1
 [list]
 text_left = 41
+=== a-list-plain-rows-start-further-in @stations | ok
+[layout]
+format = 1
+[list]
+text_left = 0
+plain_left = 12
+=== a-list-plain-rows-start-too-far-in @list | refused | line 4: [list] plain_left = 41: a whole number from 0 to 40
+[layout]
+format = 1
+[list]
+plain_left = 41
+=== a-list-values-nearer-the-edge @list | ok
+[layout]
+format = 1
+[list]
+text_right = -10
+=== a-list-values-past-the-edge @list | refused | line 4: [list] text_right = -11: a whole number from -10 to 120
+[layout]
+format = 1
+[list]
+text_right = -11
 === a-scrollbar-across @list | ok
 [layout]
 format = 1
@@ -3140,6 +3161,31 @@ format = 1
 rows = 5
 mark_edge = right
 mark_edge_w = 9
+=== covers-as-discs@list | ok
+[layout]
+format = 1
+[list]
+rows = 4
+cover = 44
+cover_radius = pill
+=== covers-square-in-a-round-theme@albums | ok
+[layout]
+format = 1
+[list]
+rows = 4
+cover_radius = 0
+=== cover-radius-too-large@list | refused | [list] cover_radius = 37: a whole number from 0 to 36
+[layout]
+format = 1
+[list]
+rows = 4
+cover_radius = 37
+=== cover-radius-not-a-number@list | refused | [list] cover_radius = round: px from 0 to 36, or pill
+[layout]
+format = 1
+[list]
+rows = 4
+cover_radius = round
 === outline-text-on-the-background@list | warn | [list] selected_color on the list's background (the selection is a line)
 [layout]
 format = 1
@@ -4092,7 +4138,7 @@ tiles = 4
 gap = 12
 margin_left = 80
 margin_right = 80
-=== albums-a-key-it-has-not@albums | refused | line 4: [list] has no tile_size (it has: rows, gap, margin, margin_left, margin_right, top, bottom, detail, font, value_font, face, color, value_color, artist_color, icon_color, mark_color, selected_color, cover, number, icons, mark, mark_image, mark_paused, mark_edge, mark_edge_w, text_right, text_left, tiles, tile_top, tile_pad, tile_wrap, tile_line_space, tile_name)
+=== albums-a-key-it-has-not@albums | refused | line 4: [list] has no tile_size (it has: rows, gap, margin, margin_left, margin_right, top, bottom, detail, font, value_font, face, color, value_color, artist_color, icon_color, mark_color, selected_color, cover, cover_radius, number, icons, mark, mark_image, mark_paused, mark_edge, mark_edge_w, text_right, text_left, plain_left, tiles, tile_top, tile_pad, tile_wrap, tile_line_space, tile_name)
 [layout]
 format = 1
 [list]

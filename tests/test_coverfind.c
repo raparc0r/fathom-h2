@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "net/coverfind.h"
+#include "core/thread.h"
 #include "test_util.h"
 
 static cf_album_t album(int64_t id, const char *artist, const char *title, int year)
@@ -125,7 +126,8 @@ static void test_parse(void)
 
 static int net_down;
 
-static volatile int gate, gated;   /* gate: the next question waits (gated: one is waiting) */
+static _Atomic int gate;
+static _Atomic int gated;   /* gate: the next question waits (gated: one is waiting) */
 
 static int mb_asked, apple_asked;   /* questions put to each */
 
@@ -160,9 +162,10 @@ static char full_url[512];
 /* A picture that's no picture: one with no end (a live stream; here, 12 MB),
  * one that says it's 50 MB, and a connection that stalls (3 s at most) */
 enum { BIG_NONE, BIG_ENDLESS, BIG_SAID, BIG_STALL };
-static int big, big_tries;
+static _Atomic int big;
+static int big_tries;
 static uint64_t big_written;
-static volatile int stalled, stall_ended;   /* stall_ended: 1 told to give up, 2 it waited to its end */
+static _Atomic int stalled, stall_ended;   /* stall_ended: 1 told to give up, 2 it waited to its end */
 
 static char big_url[512];                   /* the first one asked for (the next match's is fetched ahead) */
 
@@ -173,20 +176,20 @@ static int64_t fake_big(const char *url, const char *path, http_progress_fn prog
     big_tries++;
     if (big == BIG_STALL) {
         stalled = 1;
-        for (int i = 0; i < 3000 && !*abort; i++) usleep(1000);
-        stall_ended = *abort ? 1 : 2;
+        for (int i = 0; i < 3000 && !flag_get(abort); i++) usleep(1000);
+        stall_ended = flag_get(abort) ? 1 : 2;
         return -1;
     }
     static char chunk[65536];
     FILE *f = fopen(path, "wb");
     uint64_t done = 0;
-    while (f && done < 12 * 1024 * 1024 && !*abort) {   /* (as http_download: the bytes, then how far it is) */
+    while (f && done < 12 * 1024 * 1024 && !flag_get(abort)) {   /* (as http_download: the bytes, then how far it is) */
         done += fwrite(chunk, 1, sizeof chunk, f);
         if (done > big_written) big_written = done;
         if (progress) progress(done, big == BIG_SAID ? 50 * 1024 * 1024 : 0, ctx);
     }
     if (f) fclose(f);
-    if (!f || *abort) { remove(path); return -1; }
+    if (!f || flag_get(abort)) { remove(path); return -1; }
     return (int64_t)done;
 }
 

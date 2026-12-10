@@ -21,6 +21,8 @@ typedef struct {
     uint8_t  bits;          /* 0 for lossy codecs */
     uint8_t  channels;
     uint32_t duration_ms;
+    int      duration_guess; /* an MP3's length guessed from its first frame's bitrate (no LAME/Info frame, and
+                             * tags_set_exact_mp3_length(0)): far off for VBR */
     int      has_picture;   /* embedded front cover present */
     int      has_cuesheet;  /* a CUE sheet in a tag (FLAC's CUESHEET, APEv2's Cuesheet): tags_cuesheet() */
     int      compilation;   /* marked part of a compilation (ID3's TCMP, MP4's cpil, COMPILATION=1): then

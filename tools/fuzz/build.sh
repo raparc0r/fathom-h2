@@ -15,5 +15,11 @@ DEPS=$(pkg-config --cflags --libs sqlite3 flac libmpg123 zlib libjpeg vorbisfile
 # (the vendor-update reader is in no library: compiled here, with the same hooks)
 cc $SAN -fsanitize-coverage=trace-pc-guard -g -O1 -Iapp -c app/sys/hibyupt.c -o "$B/fuzz-hibyupt.o"
 cc $SAN -fsanitize-coverage=trace-pc-guard -g -O1 -Iapp -c app/sys/md5.c -o "$B/fuzz-md5.o"
-cc $SAN -g -O1 -Iapp -Ithird_party tools/fuzz/fuzz.c "$B/fuzz-hibyupt.o" "$B/fuzz-md5.o" "$B/libfathom_player.a" "$B/libfathom_core.a" $DEPS -lm -o "$B/fuzz"
+# (the "font" target: LVGL's own stb_truetype, patched as the player's: a sim build's copy, or LVGL_SRC)
+L=${LVGL_SRC:-build/_deps/lvgl-src}
+[ -f "$L/src/libs/tiny_ttf/stb_truetype_htcw.h" ] || { echo "no LVGL at $L (LVGL_SRC=...): build the simulator once" >&2; exit 1; }
+# (-fno-sanitize=shift: stb reads 32-bit values as byte << 24 in an int, which the H2 does as meant;
+#  float-cast-overflow: a composite's scaled point past a short is a wrong point, no read or write)
+cc $SAN -fno-sanitize=shift,float-cast-overflow -fsanitize-coverage=trace-pc-guard -g -O1 -Iapp -I"$L/src/libs/tiny_ttf" -c tools/fuzz/fuzz_font.c -o "$B/fuzz-font.o"
+cc $SAN -g -O1 -Iapp -Ithird_party tools/fuzz/fuzz.c "$B/fuzz-hibyupt.o" "$B/fuzz-md5.o" "$B/fuzz-font.o" "$B/libfathom_player.a" "$B/libfathom_core.a" $DEPS -lm -o "$B/fuzz"
 echo "$B/fuzz"

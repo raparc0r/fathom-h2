@@ -234,7 +234,7 @@ STATE_KEYS = {"color", "bg", "opacity", "text", "file", "border_color", "x", "y"
 # holds a "no"), and Home's tiles' keys (refused in another list's layout)
 LIST_NUMBERS = {"gap": ("gap", 0, 12), "margin_left": ("margin", 0, 240), "margin_right": ("margin_r", 0, 240),
                 "top": ("top", 0, 40), "bottom": ("bottom", 0, 80), "mark_edge_w": ("mark_edge_w", 1, 8),
-                "text_right": ("text_right", 0, 120), "text_left": ("text_left", 0, 40), "tile_top": ("tile_top", 0, 60), "tile_pad": ("tile_pad", 0, 40),
+                "text_right": ("text_right", -10, 120), "text_left": ("text_left", 0, 40), "plain_left": ("plain_left", 0, 40), "tile_top": ("tile_top", 0, 60), "tile_pad": ("tile_pad", 0, 40),
                 "tile_line_space": ("tile_line_space", -8, 12), "tile_icon": ("tile_icon", TILE_ICON_MIN, TILE_ICON_MAX)}
 LIST_YES_NO = {"number": ("number", False), "tile_wrap": ("tile_wrap", False), "icons": ("no_icons", True),
                "mark": ("no_mark", True)}
@@ -303,8 +303,14 @@ def code_points(s):
 
 
 def c_int(v):
-    """A whole number as C's strtol reads one that fills the text; None if it isn't."""
-    return int(v) if re.fullmatch(r"[+-]?[0-9]+", v, re.A) else None
+    """A whole number as C's strtol reads one that fills the text; None if it isn't. (Past 30 digits, as
+    strtol, the largest there is: Python won't read more than 4300 digits, and every caller clamps.)"""
+    if not re.fullmatch(r"[+-]?[0-9]+", v, re.A):
+        return None
+    digits = v.lstrip("+-").lstrip("0")
+    if len(digits) > 30:
+        return -(2 ** 63) if v.startswith("-") else 2 ** 63 - 1
+    return int(v)
 
 
 # ---------------------------------------------------------------- theme.ini (app/ui/theme.c)
@@ -481,7 +487,7 @@ def ini_shape(t, section, k, v, say):
 
 def ini_popup(t, section, k, v, say):
     pp = t["popup"]
-    if k in ("bg", "color", "border_color"):
+    if k in ("bg", "color", "border_color", "bar_color", "bar_bg"):
         if v in COLORS[:16]:
             pp[k] = v
         elif parse_hex(v) is not None:
@@ -580,8 +586,344 @@ def validate_theme(t):
 # ---------------------------------------------------------------- pictures
 
 def font_readable(d):
-    """Whether the player reads a font file's characters (app/ui/fontcov.c, font_cov_new): a table of tables with a
-    cmap, and in it a Unicode subtable of format 4 or 12 that gives at least one character a glyph."""
+    """Whether the player takes a font file (app/ui/fontcov.c, font_cov_new): one font (not a collection), a table
+    of tables with a cmap, and in it a Unicode subtable of format 4 or 12 that gives at least one character a
+    glyph; and the rest of the file as stb_truetype reads it (outlines_ok, stb_reads_ok)."""
+    # one font, as stb_truetype knows one by its first 4 bytes (anything else, a collection too, it reads from
+    # offset -1 or from another font's tables)
+    if d[:4] not in (b"\0\1\0\0", b"true", b"OTTO", b"1\0\0\0", b"typ1"):
+        return False
+    return cmap_readable(d) and outlines_ok(d) and stb_reads_ok(d)
+
+
+def stb_reads_ok(d):
+    """fontcov.c's stb_tables_ok and gpos_ok: what stb_truetype reads of any font, inside the file. head's units
+    per em from 16 to 16384; the cmap stb takes (the last Unicode encoding record) read as stb reads it, format 4's
+    binary search as its header sends it, and the width in hmtx of the largest glyph number it gives; the old kern
+    table's pairs; and GPOS's pair-adjustment lookups (coverage, classes, pair sets, class records)."""
+    n_ = len(d)
+    be16 = lambda at: struct.unpack(">H", d[at:at + 2])[0]   # noqa: E731
+    be32 = lambda at: struct.unpack(">I", d[at:at + 4])[0]   # noqa: E731
+
+    def span(at, n):
+        return 0 <= at <= n_ and n <= n_ - at
+
+    def u16(at):
+        return be16(at) if span(at, 2) else None
+    t = {}
+    for i in range(be16(4)):
+        e = 12 + 16 * i
+        t.setdefault(d[e:e + 4], (be32(e + 8), be32(e + 12)))   # (the first of a tag, as stb finds one)
+    if all(k in t for k in (b"cmap", b"head", b"hhea", b"hmtx")) and not stb_tables_ok(d, t, be16, be32, span, u16):
+        return False
+    return gpos_ok(d, t, be16, span, u16)
+
+
+def stb_tables_ok(d, t, be16, be32, span, u16):
+    (head, head_l), (hhea, hhea_l), hmtx, cmap = t[b"head"], t[b"hhea"], t[b"hmtx"][0], t[b"cmap"][0]
+    if head_l < 54 or hhea_l < 36:
+        return False
+    if not 16 <= be16(head + 18) <= 16384:       # (stb's scale is the size over it: 0 is infinite)
+        return False
+    if b"maxp" in t and t[b"maxp"][1] < 6:
+        return False
+    if b"kern" in t and t[b"kern"][0]:          # (stb reads one anywhere but at 0)
+        k, kl = t[b"kern"]
+        if kl < 4:                               # (stb reads its count whatever its length)
+            return False
+        if be16(k + 2) >= 1:
+            if kl < 18 or (be16(k + 8) == 1 and kl < 18 + 6 * be16(k + 10)):
+                return False
+    n = u16(cmap + 2)
+    if n is None or not span(cmap + 4, 8 * n):
+        return False
+    im = 0
+    for i in range(n):
+        e = cmap + 4 + 8 * i
+        plat, enc = be16(e), be16(e + 2)
+        if (plat == 3 and enc in (1, 10)) or plat == 0:
+            im = cmap + be32(e + 4)
+    if not im:
+        return True                              # (stb refuses the font itself: nothing read)
+    fmt = u16(im)
+    if fmt is None:
+        return False
+    gmax = 0
+    if fmt == 0:
+        nb = u16(im + 2)
+        if nb is None:
+            return False
+        if nb > 6:
+            if not span(im + 6, nb - 6):
+                return False
+            gmax = max(d[im + 6:im + nb])
+    elif fmt == 6:
+        count = u16(im + 8)
+        if count is None or not span(im + 10, 2 * count):
+            return False
+        gmax = max((be16(im + 10 + 2 * k) for k in range(count)), default=0)
+    elif fmt == 4:
+        gmax = stb_fmt4(d, im, be16, span)
+        if gmax is None:
+            return False
+    elif fmt in (12, 13):
+        if not span(im, 16):
+            return False
+        groups = be32(im + 12)
+        if not span(im + 16, 12 * groups):
+            return False
+        for k in range(groups):
+            lo, hi, first = struct.unpack(">III", d[im + 16 + 12 * k:im + 28 + 12 * k])
+            if hi >= lo:
+                gmax = max(gmax, first + (hi - lo) if fmt == 12 else first)
+        gmax = min(gmax, 0xFFFFFFFF)
+    # stbtt_GetGlyphHMetrics: a glyph past the long metrics takes the last one's width and its own side bearing
+    # from the array after them
+    nlong = be16(hhea + 34)
+    if not nlong:
+        return False
+    end = hmtx + 4 * gmax + 4 if gmax < nlong else hmtx + 4 * nlong + 2 * (gmax - nlong) + 2
+    return max(end, hmtx + 4 * nlong) <= len(d)
+
+
+def stb_fmt4(d, im, be16, span):
+    """Format 4 as stbtt_FindGlyphIndex searches it: the largest glyph number it gives, or None (read past the
+    file, or a table made to take time: over 2^20 entries looked at)."""
+    if not span(im, 14):
+        return None
+    seg, sr, es, rs = be16(im + 6) >> 1, be16(im + 8) >> 1, be16(im + 10), be16(im + 12) >> 1
+    endc = im + 14
+    reach, h = rs, sr                            # rangeShift's jump, then searchRange halved at each step
+    for _ in range(es):
+        if not h:
+            break
+        h >>= 1
+        reach += h
+    if not span(endc - 2, 2 * reach + 4):
+        return None
+    items = min(reach, 0xFFFF)                   # (stb takes the segment's number as 16 bits)
+    if not span(endc, 6 * seg + 2 + 2 * items + 2):
+        return None
+    gmax = looks = 0
+    for i in range(items + 1):
+        last, start = be16(endc + 2 * i), be16(endc + seg * 2 + 2 + 2 * i)
+        off, delta = be16(endc + seg * 6 + 2 + 2 * i), be16(endc + seg * 4 + 2 + 2 * i)
+        if last < start:
+            continue
+        if not off:
+            gmax = max(gmax, min(((start + delta) & 0xFFFF) + (last - start), 0xFFFF))
+            continue
+        at = endc + seg * 6 + 2 + 2 * i + off
+        if not span(at, 2 * (last - start) + 2):
+            return None
+        looks += last - start + 1
+        if looks > 1 << 20:
+            return None
+        gmax = max(gmax, max(struct.unpack(">%dH" % (last - start + 1), d[at:at + 2 * (last - start + 1)])))
+    return gmax
+
+
+def gpos_ok(d, t, be16, span, u16):
+    """fontcov.c's gpos_ok: GPOS 1.0's pair-adjustment lookups as stb_truetype reads them."""
+    if b"GPOS" not in t:
+        return True
+    g = t[b"GPOS"][0]
+    major, minor = u16(g), u16(g + 2)
+    if major is None or minor is None:
+        return False
+    if (major, minor) != (1, 0):
+        return True                              # (stb reads no further)
+
+    def coverage_ok(cov, limit):
+        fmt, n = u16(cov), u16(cov + 2)
+        if fmt is None:
+            return False
+        if fmt not in (1, 2):
+            return True                          # (stb: -1, nothing read)
+        if n is None or not span(cov + 4, n * (2 if fmt == 1 else 6)):
+            return False
+        if limit < 0:
+            return True
+        if fmt == 1:
+            return n <= limit
+        for i in range(n):
+            lo, hi, first = be16(cov + 4 + 6 * i), be16(cov + 6 + 6 * i), be16(cov + 8 + 6 * i)
+            if hi >= lo and first + (hi - lo) >= limit:
+                return False
+        return True
+
+    def classdef_ok(cd):
+        fmt = u16(cd)
+        if fmt is None:
+            return False
+        if fmt == 1:
+            n = u16(cd + 4)
+            return n is not None and span(cd + 6, 2 * n)
+        if fmt == 2:
+            n = u16(cd + 2)
+            return n is not None and span(cd + 4, 6 * n)
+        return True
+
+    def pairs_ok(st):
+        fmt, cov = u16(st), u16(st + 2)
+        if fmt is None or cov is None:
+            return False
+        if fmt not in (1, 2):
+            return coverage_ok(st + cov, -1)
+        vf1, vf2 = u16(st + 4), u16(st + 6)
+        if vf1 is None or vf2 is None:
+            return False
+        if (vf1, vf2) != (4, 0):
+            return coverage_ok(st + cov, -1)
+        if fmt == 1:
+            sets = u16(st + 8)
+            if sets is None or not span(st + 10, 2 * sets) or not coverage_ok(st + cov, sets):
+                return False
+            for k in range(sets):
+                pv = st + be16(st + 10 + 2 * k)
+                n = u16(pv)
+                if n is None or not span(pv + 2, 4 * n):
+                    return False
+            return True
+        f = [u16(st + o) for o in (8, 10, 12, 14)]
+        if not coverage_ok(st + cov, -1) or None in f:
+            return False
+        cd1, cd2, c1, c2 = f
+        return classdef_ok(st + cd1) and classdef_ok(st + cd2) and span(st + 16, 2 * c1 * c2)
+
+    lo = u16(g + 8)
+    if lo is None:
+        return False
+    lst = g + lo
+    nlook = u16(lst)
+    if nlook is None:
+        return False
+    for i in range(nlook):
+        off = u16(lst + 2 + 2 * i)
+        if off is None:
+            return False
+        lk = lst + off
+        typ, nsub = u16(lk), u16(lk + 4)
+        if typ is None or nsub is None:
+            return False
+        if typ != 2:
+            continue
+        for k in range(nsub):
+            so = u16(lk + 6 + 2 * k)
+            if so is None or not pairs_ok(lk + so):
+                return False
+    return True
+
+
+def outlines_ok(d):
+    """fontcov.c's outlines_ok: every table inside the file; with TrueType outlines (glyf), head, maxp, hhea, hmtx
+    and loca whole, each glyph inside glyf and its own bytes, components that are real glyphs and don't come back
+    round to themselves (8 deep at most), and the old kern table's pairs inside it."""
+    be16 = lambda at: struct.unpack(">H", d[at:at + 2])[0]   # noqa: E731
+    be32 = lambda at: struct.unpack(">I", d[at:at + 4])[0]   # noqa: E731
+    ntab = be16(4)
+    t = {}
+    for i in range(ntab):
+        e = 12 + 16 * i
+        off, ln = be32(e + 8), be32(e + 12)
+        if off > len(d) or ln > len(d) - off:
+            return False
+        t.setdefault(d[e:e + 4], (off, ln))      # (the first of a tag, as the player looks one up)
+    if b"glyf" not in t:
+        return True
+    need = {b"head": 54, b"maxp": 6, b"hhea": 36, b"hmtx": 0, b"loca": 0}
+    if any(k not in t or t[k][1] < n for k, n in need.items()):
+        return False
+    fmt = struct.unpack(">h", d[t[b"head"][0] + 50:t[b"head"][0] + 52])[0]
+    ng, nlong = be16(t[b"maxp"][0] + 4), be16(t[b"hhea"][0] + 34)
+    if fmt not in (0, 1) or ng < 1 or nlong < 1 or nlong > ng:
+        return False
+    if t[b"loca"][1] < (ng + 1) * (4 if fmt else 2) or t[b"hmtx"][1] < 4 * nlong + 2 * (ng - nlong):
+        return False
+    if b"kern" in t and t[b"kern"][0]:          # (stb reads one anywhere but at 0)
+        k, kl = t[b"kern"]
+        if kl < 4:                               # (stb reads its count whatever its length)
+            return False
+        if be16(k + 2) >= 1:
+            if kl < 18 or (be16(k + 8) == 1 and kl < 18 + 6 * be16(k + 10)):
+                return False
+    glyf, glyf_l = t[b"glyf"]
+    loca = t[b"loca"][0]
+    state = bytearray(ng)                        # 0 not looked at, 1 being looked at, 2 good
+    verts = [0] * ng                             # ...and, good, the points stb makes of it (fontcov.c's GLYPH_VERTS_MAX)
+
+    def span(g):
+        if fmt:
+            return be32(loca + 4 * g), be32(loca + 4 * g + 4)
+        return be16(loca + 2 * g) * 2, be16(loca + 2 * g + 2) * 2
+
+    def ok(g, depth):
+        if state[g] == 2:
+            return True
+        if state[g] == 1 or depth > 8:
+            return False
+        a, b = span(g)
+        if a > b or b > glyf_l:
+            return False
+        if a == b:
+            state[g] = 2
+            return True
+        p, n = glyf + a, b - a
+        if n < 10:
+            return False
+        contours = struct.unpack(">h", d[p:p + 2])[0]
+        if contours >= 0:
+            at = 10 + 2 * contours
+            if at + 2 > n:
+                return False
+            points = be16(p + at - 2) + 1 if contours else 0
+            at += 2 + be16(p + at)
+            xs = ys = k = 0
+            while k < points:
+                if at >= n:
+                    return False
+                fl = d[p + at]
+                at += 1
+                rep = 1
+                if fl & 8:
+                    if at >= n:
+                        return False
+                    rep += d[p + at]
+                    at += 1
+                xs += rep * (1 if fl & 2 else 0 if fl & 16 else 2)
+                ys += rep * (1 if fl & 4 else 0 if fl & 32 else 2)
+                k += rep
+            if at + xs + ys > n:
+                return False
+            verts[g] = points + 2 * contours
+            state[g] = 2
+            return True
+        state[g] = 1
+        at = 10
+        total = 0
+        while True:
+            if at + 4 > n:
+                return False
+            fl, c = be16(p + at), be16(p + at + 2)
+            # as stb reads a component: its offsets only when they are x and y (flag 2)
+            at += 4 + ((4 if fl & 1 else 2) if fl & 2 else 0)
+            at += 2 if fl & 8 else 4 if fl & 0x40 else 8 if fl & 0x80 else 0
+            if at > n or c >= ng or not ok(c, depth + 1):
+                return False
+            total += verts[c]
+            if total > 65536:
+                return False
+            if not fl & 0x20:
+                break
+        verts[g] = total
+        state[g] = 2
+        return True
+    return all(ok(g, 0) and verts[g] <= 65536 for g in range(ng))
+
+
+def cmap_readable(d):
+    """A table of tables with a cmap, and in it a Unicode subtable of format 4 or 12 that gives at least one
+    character a glyph."""
     be16 = lambda at: struct.unpack(">H", d[at:at + 2])[0]   # noqa: E731
     be32 = lambda at: struct.unpack(">I", d[at:at + 4])[0]   # noqa: E731
     if len(d) < 12:
@@ -855,6 +1197,7 @@ class Layout:
         self.mark_image = self.mark_paused = None
         self.mark_edge, self.mark_edge_w = "none", 3
         self.text_left = None                # [list] text_left: px from a row's left edge to its words (None: 10, or 24 with the cursor)
+        self.plain_left = None               # [list] plain_left: ...in a row with nothing before its words (None: as text_left)
         self.text_right, self.tile_icon, self.tile_top = 0, None, 0   # px kept free at a row's right; Home's tiles' largest icon, their top
         self.tile_pad, self.tile_wrap, self.tile_line_space = TILE_PAD, False, 0   # ...their words' side room, on two lines, between lines
         # [scrollbar]: the bar at the right of a list longer than the screen
@@ -874,6 +1217,7 @@ class Layout:
         self.tiles = 0                        # [list] tiles: Home's alone, a grid this many across (0: rows)
         self.cover = None                     # [list] cover: px of the covers in rows (None: not said, COVER)
         self.no_covers = False                # [list] cover = no: none in rows
+        self.cover_radius = None              # [list] cover_radius: their corners, px (pill: a disc); None: the theme's
         self.no_icons = False                 # [list] icons = no: no icons before the names
         self.no_mark = False                  # [list] mark = no: no dot or bars on what is playing
         self.number = False                   # [list] number = yes: each row's number before it
@@ -1802,6 +2146,13 @@ class _Reader:
         elif k == "cover":
             n = self.number(what, v, COVER_MIN, COVER_MAX)
             l.cover = l.cover if n is None else n
+        elif k == "cover_radius" and v == "pill":
+            l.cover_radius = COVER_MAX // 2
+        elif k == "cover_radius" and c_int(v) is None:
+            self.fail("[list] cover_radius = %s: px from 0 to %d, or pill" % (v, COVER_MAX // 2))
+        elif k == "cover_radius":
+            n = self.number(what, v, 0, COVER_MAX // 2)
+            l.cover_radius = l.cover_radius if n is None else n
         elif k in ("mark_image", "mark_paused"):
             if self.picture_ok(what, v):
                 setattr(l, k, self.pool_add(v))
@@ -1809,8 +2160,8 @@ class _Reader:
             self.edge(what, v, l, "mark_edge")
         else:
             self.fail("[list] has no %s (it has: rows, gap, margin, margin_left, margin_right, top, bottom, detail, font, value_font, "
-                      "face, color, value_color, artist_color, icon_color, mark_color, selected_color, cover, number, icons, mark, mark_image, "
-                      "mark_paused, mark_edge, mark_edge_w, text_right, text_left%s)" %
+                      "face, color, value_color, artist_color, icon_color, mark_color, selected_color, cover, cover_radius, number, icons, mark, mark_image, "
+                      "mark_paused, mark_edge, mark_edge_w, text_right, text_left, plain_left%s)" %
                       (k, ", tiles, tile_icon, tile_top, tile_pad, tile_wrap, tile_line_space" if l.file == "home.layout"
                        else ", tiles, tile_top, tile_pad, tile_wrap, tile_line_space, tile_name" if l.file == "albums.layout" else ""))
 
@@ -2768,6 +3119,8 @@ def ttf_metrics(d):
         tag, _, off, ln = struct.unpack(">4sIII", d[12 + 16 * i:28 + 16 * i])
         t[tag] = (off, ln)
     upm = struct.unpack(">H", d[t[b"head"][0] + 18:t[b"head"][0] + 20])[0]
+    if not upm:
+        raise ValueError("no units per em")
     h = t[b"hhea"][0]
     asc, desc, gap = struct.unpack(">hhh", d[h + 4:h + 10])
     nhm = struct.unpack(">H", d[h + 34:h + 36])[0]
@@ -2883,7 +3236,8 @@ def lines_h(face, px, n):
 
 def lines_in(face, px, h):
     """How many lines a box h px high holds (at least one)."""
-    return max(1, (h + getattr(face, "lsp", 0)) // pitch(face, px))
+    p = pitch(face, px)
+    return max(1, (h + getattr(face, "lsp", 0)) // p) if p > 0 else 1
 
 
 def embedded_face(path, family, css):
@@ -2895,7 +3249,7 @@ def embedded_face(path, family, css):
         with open(path, "rb") as f:
             data = f.read()
         m = ttf_metrics(data)
-    except (OSError, KeyError, struct.error, IndexError):
+    except (OSError, KeyError, struct.error, IndexError, ValueError):
         return None
     xs = sorted(m[5].values())
     return Face("'%s', %s" % (family, css), 400, m[:5], m[5], xs[len(xs) // 2] if xs else 500,
@@ -3921,6 +4275,8 @@ class _Mock:
                 x += num_w + 8
             if cs:                           # the cover's place: a plain square
                 cr = max(2, 5 * cs // 34) if t["corner"] == "round" else 0
+                if l.cover_radius is not None:   # ([list] cover_radius: the layout's own, a disc at most)
+                    cr = min(max(2, l.cover_radius), cs // 2) if l.cover_radius else 0
                 out.append(self.rect(x, ry + (row_h - cs) // 2, cs, cs, self.rgb("surface"), cr))
                 x += cs + 10
             has_icon = icon and not l.no_icons and row_h >= rf.lh(self.f.px["body"]) - 4

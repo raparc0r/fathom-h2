@@ -34,10 +34,14 @@ int key_is_various(const char *album_artist)
            !strcmp(buf, "va") || !strcmp(buf, "v.a.") || !strcmp(buf, "various artist");
 }
 
+/* (strstr's result, by the first byte then the rest: musl's strstr sets up a
+ * 1 KB table for a needle of 5 or more bytes at each call, and a scan cuts
+ * nine markers from short names, several names a song) */
 static void cut_at(char *s, const char *marker)
 {
-    char *p = strstr(s, marker);
-    if (p) *p = '\0';
+    size_t n = strlen(marker);
+    for (char *p = s; (p = strchr(p, marker[0])); p++)
+        if (!strncmp(p, marker, n)) { *p = '\0'; return; }
 }
 
 void key_artist(const char *artist, const char *album_artist, char *out, size_t cap)
@@ -84,8 +88,9 @@ void key_album(const char *artist, const char *album_artist, const char *album,
 static const char *ci_find(const char *hay, const char *needle)
 {
     size_t n = strlen(needle);
-    for (; *hay; hay++)
-        if (!strncasecmp(hay, needle, n)) return hay;
+    int c0 = tolower((unsigned char)needle[0]);
+    for (; *hay; hay++)                                /* (the first byte first: 20 markers a song) */
+        if (tolower((unsigned char)*hay) == c0 && !strncasecmp(hay, needle, n)) return hay;
     return NULL;
 }
 

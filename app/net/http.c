@@ -2,7 +2,9 @@
 /* Additional terms under GPLv3 section 7: see LICENSE. */
 /* Fetching over HTTP(S) (http.h): FFmpeg's avio, as the radio uses it. */
 #include "net/http.h"
+#include "core/thread.h"
 #include "net/netclock.h"
+#include "net/dnscache.h"
 #include "core/fsafe.h"
 #include "core/clock.h"
 
@@ -48,6 +50,30 @@ int http_downgraded(const char *asked, const char *got)
     return is_https(asked) && got && *got && !is_https(got);
 }
 
+void http_host(const char *url, char *out, size_t cap)
+{
+    if (!cap) return;
+    out[0] = '\0';
+    if (!url) return;
+    const char *p = strstr(url, "://");
+    p = p ? p + 3 : url;
+    size_t n = strcspn(p, "/?#");                    /* the authority: [login@]host[:port] */
+    for (size_t i = 0; i < n; i++) if (p[i] == '@') { p += i + 1; n -= i + 1; i = (size_t)-1; }
+    size_t h = 0;
+    if (n && p[0] == '[') { while (h < n && p[h] != ']') h++; if (h < n) h++; }   /* ("[::1]:8080") */
+    else while (h < n && p[h] != ':') h++;
+    if (h >= cap) h = cap - 1;
+    for (size_t i = 0; i < h; i++) out[i] = (char)(p[i] >= 'A' && p[i] <= 'Z' ? p[i] + 32 : p[i]);
+    out[h] = '\0';
+}
+
+void http_log_failed(const char *url, const char *why)
+{
+    char host[128];
+    http_host(url, host, sizeof host);
+    fprintf(stderr, "http: %s: request failed (%s)\n", host[0] ? host : "?", why && *why ? why : "no reason given");
+}
+
 int http_too_slow(http_slow_t *w, uint64_t done, int64_t now_ms)
 {
     int64_t ms = now_ms - w->since_ms;
@@ -61,6 +87,7 @@ int http_too_slow(http_slow_t *w, uint64_t done, int64_t now_ms)
 #ifdef FATHOM_HAVE_FFMPEG
 #include <libavformat/avio.h>
 #include <libavutil/dict.h>
+#include <libavutil/error.h>
 #include <libavutil/mem.h>
 #include <libavutil/opt.h>
 
@@ -75,7 +102,7 @@ typedef struct { const volatile int *abort; int64_t until_ms; } watch_t;
 static int interrupted(void *ctx)
 {
     const watch_t *w = ctx;
-    return (w->abort && *w->abort) || (w->until_ms && clock_ms() >= w->until_ms);
+    return flag_get(w->abort) || (w->until_ms && clock_ms() >= w->until_ms);
 }
 
 /* *gone: the server said it isn't there (HTTP 4xx: not found, forbidden...),
@@ -116,9 +143,15 @@ static AVIOContext *open_url(const char *url, const watch_t *w, int *gone, int f
      * too; the look at where they ended, below, stays as a second guard */
     if (public) av_dict_set(&opt, "no_downgrade", "1", 0);
     ff_tls_options(&opt);
+    if (dnscache_abort) dnscache_abort(abort);       /* (its name's lookup: not waited on once this is set) */
     int r = avio_open2(&pb, url, AVIO_FLAG_READ, &icb, &opt);
+    if (dnscache_abort) dnscache_abort(NULL);
     av_dict_free(&opt);
-    if (r < 0 && !(abort && *abort) && netclock_net_failed) netclock_net_failed(url);   /* (a clock days behind may be why: the time is asked for) */
+    if (r < 0 && !flag_get(abort) && netclock_net_failed) netclock_net_failed(url);   /* (a clock days behind may be why: the time is asked for) */
+    if (r < 0 && r != AVERROR_EXIT && !flag_get(abort)) {   /* (not one stopped: by its caller, or late, which has its own line) */
+        char why[AV_ERROR_MAX_STRING_SIZE];
+        http_log_failed(url, av_make_error_string(why, sizeof why, r));
+    }
     if (gone) *gone = r == AVERROR_HTTP_BAD_REQUEST || r == AVERROR_HTTP_UNAUTHORIZED || r == AVERROR_HTTP_FORBIDDEN ||
                       r == AVERROR_HTTP_NOT_FOUND || r == AVERROR_HTTP_OTHER_4XX ||
                       (public && r == AVERROR(EACCES));   /* (a redirect off https, refused) */
@@ -167,7 +200,7 @@ static long fetch(const char *url, char *buf, size_t cap, const volatile int *ab
     avio_closep(&pb);
     buf[n] = '\0';
     if (late) fprintf(stderr, "http: %s: given up after %d s\n", url, HTTP_GET_MS / 1000);
-    return http_get_result(n, total, cut, failed, late || (abort && *abort));
+    return http_get_result(n, total, cut, failed, late || flag_get(abort));
 }
 
 long http_get(const char *url, char *buf, size_t cap, const volatile int *abort)
@@ -225,7 +258,7 @@ static int64_t download(const char *url, const char *path, uint64_t most, http_p
         int k = avio_read(pb, chunk, CHUNK);
         if (k == AVERROR_EOF || k == 0) break;
         slow = clock_ms() >= w.until_ms;
-        if (k < 0 || slow || (abort && *abort)) { ok = 0; break; }
+        if (k < 0 || slow || flag_get(abort)) { ok = 0; break; }
         if (http_over_cap(done + (uint64_t)k, total, most)) { ok = 0; big = 1; break; }
         if (fwrite(chunk, 1, (size_t)k, f) != (size_t)k) { ok = 0; card = HTTP_ERR_WRITE; break; }
         done += (uint64_t)k;
@@ -329,11 +362,11 @@ void http_test_tries(http_get_fn get, http_download_fn download, int wait1_ms, i
 /* 1 if *abort was set (now or while waiting) */
 static int wait_or_abort(int ms, const volatile int *abort)
 {
-    for (int t = 0; t < ms && !(abort && *abort); t += 50) {
+    for (int t = 0; t < ms && !flag_get(abort); t += 50) {
         struct timespec ts = {0, 50 * 1000 * 1000L};
         nanosleep(&ts, NULL);
     }
-    return abort && *abort;
+    return flag_get(abort);
 }
 
 long http_get_retry(const char *url, char *buf, size_t cap, const volatile int *abort)

@@ -1,0 +1,134 @@
+From: Fathom
+Subject: [PATCH] tiny_ttf: the glyphs kept drawn held to 3 MB over every font
+
+After 0007 a glyph's bitmap can still be 4 em a side, 230 KB at 120 px, and
+each font's cache counts glyphs, not bytes: one font's 128 glyphs could be
+29 MB, and a theme may have several fonts. The bytes of every font's drawn
+glyphs are now counted, and before another is drawn those least lately
+used are dropped until they are under LV_TINY_TTF_DRAWN_MAX (3 MB): this
+font's first, then the other fonts'. A glyph being drawn from is never
+dropped. Fathom's own themes keep well under it (lv_tiny_ttf_drawn_bytes
+says how much, and the most it has been); past it glyphs are drawn again
+more often, and look the same.
+
+Found by fathom's review of 2026-12-09.
+
+--- a/src/libs/tiny_ttf/lv_tiny_ttf.h
++++ b/src/libs/tiny_ttf/lv_tiny_ttf.h
+@@ -85,6 +85,12 @@
+  */
+ void lv_tiny_ttf_destroy(lv_font_t * font);
+ 
++/**
++ * The glyphs kept drawn by every font's cache, in bytes (held to LV_TINY_TTF_DRAWN_MAX)
++ * @param peak        the most they have been, or NULL
++ */
++uint32_t lv_tiny_ttf_drawn_bytes(uint32_t * peak);
++
+ /**********************
+  *      MACROS
+  **********************/
+--- a/src/libs/tiny_ttf/lv_tiny_ttf.c
++++ b/src/libs/tiny_ttf/lv_tiny_ttf.c
+@@ -70,8 +70,41 @@
+     int cache_size;
+     lv_cache_t * glyph_cache;
+     lv_cache_t * draw_data_cache;
++    struct ttf_font_desc * next;   /* (every font with a cache: tiny_ttf_fonts) */
++    bool listed;
+ } ttf_font_desc_t;
+ 
++/* The glyphs kept drawn, in bytes, over every font: no more than
++ * LV_TINY_TTF_DRAWN_MAX. Each font's cache counts glyphs, not bytes, and a
++ * glyph may be 4 em a side: at 120 px 230 KB, so one font's 128 were 29 MB and
++ * a few fonts' more than a small device has. Before a glyph is drawn, those
++ * least lately used are dropped until there is room: this font's first, then
++ * the other fonts'. (One being drawn from is never dropped: the cache gives
++ * only those nobody holds.) Real fonts stay far under it; past it, glyphs are
++ * drawn again more often and look the same. */
++#ifndef LV_TINY_TTF_DRAWN_MAX
++#define LV_TINY_TTF_DRAWN_MAX (3 * 1024 * 1024)
++#endif
++static uint32_t tiny_ttf_drawn;
++static uint32_t tiny_ttf_drawn_peak;
++static ttf_font_desc_t * tiny_ttf_fonts;
++
++uint32_t lv_tiny_ttf_drawn_bytes(uint32_t * peak)
++{
++    if(peak) *peak = tiny_ttf_drawn_peak;
++    return tiny_ttf_drawn;
++}
++
++static void tiny_ttf_drawn_room(ttf_font_desc_t * dsc)
++{
++    while(tiny_ttf_drawn > LV_TINY_TTF_DRAWN_MAX) {
++        if(lv_cache_evict_one(dsc->draw_data_cache, NULL)) continue;
++        ttf_font_desc_t * f = tiny_ttf_fonts;
++        while(f && (f == dsc || !f->draw_data_cache || !lv_cache_evict_one(f->draw_data_cache, NULL))) f = f->next;
++        if(!f) break;   /* (all that is left is in use) */
++    }
++}
++
+ typedef struct _tiny_ttf_glyph_cache_data_t {
+     uint32_t unicode;
+     int adv_w;
+@@ -82,6 +115,7 @@
+     uint32_t glyph_index;
+     uint32_t size;
+     lv_draw_buf_t * draw_buf;
++    bool counted;   /* (its bytes are in tiny_ttf_drawn) */
+ } tiny_ttf_cache_data_t;
+ /**********************
+  *  STATIC PROTOTYPES
+@@ -163,6 +197,11 @@
+ #endif
+         lv_cache_destroy(ttf->glyph_cache, NULL);
+         lv_cache_destroy(ttf->draw_data_cache, NULL);
++        for(ttf_font_desc_t ** f = &tiny_ttf_fonts; *f; f = &(*f)->next)
++            if(*f == ttf) {
++                *f = ttf->next;
++                break;
++            }
+         lv_free(ttf);
+         font->dsc = NULL;
+     }
+@@ -299,6 +338,7 @@
+         .size = font->line_height,
+     };
+ 
++    if(dsc->cache_size) tiny_ttf_drawn_room(dsc);
+     lv_cache_entry_t * entry = lv_cache_acquire_or_create(dsc->draw_data_cache, &search_key, (void *)font->dsc);
+     if(entry == NULL) {
+         if(!dsc->cache_size) {  /* no cache, do everything directly */
+@@ -355,6 +395,11 @@
+         .free_cb = (lv_cache_free_cb_t)tiny_ttf_draw_data_cache_free_cb,
+     });
+     lv_cache_set_name(dsc->draw_data_cache, "TINY_TTF_DRAW_DATA");
++    if(dsc->cache_size && !dsc->listed) {
++        dsc->next = tiny_ttf_fonts;
++        tiny_ttf_fonts = dsc;
++        dsc->listed = true;
++    }
+ }
+ 
+ static lv_font_t * lv_tiny_ttf_create(const char * path, const void * data, size_t data_size, int32_t font_size,
+@@ -557,6 +602,11 @@
+     stbtt_MakeGlyphBitmap(info, draw_buf->data, w, h, stride, dsc->scale, dsc->scale, g1);
+ 
+     node->draw_buf = draw_buf;
++    node->counted = dsc->cache_size != 0;   /* (with no cache it is the caller's, freed as it is done with) */
++    if(node->counted) {
++        tiny_ttf_drawn += draw_buf->data_size;
++        if(tiny_ttf_drawn > tiny_ttf_drawn_peak) tiny_ttf_drawn_peak = tiny_ttf_drawn;
++    }
+     return true;
+ }
+ 
+@@ -564,6 +614,7 @@
+ {
+     LV_UNUSED(user_data);
+ 
++    if(node->counted) tiny_ttf_drawn -= node->draw_buf->data_size;
+     lv_draw_buf_destroy(node->draw_buf);
+ }
+ 

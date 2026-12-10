@@ -193,6 +193,7 @@ typedef struct {
     lv_obj_t *knob;             /* ...and its picture that moves along it (NULL: none) */
     int knob_w, knob_h, knob_x;
     uint16_t file;              /* an image's picture as drawn (in the layout's pool; 0: none yet) */
+    uint32_t ink;               /* ...and its one colour as drawn (0xFF000000 | rgb; 0: its own colours) */
     lv_obj_t **seg;
     lv_obj_t *shadow;           /* the cover's */
     const lv_font_t *font;
@@ -568,6 +569,7 @@ struct ui_state {
     } fill_sig;
     int64_t next_id; unsigned next_gen;   /* Now Playing's "Next:", as last read */
     int cov_size;           /* the rows' pictures' size now (cov_px): 34, less in a layout's lower rows, 0 none */
+    int cov_radius;         /* ...and their corners as shaped (cov_radius: -1 the theme's) */
     int64_t np_fav_id; unsigned np_fav_gen, fav_gen; int np_fav;   /* whether the song playing is a favourite, as last asked */
     int favm_n[5], favm_row[5], favm_rows;   /* Favourites: each kind's count (FAVM_*), the kinds shown in order */
     int npf_kind[3], npf_n; int64_t npf_id[3];   /* Now Playing's Favourites: song, album, artist (NPF_*) and their ids */
@@ -651,6 +653,7 @@ struct ui_state {
     float eqg_db[EQG_PTS];                    /* its bands' response, preamp left out */
     /* the theme editor (Settings > Interface > Theme, Menu on a theme) */
     theme_t the;                              /* the theme being made or changed */
+    theme_t the_saved;                        /* ...as it was opened or last saved (the_changed) */
     char the_file[128];                       /* its file in the themes folder ("" = not saved yet) */
     int the_dirty;                            /* changed since it was opened or saved */
     int the_acc;                              /* the accent picked (ACCENTS), -1 = its own colours */
@@ -675,8 +678,9 @@ struct ui_state {
     int pod_ctx;                              /* the episode (or show) a menu is for */
     char pod_ctx_key[13], pod_ctx_url[512];   /* ...which (found again when the lists are read again) */
     uint32_t pod_del_armed;
-    struct { char id[13], key[13]; uint32_t pos, len, saved; int marked; } pod_play;   /* the episode playing: kept on the card
-                                                                                 (marked: Mark as played on it, which its saves keep) */
+    struct { char id[13], key[13]; uint32_t pos, len, saved, told; int marked; } pod_play;   /* the episode playing: kept on the card
+                                                                                 (marked: Mark as played on it, which its saves keep;
+                                                                                 told: the place a stream couldn't start at, said) */
     uint32_t pod_auto_at;
     pod_chapter_t pod_ch[64]; int pod_nch;    /* the episode playing's chapters */
     char pod_ch_key[13];
@@ -963,8 +967,9 @@ struct covers {
     uint16_t *large;               /* (covers over 34 px: one read at LIB_ART_LARGE, to be scaled) */
     /* a row's picture as LVGL draws it: its pixels, then how much of each
      * shows (RGB565A8's alpha plane: the corners rounded off, covers_shape) */
-    uint8_t *slot;                 /* (SLOTS of them, slot_bytes apart) */
+    uint8_t *slot;                 /* (`slots` of them, slot_bytes apart) */
     size_t slot_bytes;
+    int slots;                     /* SLOTS when they were taken: the rows' count then, and two */
     uint32_t tick;
 };
 #define COV_LATER_OF(id) (-2 - (int64_t)(id))   /* a slot's cover asked for and not come yet (-1: to be read) */
@@ -1142,6 +1147,7 @@ void the_open(int i);
 void themes_rescan(void);
 void the_adjust(const level_t *l, int d);
 void the_ok(level_t *l);
+int the_changed(void);
 
 /* ---------- ui_radio.c: your stations and the station directory ---------- */
 
@@ -1229,6 +1235,7 @@ int update_overlay_key(ui_key_t k);
 void update_ok(int sel);
 void uninstall_overlay_close(void);
 int uninstall_overlay_key(ui_key_t k);
+void uninstall_overlay_again(void);
 int pressed_again(uint32_t *armed, uint32_t now);
 void press_arm(uint32_t *armed, uint32_t at, const char *again);
 void uninstall_ok(int sel);
@@ -1245,6 +1252,8 @@ int entry_before(const char *s, int i);
 int entry_after(const char *s, int i);
 void search_row(int r, char *main, size_t mn, char *meta, size_t tn);
 void search_run(void);
+void search_settle(void);
+void search_idle(void);
 void entry_empty(void);
 int level_find(list_kind_t kind);
 void entry_keep(void);
@@ -1270,6 +1279,7 @@ struct scroll_timing {
     long last_key;                     /* the last step's time (gaps counted while steps come) */
     int gap_at;                        /* the frame after the longest gap */
     int refills, shifts;               /* steps whose rows were all filled again, moved with one new */
+    unsigned hits0, asks0;             /* the font pairs kept, at the start (ui_font_pair_stats) */
     const char *took_what;
     lv_timer_t *watch;
 };
@@ -1329,6 +1339,7 @@ void setting_ok(setting_t st);
 /* ---------- ui.c, for the files beside it ---------- */
 int is_album_list(list_kind_t k);
 int cov_px(void);
+int cov_radius(void);
 enum { UI_COVERS_ALBUMS = 1, UI_COVERS_SONGS = 2, UI_COVERS_STATIONS = 4 };
 int covers_theme_parts(void);
 void flow_forget(int all);
@@ -1343,6 +1354,8 @@ int search_kind(int r, int64_t *id);
 uint32_t the_get(int r);
 void list_item(const level_t *l, int i, char *main, size_t mn, char *meta, size_t tn, int *playing);
 extern size_t g_row_title_len;
+extern const struct fill_sig *g_words_sig;
+void words_forget(void);
 extern const layout_t *g_look;
 extern const lv_font_t *g_row_font, *g_row_vfont;
 const layout_t *look_of(list_kind_t k);
@@ -1446,11 +1459,13 @@ int packs_getting(void);
 int packs_rows_now(pack_row_t *r);
 extern layout_t g_np_layout;
 void np_art_fresh(void);
+void hdr_art_refresh(void);
 void logo_forget(void);
 void render_np(void);
 void foot_refresh(void);   /* the footer said again, if it shows */
 void render_header_status(void);
 void playlists_load(level_t *l);
+void playlists_changed(void);
 int rename_load(int64_t id);
 int slot_under_pill(void);
 extern const char *const HOME[];

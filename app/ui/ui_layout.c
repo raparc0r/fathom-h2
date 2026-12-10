@@ -514,6 +514,17 @@ typedef struct {
     lv_color_t ink;
 } dial_look_t;
 
+/* A dot's square with the hand at an angle (the dot inside the dial's square, which is where it is now) */
+static void dial_dot(const lv_obj_t *o, const layout_elem_t *e, int tenths, lv_area_t *dot)
+{
+    lv_area_t a;
+    lv_obj_get_coords(o, &a);
+    float size = (float)lv_area_get_width(&a), cx = (float)a.x1 + size / 2.0f, cy = (float)a.y1 + size / 2.0f;
+    float rad = (float)tenths * (float)M_PI / 1800.0f, sx = sinf(rad), sy = -cosf(rad), r = size / 2.0f - (float)e->dot / 2.0f;
+    int x = (int)lroundf(cx + sx * r - (float)e->dot / 2.0f), y = (int)lroundf(cy + sy * r - (float)e->dot / 2.0f);
+    *dot = (lv_area_t){x, y, x + e->dot - 1, y + e->dot - 1};
+}
+
 static void dial_draw(lv_event_t *ev)
 {
     lv_obj_t *o = lv_event_get_current_target_obj(ev);
@@ -537,9 +548,8 @@ static void dial_draw(lv_event_t *ev)
         l.p2.x = (lv_value_precise_t)(cx + sx * r1); l.p2.y = (lv_value_precise_t)(cy + sy * r1);
         lv_draw_line(lv_event_get_layer(ev), &l);
     } else {
-        float r = size / 2.0f - (float)e->dot / 2.0f;    /* (the dot inside the square) */
-        int x = (int)lroundf(cx + sx * r - (float)e->dot / 2.0f), y = (int)lroundf(cy + sy * r - (float)e->dot / 2.0f);
-        lv_area_t dot = {x, y, x + e->dot - 1, y + e->dot - 1};
+        lv_area_t dot;
+        dial_dot(o, e, d->tenths, &dot);
         lv_draw_rect_dsc_t r2;
         lv_draw_rect_dsc_init(&r2);
         r2.bg_color = d->ink;
@@ -753,6 +763,18 @@ static void build_icons(lay_view_t *v, const layout_elem_t *e, lay_part_t *p)
     if (!v->icons) v->icons = p->obj;
 }
 
+/* A picture's one colour (not set: its own colours), set only when it changes: its `color`, in the
+ * states that hold, and the cover's, which changes with the song. */
+static void image_ink(lay_part_t *p, layout_color_t c)
+{
+    uint32_t ink = c.set ? 0xFF000000u | rgb(c) : 0;
+    if (ink == p->ink) return;
+    p->ink = ink;
+    lv_obj_t *o = p->strip ? p->strip : p->obj;
+    lv_obj_set_style_image_recolor(o, C(ink & 0xFFFFFF), 0);
+    lv_obj_set_style_image_recolor_opa(o, ink ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+}
+
 static void build_image(lay_view_t *v, const layout_elem_t *e, lay_part_t *p)
 {
     const lv_image_dsc_t *src = lay_picture(v->l, e->file);
@@ -783,11 +805,7 @@ static void build_image(lay_view_t *v, const layout_elem_t *e, lay_part_t *p)
         lv_obj_set_pos(p->obj, x, y);
         lv_obj_set_style_radius(p->obj, radius_of(e), 0);   /* (its corners cut: a still picture's) */
     }
-    if (e->color.set) {                        /* a picture in one colour, the theme's (a white heart in its accent) */
-        lv_obj_t *o = p->strip ? p->strip : p->obj;
-        lv_obj_set_style_image_recolor(o, C(rgb(e->color)), 0);
-        lv_obj_set_style_image_recolor_opa(o, LV_OPA_COVER, 0);
-    }
+    image_ink(p, e->color);                    /* a picture in one colour, the theme's (a white heart in its accent) */
     border_make(p->obj, e);
     p->file = src ? e->file : 0;
     part_at(p, x, y, w, h);
@@ -1263,12 +1281,20 @@ static void update_dial(lay_part_t *p, const layout_elem_t *e, const lay_values_
 {
     dial_look_t *d = lv_obj_get_user_data(p->obj);
     int at, max = source_at(val, e->source, &at);
+    /* (seeking: the song's place is the marker's, as the times are and a bar's marker is) */
+    if (e->source == LSRC_POSITION && val->marker >= 0 && max > 0) at = val->marker > max ? max : val->marker;
     lv_color_t ink = C(rgb(layout_color_in(e, LP_COLOR, val->flags, e->color)));
     int tenths = e->from * 10 + (max > 0 ? (int)((int64_t)(e->to - e->from) * 10 * at / max) : 0);
     if (d && (tenths != d->tenths || !lv_color_eq(ink, d->ink))) {   /* (moved: drawn again; not, not) */
+        /* a dot that only moved: where it was and where it is, not the whole square (a dial about
+         * a cover had the cover drawn again with every second of the song) */
+        int moved = e->hand != LHAND_NEEDLE && lv_color_eq(ink, d->ink);
+        lv_area_t dot;
+        if (moved) { dial_dot(p->obj, e, d->tenths, &dot); lv_obj_invalidate_area(p->obj, &dot); }
         d->tenths = tenths;
         d->ink = ink;
-        lv_obj_invalidate(p->obj);
+        if (moved) { dial_dot(p->obj, e, tenths, &dot); lv_obj_invalidate_area(p->obj, &dot); }
+        else lv_obj_invalidate(p->obj);
     }
 }
 
@@ -1276,6 +1302,7 @@ static void update_dial(lay_part_t *p, const layout_elem_t *e, const lay_values_
  * 0: it has none to show (one that can't be had: nothing) */
 static int update_image(const layout_t *l, lay_part_t *p, const layout_elem_t *e, const lay_values_t *val)
 {
+    image_ink(p, layout_color_in(e, LP_COLOR, val->flags, e->color));   /* (`color.paused`: it stayed as built) */
     uint16_t at = (uint16_t)layout_v_in(e, LP_FILE, val->flags, e->file);
     if (at != p->file) {
         const lv_image_dsc_t *src = lay_picture(l, at);

@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -28,6 +29,11 @@ void library_set_playlist_dir(library_t *lib, const char *dir)
 int library_playlist_writable(library_t *lib, int64_t id)
 {
     return (int)get_int_col(lib, "SELECT writable FROM playlists WHERE id=?1", id);
+}
+
+int library_playlist_missing(library_t *lib, int64_t id)
+{
+    return (int)get_int_col(lib, "SELECT nmissing FROM playlists WHERE id=?1", id);
 }
 
 int library_playlist_count_writable(library_t *lib)
@@ -322,15 +328,22 @@ int library_playlist_add(library_t *lib, int64_t id, const int64_t *tracks, int 
 
 int library_playlist_remove(library_t *lib, int64_t id, int pos)
 {
+    return library_playlist_remove_track(lib, id, pos, 0) < 0 ? -1 : 0;
+}
+
+int library_playlist_remove_track(library_t *lib, int64_t id, int pos, int64_t track)
+{
     if (edit_begin(lib, id)) return -1;
-    sqlite3_stmt *s = prep(lib->db, "DELETE FROM playlist_items WHERE playlist_id=? AND pos=?");
+    sqlite3_stmt *s = prep(lib->db, "DELETE FROM playlist_items WHERE playlist_id=? AND pos=? AND (?3 = 0 OR track_id=?3)");
     int ok = s != NULL;
     if (ok) {
         sqlite3_bind_int64(s, 1, id);
         sqlite3_bind_int(s, 2, pos);
+        sqlite3_bind_int64(s, 3, track);
         ok = sqlite3_step(s) == SQLITE_DONE;
     }
     sqlite3_finalize(s);
+    int gone = ok && sqlite3_changes(lib->db) == 0;
     /* the songs after it one place up: two statements for the whole list, through
      * negative positions (none of them taken), so no two rows meet on the way */
     if (ok && sqlite3_changes(lib->db) > 0) {
@@ -349,7 +362,8 @@ int library_playlist_remove(library_t *lib, int64_t id, int pos)
                                       " WHERE playlist_id=?1) WHERE id=?1", id) == 0;
     }
     if (edit_end(lib, ok)) return -1;
-    return written(lib, id);
+    if (written(lib, id)) return -1;
+    return gone && track ? 1 : 0;
 }
 
 int library_playlist_move_rows(library_t *lib, int64_t id, int pos, int dir)
@@ -384,13 +398,17 @@ static void playlist_path(library_t *lib, const char *name, const char *keep, ch
 {
     char fname[256];
     size_t w = 0;
-    for (const char *c = name; *c && w + 1 < sizeof fname; c++)
-        fname[w++] = (*c == '/' || *c == '\\' || *c == ':') ? '-' : *c;
+    for (const char *c = name; *c && w + 1 < sizeof fname; c++)   /* (what the card's FAT refuses in a name: "?" can be typed) */
+        fname[w++] = ((unsigned char)*c < ' ' || strchr("/\\:?*\"<>|", *c)) ? '-' : *c;
     fname[w] = '\0';
+    struct stat ks;
+    int have_keep = keep && stat(keep, &ks) == 0;
     for (int n = 1; n < 100; n++) {
         if (n == 1) snprintf(out, cap, "%s/%s.m3u8", lib->pl_dir, fname);
         else snprintf(out, cap, "%s/%s %d.m3u8", lib->pl_dir, fname, n);
         if ((keep && !strcmp(out, keep)) || access(out, F_OK) != 0) return;
+        struct stat os;   /* (FAT's names don't mind case: "rock" to "Rock" finds the file itself) */
+        if (have_keep && !strcasecmp(out, keep) && stat(out, &os) == 0 && os.st_ino == ks.st_ino && os.st_dev == ks.st_dev) return;
     }
 }
 
@@ -406,23 +424,37 @@ int library_playlist_rename(library_t *lib, int64_t id, const char *name)
     sqlite3_finalize(q);
     if (!old[0]) return -1;
     playlist_path(lib, name, old, path, sizeof path);
-    if (strcmp(path, old) && rename(old, path)) return -1;
     char sort[256];
     playlist_sort_key(path, sort, sizeof sort);
+    /* The rows first, in one transaction, then the file: a write that fails
+     * (a scan holding the lock) leaves the file as it was, not renamed with
+     * the old name's row still pointing at it (a second playlist next scan). */
+    if (sqlite3_exec(lib->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) return -1;
     sqlite3_stmt *u = prep(lib->db, "UPDATE playlists SET path=?, name=?, sort=? WHERE id=?");
-    if (!u) return -1;
-    sqlite3_bind_text(u, 1, path, -1, SQLITE_STATIC);
-    sqlite3_bind_text(u, 2, name, -1, SQLITE_STATIC);
-    sqlite3_bind_text(u, 3, sort, -1, SQLITE_STATIC);
-    sqlite3_bind_int64(u, 4, id);
-    sqlite3_step(u);
-    sqlite3_finalize(u);
-    sqlite3_stmt *f = prep(lib->db, "UPDATE favs SET key=?1 WHERE kind=3 AND key=?2");   /* (a favourite stays one) */
+    int ok = u != NULL;
+    if (u) {
+        sqlite3_bind_text(u, 1, path, -1, SQLITE_STATIC);
+        sqlite3_bind_text(u, 2, name, -1, SQLITE_STATIC);
+        sqlite3_bind_text(u, 3, sort, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(u, 4, id);
+        ok = sqlite3_step(u) == SQLITE_DONE;
+        sqlite3_finalize(u);
+    }
+    sqlite3_stmt *f = ok ? prep(lib->db, "UPDATE favs SET key=?1 WHERE kind=3 AND key=?2") : NULL;   /* (a favourite stays one) */
     if (f) {
         sqlite3_bind_text(f, 1, path, -1, SQLITE_STATIC);
         sqlite3_bind_text(f, 2, old, -1, SQLITE_STATIC);
-        sqlite3_step(f);
+        ok = sqlite3_step(f) == SQLITE_DONE;
         sqlite3_finalize(f);
+    } else ok = 0;
+    int moved = ok && strcmp(path, old);
+    if (!ok || (moved && rename(old, path))) {
+        sqlite3_exec(lib->db, "ROLLBACK", NULL, NULL, NULL);
+        return -1;
+    }
+    if (db_commit(lib->db)) {
+        if (moved) rename(path, old);   /* (back: the rows still say the old name) */
+        return -1;
     }
     return written(lib, id);   /* #PLAYLIST: the new name */
 }

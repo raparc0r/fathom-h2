@@ -45,7 +45,7 @@ typedef struct {
     int ctrl;                 /* the commands' end */
     int drain_ms;             /* how long a Drain takes */
     pthread_t th;
-    volatile int drains, drops;
+    _Atomic int drains, drops;
 } fake_t;
 
 static void *fake_run(void *arg)

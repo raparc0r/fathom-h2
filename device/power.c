@@ -84,6 +84,7 @@ void power_off(const char *why)
 static struct { uint32_t s; int pct; } g_bat_hist[BAT_HIST];   /* when each percentage was first seen */
 static int g_bat_n, g_bat_low = -1;   /* (g_bat_low: the lowest since on power, batlog_used_step) */
 int g_bat_pct = -1;
+static int g_bat_mv;    /* the battery's voltage at the last reading (mV), 0: not read */
 
 static void battery_track(int pct, int on_power)
 {
@@ -160,6 +161,7 @@ void poll_battery(lv_timer_t *t)
      * was asked at the third alone, and the H2 ran on until the PMIC cut it,
      * mid-write. (power_off does nothing while one is under way.) */
     int no_volt = sysfile_line(HW_BATTERY "voltage_now", volt, sizeof volt);
+    g_bat_mv = no_volt ? 0 : (int)(atol(volt) / 1000);
     batlog_low_step(&low_count, have_status ? status : NULL, no_volt ? NULL : volt, LOW_BATTERY_UV);
     if (low_count >= 3) power_off("Battery empty: powering off");
 }
@@ -174,6 +176,7 @@ void battery_log_poll(void)
     int f = (g_charging ? BL_CHARGING : 0) | (g_screen_on ? BL_SCREEN : 0) | (n.playing ? BL_PLAYING : 0) |
             (wifi_available() && wifi_on() ? BL_WIFI : 0) | (bt_available() && bt_on() ? BL_BT : 0) | out << BL_OUT_SHIFT;
     batlog_note(&g_batlog, clock_s(), g_bat_pct, f);
+    batlog_volt(&g_batlog, clock_s(), g_bat_mv);
 }
 
 /* ---- charging mode ----

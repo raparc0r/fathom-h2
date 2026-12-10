@@ -608,6 +608,11 @@ static int uni_ov_pending;      /* which of the two is up */
 
 void uninstall_overlay_close(void) { overlay_close(&S.uni_ov); }
 
+static void uninstall_overlay(void);
+
+/* Back on Uninstall's page (a question that came over it answered): its screen again, if it had one */
+void uninstall_overlay_again(void) { uninstall_overlay(); }
+
 static void uninstall_overlay(void)
 {
     level_t *l = &S.stack[S.depth - 1];
@@ -625,7 +630,7 @@ static void uninstall_overlay(void)
     lv_obj_t *body = text_block(col, S.f->body, t->text, UI_W - 32);
     /* (each text on one line: tools/lang/strings.py reads them so) */
     static const char *const ready = "The player restarts into HiBy's recovery, which puts HiBy's firmware back. Don't turn it off meanwhile.";
-    static const char *const where = "Get the firmware (.upt) from the maker's website, your version or newer, and put it at the top of the card or in Music.";
+    static const char *const where = "Get the firmware (.upt) from the maker's website, your version or newer, and put it at the top of the card (not in Music).";
     lv_label_set_text(body, tr(pending ? ready : where));
     lv_obj_t *hint = text_block(S.uni_ov, S.f->meta, t->text_muted, UI_W - 32);
     lv_label_set_text(hint, tr(pending ? "<Play> restarts, <Back> cancels" : "<Play> looks again"));
@@ -858,6 +863,7 @@ void ui_set_radio_art(const uint16_t *px)
     S.radio_art = px != NULL;
     logo_forget();                         /* (art_px holds the song's cover, or did: the station's logo read again when it's its turn) */
     if (S.now_playing_view && S.now.radio) render(R_CONTENT);
+    else hdr_art_refresh();                /* (a header in the cover's colours, over a list) */
 }
 
 /* The toast with its text (translated already) in font, in the theme's look and place: its room
@@ -930,7 +936,9 @@ void ui_level(const char *text, int value, int max, const char *value_text)
         lv_obj_align(S.lvl_bar, LV_ALIGN_BOTTOM_LEFT, 16, -12);
     }
     popup_style(S.lvl, S.lvl_lbl, popup_font(S.f->meta));
-    bar_style(S.lvl_bar, t->bg);
+    /* (its track and its lit part: the theme's [popup] bar_bg and bar_color, else the background and the accent) */
+    bar_style(S.lvl_bar, popup_rgb(t->popup.has_bar_bg, t->popup.role_bar_bg, t->popup.bar_bg, t->bg));
+    lv_obj_set_style_bg_color(S.lvl_bar, C(popup_rgb(t->popup.has_bar_color, t->popup.role_bar_color, t->popup.bar_color, t->signal)), LV_PART_INDICATOR);
     lv_bar_set_range(S.lvl_bar, 0, max);
     lv_bar_set_value(S.lvl_bar, value, LV_ANIM_OFF);
     if (value_text) lv_label_set_text_fmt(S.lvl_lbl, "%s  %s", tr(text), value_text);
@@ -963,3 +971,4 @@ void ui_volume(int value, int max, int cdb, const char *text, int shown)
 }
 
 int ui_test_level_shown(void) { return S.lvl && !lv_obj_has_flag(S.lvl, LV_OBJ_FLAG_HIDDEN); }
+int ui_test_uninstall_screen(void) { return S.uni_ov != NULL; }

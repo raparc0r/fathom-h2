@@ -59,7 +59,7 @@ static void changed_locked(void) { U.seq++; }
 static void set_state(int state, uint64_t total)
 {
     pthread_mutex_lock(&U.mu);
-    if (!U.abort) {
+    if (!flag_get(&U.abort)) {
         U.st.state = state;
         U.st.done = 0;
         U.st.total = total;
@@ -143,7 +143,7 @@ static void *check_thread(void *arg)
         return NULL;
     }
     snprintf(U.st.latest, sizeof U.st.latest, "%s", r.tag);
-    if (U.abort) U.st.state = UI_UPD_IDLE;
+    if (flag_get(&U.abort)) U.st.state = UI_UPD_IDLE;
     else if (err == UPDATE_ERR_NET) fail_locked(err, netclock_unset() ? netclock_why(NULL) : NULL);   /* (HTTPS needs the date: asked for) */
     else if (err) fail_locked(err, NULL);
     else if (r.tag[0] && !update_is_newer(r.tag, U.st.current)) U.st.state = UI_UPD_LATEST;
@@ -197,7 +197,7 @@ static void *download_thread(void *arg)
     /* (no more than GitHub's size: it's exact, and a byte more is already damaged) */
     int64_t got = http_download_retry_cap(r->url, U.zip, (uint64_t)r->size, dl_progress, NULL, &U.abort);
     fprintf(stderr, "update: %s: %lld of %lld bytes\n", r->url, (long long)got, (long long)r->size);
-    if (U.abort) { err = UPDATE_ERR_CANCELLED; goto out; }
+    if (flag_get(&U.abort)) { err = UPDATE_ERR_CANCELLED; goto out; }
     /* the card, not the network (the room was reckoned before, but other things are written meanwhile) */
     if (got == HTTP_ERR_FULL) { err = UPDATE_ERR_SPACE; why = N_("The card is nearly full"); goto out; }
     if (got == HTTP_ERR_WRITE) { err = UPDATE_ERR_WRITE; goto out; }
@@ -208,7 +208,7 @@ static void *download_thread(void *arg)
         char hex[65];
         set_state(UI_UPD_VERIFYING, (uint64_t)r->size);
         if (update_file_sha256(U.zip, hex, progress, NULL, &U.abort)) {
-            err = U.abort ? UPDATE_ERR_CANCELLED : UPDATE_ERR_WRITE;
+            err = flag_get(&U.abort) ? UPDATE_ERR_CANCELLED : UPDATE_ERR_WRITE;
             goto out;
         }
         if (strcmp(hex, r->sha256)) {
@@ -225,10 +225,13 @@ static void *download_thread(void *arg)
     err = update_stage(U.zip, U.stage, progress, NULL, &U.abort);
     unlink(U.zip);                   /* (its room is the kernel copy's at the install) */
     fprintf(stderr, "update: staged %s: %s\n", r->tag, err ? update_error_text(err) : "ok");
-out:
-    if (err != UPDATE_OK || nospace || U.abort) update_remove_tree(U.stage);
+out:;
+    /* (asked once: a cancel that came between two askings left the unpacked update on the card,
+     * megabytes of it, and offered the update again as if it had been removed) */
+    int cancelled = err == UPDATE_ERR_CANCELLED || flag_get(&U.abort);
+    if (err != UPDATE_OK || nospace || cancelled) update_remove_tree(U.stage);
     pthread_mutex_lock(&U.mu);
-    if (err == UPDATE_ERR_CANCELLED || U.abort) U.st.state = UI_UPD_AVAILABLE;   /* (offered again) */
+    if (cancelled) U.st.state = UI_UPD_AVAILABLE;   /* (offered again) */
     else if (err) fail_locked(err, why);
     else if (nospace) no_space_locked(need);
     else U.st.state = UI_UPD_READY;
@@ -301,7 +304,7 @@ static int run_locked(void *(*fn)(void *))
 {
     if (U.running) return 0;
     U.running = 1;
-    U.abort = 0;
+    flag_set(&U.abort, 0);
     if (thread_detached(fn, NULL, 0)) { U.running = 0; return 0; }
     return 1;
 }
@@ -361,13 +364,13 @@ void updater_do(int what)
         break;
     case UI_UPD_CANCEL:
         if (s >= UI_UPD_DOWNLOADING && s <= UI_UPD_UNPACKING) {
-            U.abort = 1;                                 /* the worker cleans up */
+            flag_set(&U.abort, 1);                                 /* the worker cleans up */
             U.st.state = UI_UPD_AVAILABLE;
         } else if (s == UI_UPD_READY) {
             U.st.state = UI_UPD_AVAILABLE;
             run_locked(discard_thread);
         } else if (s == UI_UPD_CHECKING) {
-            U.abort = 1;
+            flag_set(&U.abort, 1);
         }
         break;
     case UI_UPD_INSTALL:

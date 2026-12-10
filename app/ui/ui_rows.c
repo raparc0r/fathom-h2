@@ -62,6 +62,7 @@ static void rows_set_shown(void);
 void rows_build(void)
 {
     stop_list_anims();
+    words_forget();                              /* (other objects in the slots now) */
     covers_free();                              /* (their pictures are the old rows') */
     if (g_kept.theme_gen != S.theme_gen) row_set_drop(&g_kept);   /* (another theme's) */
     int keep_current = g_rows_look && g_rows_look != g_look && g_rows_gen == S.theme_gen && S.rows_box;
@@ -194,7 +195,8 @@ void rows_build(void)
         lv_obj_set_flex_flow(S.row_wheel[j], LV_FLEX_FLOW_ROW);
         lv_obj_set_flex_align(S.row_wheel[j], LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_set_style_pad_column(S.row_wheel[j], 2, 0);
-        lv_obj_align(S.row_wheel[j], LV_ALIGN_RIGHT_MID, -8 - g_look->list.text_right, 0);   /* ([list] text_right: clear of it too) */
+        /* ([list] text_right: clear of it too; never past the row's edge: -9 and -10 put it 1 and 2 px over) */
+        lv_obj_align(S.row_wheel[j], LV_ALIGN_RIGHT_MID, g_look->list.text_right > -8 ? -8 - g_look->list.text_right : 0, 0);
         for (int w = 0; w < 3; w++) {
             S.row_ch[j][w] = lv_label_create(S.row_wheel[j]);
             lv_obj_set_style_text_align(S.row_ch[j][w], LV_TEXT_ALIGN_CENTER, 0);
@@ -369,6 +371,8 @@ static void line_place(int j, const lv_font_t *f)
     }
 }
 
+static int g_words_again;   /* row_sel_look's fill: the words its slot was filled with may do (slot_words) */
+
 /* [selection] bold, size and indent: the selected row's name in its own font, its words moved right
  * (inside the room they have, so a name cut with "..." is cut sooner, not pushed past its
  * value); the others as the list has them. Changed only where they differ. */
@@ -394,7 +398,9 @@ void row_sel_look(int j, int sel)
         int n = list_count(l);
         struct page_ctx c;
         page_ctx_of(l, n, &c);
+        g_words_again = 1;                      /* (its words as the fill read them: no read again) */
         fill_slot(l, n, j, &c);
+        g_words_again = 0;
     }
 }
 
@@ -559,7 +565,7 @@ static void slot_swatch(const level_t *l, int i, int j, int *x)
 
 int g_rows_full;   /* (tests: every row filled at every step, as before rows_move) */
 int g_rows_moved;  /* (tests: how many fills moved the rows rather than filling them all) */
-void ui_test_rows_full(int on) { g_rows_full = on; memset(&S.fill_sig, 0, sizeof S.fill_sig); }
+void ui_test_rows_full(int on) { g_rows_full = on; memset(&S.fill_sig, 0, sizeof S.fill_sig); words_forget(); }
 int ui_test_rows_moved(void) { return g_rows_moved; }
 
 /* Each slot's state, as text: what rows_move must carry with a row (tests compare
@@ -645,6 +651,62 @@ void page_ctx_of(const level_t *l, int n, struct page_ctx *c)
     c->num_w = num_col(l, n);                      /* the rows' numbers' column (0: none) */
 }
 
+/* ---------- the words each slot was filled with ----------
+ * [selection] bold (Side A, Side B, Nocturne, Hifi system): at each turn of the wheel the
+ * row that leaves the pill and the one that comes under it change font and are laid out
+ * again (row_sel_look), and that was a fill: each one's words read from the library again,
+ * two reads a step. Their words as they were read are kept with their slot (turned with the
+ * rows by rows_move) and taken again while the rows show the same fill of the same list
+ * (fill_sig but for top and sel: what rows_move goes by to keep a row's words). */
+static struct kept_words {
+    int i, playing;                /* (i: -1, nothing kept) */
+    size_t title_len;
+    struct fill_sig sig;
+    char main[256], meta[128];
+} g_kw[SLOTS_MAX];
+static unsigned char g_kw_of[SLOTS_MAX];          /* slot -> its entry in g_kw */
+const struct fill_sig *g_words_sig;              /* the fill render_list is making (NULL: none) */
+static unsigned g_words_kept_n;                  /* (tests: how many fills took kept words) */
+unsigned ui_test_words_kept(void) { return g_words_kept_n; }
+
+static int sig_same_rows(const struct fill_sig *a, const struct fill_sig *b)
+{
+    return a->l == b->l && a->kind == b->kind && a->parent == b->parent && a->parent2 == b->parent2 &&
+           a->track == b->track && a->album == b->album && a->ids == b->ids && a->n == b->n &&
+           a->active == b->active && a->moving == b->moving && a->theme_gen == b->theme_gen &&
+           a->lib_gen == b->lib_gen;
+}
+
+void words_forget(void)
+{
+    for (int j = 0; j < SLOTS_MAX; j++) { g_kw_of[j] = (unsigned char)j; g_kw[j].i = -1; }
+}
+
+static void slot_words(const level_t *l, int i, int j, char *main, size_t mn, char *meta, size_t tn, int *playing)
+{
+    struct kept_words *k = &g_kw[g_kw_of[j]];
+    if (g_words_again && k->i == i && library_backed(l->kind) && S.fill_sig.l == l &&
+        sig_same_rows(&k->sig, &S.fill_sig)) {
+        snprintf(main, mn, "%s", k->main);
+        snprintf(meta, tn, "%s", k->meta);
+        *playing = k->playing;
+        g_row_title_len = k->title_len;
+        g_words_kept_n++;
+        return;
+    }
+    row_words(l, i, main, mn, meta, tn, playing, ui_text_list(l->kind));
+    k->i = -1;
+    /* (kept only from render_list's fills of the library's lists: their rows say only what the
+     * library says, and the fill's sig is what they were read under) */
+    if (!g_words_sig || !library_backed(l->kind) || strlen(main) >= sizeof k->main || strlen(meta) >= sizeof k->meta) return;
+    memcpy(k->main, main, strlen(main) + 1);
+    memcpy(k->meta, meta, strlen(meta) + 1);
+    k->playing = *playing;
+    k->title_len = g_row_title_len;
+    k->sig = *g_words_sig;
+    k->i = i;
+}
+
 /* Slot j's row: what row l->top + j - 1 of the list says, its picture, its marks */
 void fill_slot(const level_t *l, int n, int j, const struct page_ctx *c)
 {
@@ -665,7 +727,7 @@ void fill_slot(const level_t *l, int n, int j, const struct page_ctx *c)
     char main[256], meta[128];
     int playing;
     long tw = g_scroll.on ? (long)clock_us() : 0;
-    row_words(l, i, main, sizeof main, meta, sizeof meta, &playing, ui_text_list(l->kind));
+    slot_words(l, i, j, main, sizeof main, meta, sizeof meta, &playing);
     size_t title_len = g_row_title_len;      /* (a song by one of several artists: its artist after the title) */
     if (title_len >= strlen(main) || strncmp(main + title_len, " \xC2\xB7 ", 4)) title_len = 0;
     if (tw) g_scroll.words_us += (long)clock_us() - tw;
@@ -695,6 +757,8 @@ void fill_slot(const level_t *l, int n, int j, const struct page_ctx *c)
     if (tp) g_scroll.pics_us += (long)clock_us() - tp;
     slot_icon(l, i, j, playing, blank, &x);
     slot_swatch(l, i, j, &x);
+    /* ([list] plain_left: a row with nothing before its words, in a list whose pictures stand at the row's edge) */
+    if (x == S.text_x0 && g_look->list.plain_left != LAYOUT_TEXT_LEFT_STD) x = g_look->list.plain_left;
 
     int typing = is_typing_row(l, i), live = typing && typing_on(&S.stack[S.depth - 1]);
     show(S.row_wheel[j], live);
@@ -869,6 +933,7 @@ int rows_move(int d)
 #define ROT(f) rot_slots(S.f, sizeof S.f[0], d);
     SLOT_FIELDS(ROT)
 #undef ROT
+    rot_slots(g_kw_of, sizeof g_kw_of[0], d);      /* (the words each row was filled with go with it) */
     for (int j = 0; j < n; j++) {
         int from = ((j + d) % n + n) % n, dy = (j - from) * ROW_PITCH;
         lv_obj_set_y(S.row[j], j * ROW_PITCH);

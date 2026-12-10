@@ -10,7 +10,7 @@
 # (also after a lighttpd that died), what it reads there root's and its
 # group's, its configuration naming the user, the folder and paths in it.
 # Against a root made here, with stand-ins for lighttpd, mdnsd, pidof, mount,
-# umount and chown.
+# umount, chown and start-stop-daemon.
 #   sh tests/test_fathom_share.sh    (under dash too, when there is one)
 set -u
 . "$(dirname "$0")/lib.sh"
@@ -74,7 +74,19 @@ cat > $T/bin/chown <<X
 #!/bin/sh
 echo "\$*" >> $T/st/chown
 X
-chmod +x $S/usr/sbin/lighttpd $S/usr/sbin/mdnsd $T/bin/pidof $T/bin/mount $T/bin/umount $T/bin/chown
+# start-stop-daemon -S -c USER -x PROGRAM -- ARGS: the user noted, then it
+# becomes the program (as BusyBox's does without -b: the same pid)
+cat > $T/bin/start-stop-daemon <<X
+#!/bin/sh
+u=; x=
+while [ \$# -gt 0 ]; do
+    case "\$1" in -S) ;; -c) u=\$2; shift ;; -x) x=\$2; shift ;; --) shift; break ;; *) exit 2 ;; esac
+    shift
+done
+echo "\$u" >> $T/st/ssd
+exec "\$x" "\$@"
+X
+chmod +x $S/usr/sbin/lighttpd $S/usr/sbin/mdnsd $T/bin/pidof $T/bin/mount $T/bin/umount $T/bin/chown $T/bin/start-stop-daemon
 PATH=$T/bin:$PATH
 
 share() { echo secret | sh $T/fathom-share "$1" $R/mnt/sd/Music 2>> $T/st/err; }   # (the folder named: "${2:-/mnt/sd/Music}" is not rooted)
@@ -87,6 +99,8 @@ lighttpd_alive() { [ -f $RUN/lighttpd.pid ] && kill -0 "$(cat $RUN/lighttpd.pid)
 REAL=$(cd $RUN && pwd -P)
 bound() { grep -q " $REAL/$1 " $R/proc/mounts; }
 conf() { grep -qxF "$1" $RUN/lighttpd.conf; }
+UPM=$R/mnt/sd/Music/.fathom-uploads
+mkdir -p $UPM && : > $UPM/up-x1y2z3 && : > $R/mnt/sd/Music/song.flac   # (an upload a power cut left)
 on
 check "on: on" '[ "$(cat $T/st/out)" = on ]'
 check "on: lighttpd and one mdnsd" 'lighttpd_alive && [ $(mdnsds) = 1 ]'
@@ -103,8 +117,33 @@ check "on: the paths it reads in there" \
 check "on: the pid file outside it (written as root, before)" 'conf "server.pid-file = \"$RUN/lighttpd.pid\""'
 check "on: the password in, root's and its group's; the key not copied (read from the card, as root)" \
     '[ "$(cat $RUN/users)" = fathom:secret ] && grep -qx "root:www-data $RUN/users" $T/st/chown && [ ! -e $RUN/drive.key ]'
+check "on: mdnsd as nobody, its service file readable by it" \
+    '[ "$(tail -1 $T/st/ssd)" = nobody:nobody ] && [ "$(ls -l $RUN/mdns.d/webdav.service | cut -c1-10)" = -rw-r--r-- ]'
 check "on: the logs and the database's folder its own" 'grep -qx "www-data:www-data $RUN/access.log $RUN/error.log $RUN/db" $T/st/chown'
+check "on: the uploads folder in the music folder, emptied" '[ -d $UPM ] && [ -z "$(ls -A $UPM)" ]'
+: > $UPM/up-cut123
 check "off: off" '[ "$(share off)" = off ]'
+check "off: the uploads folder gone, the music beside it kept" '[ ! -e $UPM ] && [ -f $R/mnt/sd/Music/song.flac ]'
+# something someone put in the folder (a computer shows it) isn't deleted, at on or off
+mkdir -p $UPM/Album && : > $UPM/Album/01.flac && : > $UPM/notes.txt && : > $UPM/up-a1b2c3
+on
+check "on: only lighttpd's files emptied from it" '[ -f $UPM/Album/01.flac ] && [ -f $UPM/notes.txt ] && [ ! -e $UPM/up-a1b2c3 ]'
+: > $UPM/up-cut456
+check "off: off" '[ "$(share off)" = off ]'
+check "off: lighttpd's file gone, what was put there kept" '[ ! -e $UPM/up-cut456 ] && [ -f $UPM/Album/01.flac ] && [ -f $UPM/notes.txt ]'
+rm -r "${UPM:?}"
+# a power cut while an upload was renamed into place (marked up-XXXXXX.mv: FAT may
+# have it and the song on the same clusters): left alone, at on and at off; a
+# mark whose file is gone is deleted; an unmarked one beside it still is
+mkdir -p $UPM && : > $UPM/up-mid111 && : > $UPM/up-mid111.mv && : > $UPM/up-old222.mv && : > $UPM/up-cut333
+on
+check "on: the one caught mid-move kept, with its mark; a stray mark and a cut one gone" \
+    '[ -f $UPM/up-mid111 ] && [ -f $UPM/up-mid111.mv ] && [ ! -e $UPM/up-old222.mv ] && [ ! -e $UPM/up-cut333 ]'
+check "off: off" '[ "$(share off)" = off ]'
+check "off: the one caught mid-move still kept, so the folder too" '[ -f $UPM/up-mid111 ] && [ -f $UPM/up-mid111.mv ]'
+check "on and off: each said so in the log" '[ "$(grep -c "left up-mid111: it was being moved" $T/st/err)" = 2 ]'
+: > $T/st/err                                    # (said on purpose: not for the last check)
+rm -r "${UPM:?}"
 check "off: no mdnsd, no lighttpd" '[ $(mdnsds) = 0 ] && ! lighttpd_alive'
 check "off: all four let go of, the password gone" '! bound music && ! bound upload && ! bound dev/null && ! bound dev/random && [ ! -e $RUN/users ]'
 check "off: the music folder itself untouched" '[ -d $R/mnt/sd/Music ]'

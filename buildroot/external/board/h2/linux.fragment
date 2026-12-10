@@ -303,3 +303,8 @@ CONFIG_CFG80211_CERTIFICATION_ONUS=y
 # (cu1000-neo's "earlycon" does nothing here: the device tree names no stdout-path, and
 # the kernel logs "Malformed early option 'earlycon'" at every boot)
 CONFIG_CMDLINE="clk_ignore_unused"
+# The kernel's own sampling profiler (/proc/profile), for where a scan's system time goes:
+# nothing is allocated unless linux_cmdline.txt asks with profile=N (N=5: 32-byte
+# buckets, ~0.6 MB of RAM on that boot only). Read it with tools/kprofile.py and the
+# build's System.map.
+CONFIG_PROFILING=y

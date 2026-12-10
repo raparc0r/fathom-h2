@@ -43,8 +43,11 @@ static void volume_show(int raw)
     char t[32];
     int tenths = (raw - g_mix.max) * 5;                 /* 0.5 dB per step below max */
     if (raw <= g_mix.min) snprintf(t, sizeof t, "%s", tr("muted"));
-    else snprintf(t, sizeof t, "%s%d.%d dB%s", tenths < 0 ? "-" : "", abs(tenths) / 10, abs(tenths) % 10,
-                  vol_limit() && raw >= hp_cap() ? tr(" (limit)") : "");
+    else {
+        int lim = vol_limit() && raw >= hp_cap();   /* (" " outside the text: a language file can't hold a leading space) */
+        snprintf(t, sizeof t, "%s%d.%d dB%s%s", tenths < 0 ? "-" : "", abs(tenths) / 10, abs(tenths) % 10,
+                 lim ? " " : "", lim ? tr("(limit)") : "");
+    }
     ui_volume(raw - g_mix.min, g_mix.max - g_mix.min, (raw - g_mix.max) * 50, t, 1);   /* (0.5 dB a step) */
 }
 
@@ -114,7 +117,8 @@ void volume_step(int dir)
     if (out_router_on_bt()) {               /* the headphones' own volume (AVRCP), or bluez-alsa's */
         int v = bt_volume_step(dir);
         char t[48];
-        snprintf(t, sizeof t, "%d%%%s", (v * 100 + 63) / 127, bt_limit_pct() < 100 && v >= bt_cap() ? tr(" (limit)") : "");
+        int lim = bt_limit_pct() < 100 && v >= bt_cap();
+        snprintf(t, sizeof t, "%d%%%s%s", (v * 100 + 63) / 127, lim ? " " : "", lim ? tr("(limit)") : "");
         ui_volume(v, 127, UI_VOLUME_NO_DB, t, 1);
         return;
     }
@@ -221,8 +225,9 @@ static void usb_volume_step(int dir)
     usb_volume_apply();
     char t[64];
     long a = labs(g_usb_cdb);
-    snprintf(t, sizeof t, "%s%ld.%ld dB%s", g_usb_cdb < 0 ? "-" : "", a / 100, (a % 100) / 10,
-             vol_limit() && g_usb_cdb >= cap ? tr(" (limit)") : "");
+    int lim = vol_limit() && g_usb_cdb >= cap;
+    snprintf(t, sizeof t, "%s%ld.%ld dB%s%s", g_usb_cdb < 0 ? "-" : "", a / 100, (a % 100) / 10, lim ? " " : "",
+             lim ? tr("(limit)") : "");
     ui_volume((int)(g_usb_cdb - g_usb_lo), (int)(g_usb_hi - g_usb_lo), (int)g_usb_cdb, t, 1);
     char rec[24];
     snprintf(rec, sizeof rec, "%ld", g_usb_cdb);
@@ -736,10 +741,13 @@ int hook_signal_path(int i, char *label, size_t lc, char *value, size_t vc)
     case 0:
         if (!playing) { snprintf(value, vc, "%s", tr("Nothing playing")); break; }
         fmt_khz(k, sizeof k, st.fmt.rate);
-        if (!strncmp(st.fmt.codec, "DSD", 3))       /* the rate is the PCM's (or DoP's) */
-            snprintf(value, vc, "%s as %s %s%s", st.fmt.codec, st.fmt.dop ? "DoP" : "PCM", k, st.fmt.channels == 1 ? tr(" mono") : "");
-        else if (st.fmt.bits) snprintf(value, vc, "%s %u-bit %s%s", st.fmt.codec, st.fmt.bits, k, st.fmt.channels == 1 ? tr(" mono") : "");
-        else snprintf(value, vc, "%s %s%s", st.fmt.codec, k, st.fmt.channels == 1 ? tr(" mono") : "");
+        {
+            int mono = st.fmt.channels == 1;          /* (" mono": the space outside the text, which a language file can't start with) */
+            if (!strncmp(st.fmt.codec, "DSD", 3))       /* the rate is the PCM's (or DoP's) */
+                snprintf(value, vc, "%s as %s %s%s%s", st.fmt.codec, st.fmt.dop ? "DoP" : "PCM", k, mono ? " " : "", mono ? tr("mono") : "");
+            else if (st.fmt.bits) snprintf(value, vc, "%s %u-bit %s%s%s", st.fmt.codec, st.fmt.bits, k, mono ? " " : "", mono ? tr("mono") : "");
+            else snprintf(value, vc, "%s %s%s%s", st.fmt.codec, k, mono ? " " : "", mono ? tr("mono") : "");
+        }
         break;
     case 1:
         if (pure) snprintf(value, vc, "%s", tr("Bypassed"));

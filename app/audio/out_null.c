@@ -7,7 +7,7 @@
 
 #include "audio/output.h"
 
-static int n_open(void *ctx, const audio_format_t *fmt) { out_null_stats_t *s = ctx; s->fmt = *fmt; s->opens++; return 0; }
+static int n_open(void *ctx, const audio_format_t *fmt) { out_null_stats_t *s = ctx; s->fmt = *fmt; s->bits = (int)fmt->bits; s->opens++; return 0; }
 /* Each write takes a moment too (a real output makes the playback thread
  * wait): that thread is real-time on the H2, and one that never waited kept
  * every other thread of a test off its one core until the track's end. */

@@ -1,0 +1,46 @@
+From: Fathom <fathom@localhost>
+Subject: [PATCH] drm/tiny: x1000-slcd: no frame-sized transmit buffer with DMA
+
+mipi_dbi_dev_init() allocates a transmit buffer of a whole RGB565 frame
+(320 x 240 x 2: 150 KB), which kmalloc takes as an order-6 block: 256 KiB
+of contiguous, unmovable memory for the driver's life. Only the CPU-driven
+fallback (no DMA buffer at probe) uses it; with the frame DMA, frames go
+through the two shadow frames and nothing reads or writes tx_buf. On the
+H2 (24 MiB of RAM) that is about 1 % of the memory, kept for nothing.
+
+Do what mipi_dbi_dev_init() does (RGB565 and XRGB8888, preferred depth
+16), with a token buffer when DMA is there.
+---
+--- a/drivers/gpu/drm/tiny/x1000-slcd.c
++++ b/drivers/gpu/drm/tiny/x1000-slcd.c
+@@ -977,6 +977,12 @@
+ /* 2.4" 320x240 landscape panel (about 49 x 37 mm) */
+ static const struct drm_display_mode x1000_slcd_mode = {
+ 	DRM_SIMPLE_MODE(320, 240, 49, 37),
++};
++
++/* What mipi_dbi_dev_init() offers: RGB565, and XRGB8888 converted (fbcon) */
++static const uint32_t x1000_slcd_formats[] = {
++	DRM_FORMAT_RGB565,
++	DRM_FORMAT_XRGB8888,
+ };
+ 
+ /*
+@@ -1117,7 +1123,16 @@
+ 	dbidev->dbi.command = x1000_slcd_command;
+ 	dbidev->dbi.swap_bytes = true;		/* 8-bit bus: RGB565 high byte first */
+ 
+-	ret = mipi_dbi_dev_init(dbidev, &x1000_slcd_pipe_funcs, &x1000_slcd_mode, 0);
++	/*
++	 * mipi_dbi_dev_init() as it is, but its transmit buffer (a frame, 150 KB:
++	 * 256 KiB of unmovable pages from kmalloc) is only for the CPU-driven
++	 * fallback: with the frame DMA, a token one.
++	 */
++	drm->mode_config.preferred_depth = 16;
++	ret = mipi_dbi_dev_init_with_formats(dbidev, &x1000_slcd_pipe_funcs,
++					     x1000_slcd_formats, ARRAY_SIZE(x1000_slcd_formats),
++					     &x1000_slcd_mode, 0,
++					     s->dma_vaddr ? 64 : s->shadow_size);
+ 	if (ret)
+ 		return ret;
+ 

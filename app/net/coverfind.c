@@ -2,6 +2,7 @@
 /* Additional terms under GPLv3 section 7: see LICENSE. */
 /* Covers found online: MusicBrainz and the Cover Art Archive, then Apple (coverfind.h). */
 #include "net/coverfind.h"
+#include "core/thread.h"
 #include "core/fsafe.h"
 #include "core/clock.h"
 
@@ -340,11 +341,11 @@ void cf_set_retry_ms(int ms) { g_retry_ms[0] = g_retry_ms[1] = g_retry_ms[2] = m
 
 static int wait_ms(int ms, const volatile int *abort)
 {
-    for (int t = 0; t < ms && !*abort && !C.stop; t += 50) {
+    for (int t = 0; t < ms && !flag_get(abort) && !flag_get(&C.stop); t += 50) {
         struct timespec ts = {0, 50 * 1000 * 1000L};
         nanosleep(&ts, NULL);
     }
-    return *abort || C.stop;
+    return flag_get(abort) || flag_get(&C.stop);
 }
 
 /* An answer, tried up to 3 times (MusicBrainz says it's busy now and then:
@@ -368,7 +369,7 @@ static long fetch(const char *url, char *buf, size_t cap, const volatile int *ab
 /* (with C.mu held) flag was just set: a picture's download started under it gives up */
 static void dl_aborted(const volatile int *flag)
 {
-    if (C.dl_for == flag) C.dl_stop = 1;
+    if (C.dl_for == flag) flag_set(&C.dl_stop, 1);
 }
 
 /* A picture's download gives up once it's past PICTURE_MAX (a search can
@@ -377,7 +378,7 @@ static void dl_aborted(const volatile int *flag)
 static void dl_progress(uint64_t done, uint64_t total, void *ctx)
 {
     int *over = ctx;
-    if (done > (uint64_t)PICTURE_MAX || total > (uint64_t)PICTURE_MAX) *over = C.dl_stop = 1;
+    if (done > (uint64_t)PICTURE_MAX || total > (uint64_t)PICTURE_MAX) { *over = 1; flag_set(&C.dl_stop, 1); }
 }
 
 /* A picture, tried up to 3 times as an answer is: its size, -3 if the server
@@ -391,7 +392,7 @@ static int64_t download(const char *url, const char *path, const volatile int *a
     for (int i = 0; i < 3; i++) {
         pthread_mutex_lock(&C.mu);
         C.dl_for = abort;
-        C.dl_stop = *abort || C.stop;
+        flag_set(&C.dl_stop, flag_get(abort) || flag_get(&C.stop));
         pthread_mutex_unlock(&C.mu);
         n = g_download_once(url, path, dl_progress, &over, &C.dl_stop);
         pthread_mutex_lock(&C.mu);
@@ -428,11 +429,11 @@ static int search(const cf_album_t *a, cf_match_t *out, int max, const volatile 
     int n = 0, asked = 0;
     int k = search_one(a, 1, out, max, abort);
     if (k >= 0) { asked = 1; n = k; }
-    if (!*abort && !C.stop) {
+    if (!flag_get(abort) && !flag_get(&C.stop)) {
         k = search_one(a, 0, out + n, max - n, abort);
         if (k >= 0) { asked = 1; n += k; }
     }
-    if (*abort || C.stop || !asked) return -1;
+    if (flag_get(abort) || flag_get(&C.stop) || !asked) return -1;
     return n;
 }
 
@@ -563,9 +564,9 @@ static int do_batch_one(const cf_album_t *a)
      * albums one lookup (and one more TLS connection) fewer. */
     cf_match_t m[CF_MAX * 2];
     int n = 0, asked = 0, kept = 0;
-    for (int s = 0; s < 2 && !kept && !C.batch_abort && !C.stop; s++) {
+    for (int s = 0; s < 2 && !kept && !flag_get(&C.batch_abort) && !flag_get(&C.stop); s++) {
         int k = search_one(a, s == 0, m + n, CF_MAX, &C.batch_abort);
-        if (C.batch_abort || C.stop) return -1;
+        if (flag_get(&C.batch_abort) || flag_get(&C.stop)) return -1;
         if (k < 0) continue;                           /* (couldn't be asked: the other may) */
         asked = 1;
         int pick = cf_pick(a, m + n, k);
@@ -590,7 +591,7 @@ static int do_batch_one(const cf_album_t *a)
             continue;
         }
         pthread_mutex_lock(&C.mu);
-        while (C.n_kept == (int)(sizeof C.kept / sizeof C.kept[0]) && !C.stop && !C.batch_abort)
+        while (C.n_kept == (int)(sizeof C.kept / sizeof C.kept[0]) && !flag_get(&C.stop) && !flag_get(&C.batch_abort))
             pthread_cond_wait(&C.cv, &C.mu);          /* (the UI takes them: cf_batch_take) */
         if (C.n_kept < (int)(sizeof C.kept / sizeof C.kept[0])) {
             C.kept[C.n_kept].id = a->id;
@@ -633,14 +634,14 @@ static void *worker(void *arg)
 {
     (void)arg;
     pthread_mutex_lock(&C.mu);
-    while (!C.stop) {
+    while (!flag_get(&C.stop)) {
         int batch = C.bst.running && C.next < C.list_n;
         if (!C.find_req && C.load_req < 0 && !batch) { pthread_cond_wait(&C.cv, &C.mu); continue; }
         unsigned gen = C.gen;
         if (C.find_req) {
             cf_album_t a = C.album;
             C.find_req = 0;
-            C.find_abort = 0;
+            flag_set(&C.find_abort, 0);
             pthread_mutex_unlock(&C.mu);
             do_find(gen, a);
         } else if (C.load_req >= 0) {
@@ -657,8 +658,8 @@ static void *worker(void *arg)
             C.in_flight = 0;
             if (r == 0) C.bst.done++;
             else if (r == 1) C.bst.total--;            /* (given a cover meanwhile: not one to look for) */
-            int end = C.next >= C.list_n || r < 0 || C.batch_abort;
-            if (r < 0 && !C.batch_abort) C.bst.failed = 1;
+            int end = C.next >= C.list_n || r < 0 || flag_get(&C.batch_abort);
+            if (r < 0 && !flag_get(&C.batch_abort)) C.bst.failed = 1;
             if (end && C.bst.running) batch_end();
             pthread_mutex_unlock(&C.mu);
         }
@@ -709,7 +710,7 @@ int cf_start(const char *dir)
     remove(p);
     snprintf(part, sizeof part, "%s.part", p);
     remove(part);
-    C.stop = 0;
+    flag_set(&C.stop, 0);
     C.done = 0;
     if (pthread_create(&C.th, NULL, worker, NULL)) return -1;
     C.started = 1;
@@ -720,9 +721,10 @@ void cf_stop_ask(void)
 {
     if (!C.started) return;
     pthread_mutex_lock(&C.mu);
-    C.stop = 1;
-    C.find_abort = C.batch_abort = 1;
-    C.dl_stop = 1;
+    flag_set(&C.stop, 1);
+    flag_set(&C.find_abort, 1);
+    flag_set(&C.batch_abort, 1);
+    flag_set(&C.dl_stop, 1);
     pthread_cond_broadcast(&C.cv);
     pthread_mutex_unlock(&C.mu);
 }
@@ -767,7 +769,7 @@ int cf_find(const cf_album_t *a)
     if (!C.started) return -1;
     pthread_mutex_lock(&C.mu);
     C.gen++;
-    C.find_abort = 1;                                 /* (the last one, if it's still going) */
+    flag_set(&C.find_abort, 1);                                 /* (the last one, if it's still going) */
     dl_aborted(&C.find_abort);
     drop_pics();
     C.album = *a;
@@ -863,7 +865,7 @@ void cf_find_close(void)
 {
     pthread_mutex_lock(&C.mu);
     C.gen++;
-    C.find_abort = 1;
+    flag_set(&C.find_abort, 1);
     dl_aborted(&C.find_abort);
     C.find_req = 0;
     C.load_req = -1;
@@ -897,7 +899,7 @@ int cf_batch(const cf_album_t *list, int n)
     C.list_n = k;
     C.n_user_kept = 0;
     C.next = 0;
-    C.batch_abort = 0;
+    flag_set(&C.batch_abort, 0);
     C.bst.running = 1;
     if (!k) batch_end();                              /* nothing to look for: done at once */
     pthread_cond_broadcast(&C.cv);
@@ -909,7 +911,7 @@ void cf_batch_stop(void)
 {
     pthread_mutex_lock(&C.mu);
     if (C.bst.running) {
-        C.batch_abort = 1;
+        flag_set(&C.batch_abort, 1);
         dl_aborted(&C.batch_abort);
         C.list_n = C.next;                            /* (none after the one under way) */
         if (!C.in_flight) batch_end();                /* (none under way: done now) */

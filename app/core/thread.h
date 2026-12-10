@@ -28,6 +28,12 @@ static inline int thread_detached(void *(*fn)(void *), void *arg, size_t stack)
     return r == 0 ? 0 : -1;
 }
 
+/* A flag one thread sets and another reads without a lock (a stop asked for,
+ * a worker's "stopped"): read and written whole, as atomics, so the compiler
+ * keeps no copy of it and ThreadSanitizer sees them ordered. flag_get(NULL): 0. */
+static inline int flag_get(const volatile int *f) { return f ? __atomic_load_n(f, __ATOMIC_RELAXED) : 0; }
+static inline void flag_set(volatile int *f, int v) { __atomic_store_n(f, v, __ATOMIC_RELAXED); }
+
 /* The calling thread's niceness (19: behind the music and the interface on
  * the H2's one core). On Linux a thread has its own; elsewhere this does
  * nothing, as before. (A file that calls it needs syscall() declared: its

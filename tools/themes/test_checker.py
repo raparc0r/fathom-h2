@@ -13,6 +13,7 @@ C tool, the two say the same of a set of themes, good and bad.
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -155,7 +156,7 @@ def made_themes(root):
         theme("TinyChosen", LAY + "[text t]\nx = 1\ny = 1\ntext = {title}\nfont = 10\n", extra="[font]\nmeta = 12\nsmall = yes\n"),
         theme("TinyMaybe", None, extra="[font]\nsmall = maybe\n"),
         # pop-ups of the theme's own: colours by name or #RRGGBB, shape, place; faint, wrong, an extra face without its font
-        theme("Popup", None, extra="[popup]\nbg = signal\ncolor = #04251A\nborder = 0\nradius = pill\npad = 10\nplace = top\n"),
+        theme("Popup", None, extra="[popup]\nbg = signal\ncolor = #04251A\nborder = 0\nradius = pill\npad = 10\nplace = top\nbar_color = text\nbar_bg = #101010\n"),
         theme("PopupFaint", None, extra="[popup]\nbg = surface\ncolor = surface\n"),
         theme("PopupWrong", None, extra="[popup]\nborder = 9\nplace = left\nbg = red\n"),
         theme("PopupFace", None, extra="[popup]\nface = extra\n"),
@@ -372,6 +373,29 @@ def theme_files_checked(tool):
                 os.makedirs(os.path.join(d, folder))
             return d
         vt = open(font, "rb").read()
+        # a glyph of VT323's (16 bytes or more) made a composite of itself: stb_truetype would follow it for ever
+        tabs = {vt[12 + 16 * i:16 + 16 * i]: struct.unpack(">II", vt[20 + 16 * i:28 + 16 * i])
+                for i in range(struct.unpack(">H", vt[4:6])[0])}
+        lng, ng = vt[tabs[b"head"][0] + 51], struct.unpack(">H", vt[tabs[b"maxp"][0] + 4:tabs[b"maxp"][0] + 6])[0]
+        loca, glyf = tabs[b"loca"][0], tabs[b"glyf"][0]
+        span = ((lambda i: struct.unpack(">II", vt[loca + 4 * i:loca + 4 * i + 8])) if lng else
+                (lambda i: tuple(2 * x for x in struct.unpack(">HH", vt[loca + 2 * i:loca + 2 * i + 4]))))
+        k = next(i for i in range(1, ng) if span(i)[1] >= span(i)[0] + 16)
+        loop = bytearray(vt)
+        q = glyf + span(k)[0]
+        loop[q:q + 2] = b"\xff\xff"
+        loop[q + 10:q + 14] = struct.pack(">HH", 0, k)
+        # read as stb_truetype reads it (fontcov.c: stb_tables_ok): 0 units per em (an infinite scale), and the
+        # cmap's binary search sent past the file by its range shift
+        em0 = bytearray(vt)
+        em0[tabs[b"head"][0] + 18:tabs[b"head"][0] + 20] = b"\0\0"
+        cm = tabs[b"cmap"][0]
+        recs = [struct.unpack(">HHI", vt[cm + 4 + 8 * i:cm + 12 + 8 * i])
+                for i in range(struct.unpack(">H", vt[cm + 2:cm + 4])[0])]
+        im = cm + [off for plat, enc, off in recs if plat == 0 or (plat == 3 and enc in (1, 10))][-1]
+        check(vt[im:im + 2] == b"\0\4", "VT323's cmap for stb is format 4")
+        shift = bytearray(vt)
+        shift[im + 12:im + 14] = b"\xff\xfe"
         icon = os.path.join(root, "icon.png")
         png.write(icon, 16, 16, [(200, 100, 50, 255)] * 256)
         icon = open(icon, "rb").read()
@@ -383,6 +407,24 @@ def theme_files_checked(tool):
             (theme("FontText", "[font]\nfile = a.ttf\n", [("a.ttf", b"not a font, only text\n" * 4)]),
              "font file a.ttf isn't a font the player can read"),
             (theme("FontPng", "[font]\nfile_title = a.ttf\n", [("a.ttf", icon)]), "font file a.ttf isn't a font"),
+            # damaged past its table of characters: stb_truetype reads it with no bounds, so the player refuses it
+            (theme("FontCut", "[font]\nfile = a.ttf\n", [("a.ttf", vt[:len(vt) * 2 // 3])]),
+             "font file a.ttf isn't a font the player can read"),
+            (theme("FontLoop", "[font]\nfile = a.ttf\n", [("a.ttf", bytes(loop))]),
+             "font file a.ttf isn't a font the player can read"),
+            (theme("FontEm0", "[font]\nfile = a.ttf\n", [("a.ttf", bytes(em0))]),
+             "font file a.ttf isn't a font the player can read"),
+            (theme("FontTag", "[font]\nfile = a.ttf\n", [("a.ttf", b"\0\1\0\x9b" + vt[4:])]),
+             "font file a.ttf isn't a font the player can read"),
+            (theme("FontTrue", "[font]\nfile = a.ttf\n", [("a.ttf", b"true" + vt[4:])]), None),
+            (theme("FontShift", "[font]\nfile = a.ttf\n", [("a.ttf", bytes(shift))]),
+             "font file a.ttf isn't a font the player can read"),
+            # made to get past the check, each a crash or a blow-up in stb_truetype once taken (tests/fixtures/fonts):
+            # a component read as stb reads it (itself), 12.8 M points in one glyph, a kern table of 0 or 2 bytes at the end
+            *[(theme("Crafted" + n.split(".")[0].title().replace("_", ""), "[font]\nfile = a.ttf\n",
+                     [("a.ttf", open("tests/fixtures/fonts/" + n, "rb").read())]),
+               "font file a.ttf isn't a font the player can read")
+              for n in ("comp_self.ttf", "bomb.ttf", "kern_eof.ttf", "kern_eof2.ttf")],
             # 2 MB at most: the font, then nothing the player reads
             (theme("FontEdge", "[font]\nfile = a.ttf\n", [("a.ttf", vt + b"\0" * (ck.FONT_FILE_MAX - len(vt)))]), None),
             (theme("FontOver", "[font]\nfile = a.ttf\n", [("a.ttf", vt + b"\0" * (ck.FONT_FILE_MAX + 1 - len(vt)))]),

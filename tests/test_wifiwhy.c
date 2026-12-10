@@ -26,6 +26,12 @@ int main(void)
     wifiwhy_info_t w = fold(ch13);
     CHECK(w.why == WIFIWHY_NO_ANSWER && w.channel == 13);
 
+    /* a network named with "freq=" in it: the channel from the real one, after the name */
+    const char *named[] = {"<3>Trying to associate with 11:22:33:44:55:66 (SSID='freq=5180' freq=2472 MHz)",
+                           "<3>CTRL-EVENT-ASSOC-REJECT bssid=11:22:33:44:55:66 status_code=1 timeout", NULL};
+    w = fold(named);
+    CHECK(w.channel == 13);
+
     /* the same as the H2's brcmfmac says it: every failed join is status 16, never a timeout */
     const char *brcm[] = {"<3>Trying to associate with 11:22:33:44:55:66 (SSID='Home' freq=2472 MHz)",
                           "<3>CTRL-EVENT-ASSOC-REJECT bssid=11:22:33:44:55:66 status_code=16", NULL};

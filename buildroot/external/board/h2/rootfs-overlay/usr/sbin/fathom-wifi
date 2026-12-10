@@ -282,10 +282,16 @@ networks() { n=$(grep -c 'network={' "$1" 2>/dev/null); case "$n" in ''|*[!0-9]*
 save() {
     cli save_config > /dev/null
     if grep -q '^[[:space:]]*disabled=1$' $CONF; then
-        sed '/^[[:space:]]*disabled=1$/d' $CONF > $CONF.new && sync && mv $CONF.new $CONF
+        sed '/^[[:space:]]*disabled=1$/d' $CONF > $CONF.new && sync && conf_ok $CONF.new && mv $CONF.new $CONF
+        rm -f $CONF.new
     fi
     sync
-    conf_ok $CONF && cp $CONF $CONF.bak.new && sync && mv $CONF.bak.new $CONF.bak
+    # (a card with no room left: wpa_supplicant's save doesn't check its writes, and
+    # moved an empty file over networks.conf. The last sound one back, moved: that
+    # needs no room; the copy kept beside it is made again once there's room, by `on`)
+    if ! conf_ok $CONF && conf_ok $CONF.bak; then mv $CONF.bak $CONF; sync; return 1; fi
+    conf_ok $CONF && cp $CONF $CONF.bak.new && sync && conf_ok $CONF.bak.new && mv $CONF.bak.new $CONF.bak
+    rm -f $CONF.bak.new
     sync
 }
 

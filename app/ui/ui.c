@@ -574,6 +574,16 @@ int packs_rows_now(pack_row_t *r)
     return n;
 }
 
+/* How far a pack being fetched is: its percentage once its first bytes are
+ * here, "Connecting..." until then (the name looked up, the server reached, a
+ * try that failed tried again: seconds, and "0%" all that time read as a
+ * download that had stalled) */
+static void pack_progress_text(const ui_pack_t *p, char *meta, size_t tn)
+{
+    if (p->percent < 0) snprintf(meta, tn, "%s", tr("Connecting\xE2\x80\xA6"));
+    else snprintf(meta, tn, "%d%%", p->percent);
+}
+
 /* A row of the page. A pack's: its name; beside it the download's size, how
  * far it is, or that it is there. */
 static void packs_row_text(int i, char *main, size_t mn, char *meta, size_t tn)
@@ -589,7 +599,7 @@ static void packs_row_text(int i, char *main, size_t mn, char *meta, size_t tn)
         for (int j = 0; j < k; j++)
             if (S.packs[at[j]].bytes > 0) bytes += (uint64_t)S.packs[at[j]].bytes;
         snprintf(main, mn, "%s", tr("Needed by your library"));
-        if (getting >= 0) snprintf(meta, tn, "%d%%", S.packs[getting].percent);
+        if (getting >= 0) pack_progress_text(&S.packs[getting], meta, tn);
         else fmt_mb(meta, tn, bytes);
         break;
     }
@@ -604,7 +614,7 @@ static void packs_row_text(int i, char *main, size_t mn, char *meta, size_t tn)
         const ui_pack_t *p = &S.packs[r[i].pack];
         snprintf(main, mn, "%s", tr(p->name));
         switch (p->state) {
-        case UI_PACK_GETTING: snprintf(meta, tn, "%d%%", p->percent); break;
+        case UI_PACK_GETTING: pack_progress_text(p, meta, tn); break;
         case UI_PACK_THERE: snprintf(meta, tn, "%s", tr("Installed")); break;
         case UI_PACK_FAILED: snprintf(meta, tn, "%s", tr("<Play> tries again")); break;
         default: fmt_mb(meta, tn, (uint64_t)(p->bytes > 0 ? p->bytes : 0)); break;
@@ -1000,6 +1010,11 @@ void list_item(const level_t *l, int i, char *main, size_t mn, char *meta, size_
  * around it whatever the font. */
 #define NP_ALBUM_Y 98      /* Find cover: the line under the artist, where Now Playing has the album */
 /* Where a font's capitals start below the top of its line, and how tall they are. */
+const char *ui_test_empty(void)   /* (the open list's message when it has no rows; NULL: none shows) */
+{
+    return S.empty && !lv_obj_has_flag(S.empty, LV_OBJ_FLAG_HIDDEN) ? lv_label_get_text(S.empty) : NULL;
+}
+
 int ui_test_row(const char *text)
 {
     const level_t *l = &S.stack[S.depth - 1];
@@ -1178,6 +1193,13 @@ int cov_px(void)
     return g_look->list.no_covers ? 0 : layout_cover_px(g_look->list.cover, ROW_H);   /* ([list] cover = no: none) */
 }
 
+/* Their corners: the layout's own ([list] cover_radius: px, 0 square, a disc at half the
+ * picture or more), or -1: the theme's (rounded with round corners, square with square) */
+int cov_radius(void)
+{
+    return g_look->list.cover_radius ? g_look->list.cover_radius - 1 : -1;
+}
+
 void look_set(const layout_t *l)
 {
     int w, h;
@@ -1198,6 +1220,7 @@ void look_set(const layout_t *l)
         covers_free();
         S.cov_size = cov_px();
     }
+    else if (S.cov_radius != cov_radius()) covers_shape();   /* (as large, with other corners: a list after another's) */
 }
 
 /* The typing row's letters: the wheel's own large (the title's size), those
@@ -1799,6 +1822,7 @@ static void apply_theme(void)
     int nt = 0;
     tt[nt++] = (long)clock_us();
     covers_reset(0);                       /* (the no-cover square takes the theme's colour) */
+    ui_font_pairs_trim();                  /* (the last theme's fonts' pairs: kept for the session with them, else) */
     covers_shape();                        /* (and the pictures in lists its corners) */
     S.f = &S.fonts[0];
     for (int i = 0; i < S.n_fonts; i++)
@@ -2716,6 +2740,7 @@ static void render_list(render_mode_t mode)
     int wheel_only = g_wheel_step && !g_rows_full && library_backed(l->kind) && !S.moving && S.fill_sig.l &&
                      (g_cov || (!covers_in(l->kind) && !thumbs_in(l->kind))) &&   /* (covers' memory not taken: a fill takes it) */
                      sig_equal(&sig, &S.fill_sig, 1);
+    g_words_sig = &sig;                        /* (the words its rows are filled with kept under it) */
     if (!same && wheel_only && d == 0) {
         same = 1;                                  /* the selection moved on the page: the rows as they are */
     } else if (!same && wheel_only && rows_move(d)) {
@@ -2734,6 +2759,7 @@ static void render_list(render_mode_t mode)
         if (tf) { g_scroll.fill_us += (long)clock_us() - tf; g_scroll.refills++; }
         if (covers_in(l->kind)) covers_ahead(l, n);
     }
+    g_words_sig = NULL;
     S.fill_sig = sig;
     pane_render(l);                            /* (Home's [pane]: what it shows; hidden on the other lists) */
     if (l->kind == L_THEMES) themes_preview_render(l);   /* (the selected theme's own preview, if it has one) */
@@ -2758,7 +2784,9 @@ static void render_list(render_mode_t mode)
         char help[320];
         /* typed, and nothing has it: how to mend what's typed (the whole of
          * the help under "Nothing found" is taller than the screen in a pixel font) */
-        if (l->kind == L_SEARCH && S.entry[0])
+        if (l->kind == L_SEARCH && S.entry[0] && S.found.failed)   /* (the library busy or short of memory) */
+            snprintf(help, sizeof help, "%s", tr("Couldn't search the library: type or delete a letter to try again"));
+        else if (l->kind == L_SEARCH && S.entry[0])
             snprintf(help, sizeof help, "%s\n\n%s", tr("Nothing found"), tr("<Back> deletes, <Prev> and <Next> move the cursor."));
         else
             snprintf(help, sizeof help, "%s",
@@ -2775,6 +2803,9 @@ static void render_list(render_mode_t mode)
         /* (a big Shuffle all's order still being made: a few seconds, then its songs) */
         const char *msg = l->kind == L_QUEUE ? (S.player && player_queue_pending(S.player) ? "Shuffling\xE2\x80\xA6" : "Nothing queued after this track")
                         : l->kind == L_PLAYLISTS ? "No playlists in the music folder"
+                        /* (a playlist with nothing in it: empty, not missing its songs) */
+                        : l->kind == L_PLAYLIST_TRACKS && S.lib && library_playlist_missing(S.lib, l->parent) <= 0
+                            ? (library_playlist_writable(S.lib, l->parent) ? "No songs yet: <Menu> on a song, then Add to playlist" : "This playlist is empty")
                         : l->kind == L_PLAYLIST_TRACKS ? "None of these songs are on the card"
                         : l->kind == L_SMART_TRACKS ? "Nothing here now"
                         : l->kind == L_FAVOURITES ? "No favourite songs yet: <Menu> on a song"
@@ -3201,6 +3232,38 @@ static void np_art_colours(void)
     if (layout_set_art(S.now.active && !lv_obj_has_flag(S.np_img, LV_OBJ_FLAG_HIDDEN), S.art_rgb)) hdr_update();
 }
 
+/* Whether what plays has a picture, asked while Now Playing isn't the screen (a header or a footer over a
+ * list): as Now Playing would show it, the cover read at a new song for it. */
+static int np_cover_off_screen(void)
+{
+    if (!S.now.active || !S.np_img) return 0;
+    if (S.now.radio) return S.radio_art || radio_logo();     /* (the song's cover, else the station's logo) */
+    if (S.player && player_seq(S.player) != S.np_seq) load_art();
+    return S.now.podcast ? S.pod_cover : !lv_obj_has_flag(S.np_img, LV_OBJ_FLAG_HIDDEN);
+}
+
+/* The `cover` state. Over a list, for a header or a footer that names it: the answer the header's art
+ * colours come from. (It was the picture as Now Playing last drew it: a station with a logo started from
+ * the Radio list left a header's `bg.cover = art` plain until Now Playing was opened, and a station
+ * without one kept the last album's `cover`. Not asked for a layout that doesn't name the state: the
+ * cover isn't read from the card for nothing.) */
+static int np_cover_state(int quiet)
+{
+    if (quiet && !S.now_playing_view &&
+        (layout_names_flag(&g_hdr_layout, LF_cover) || (S.foot_on && layout_names_flag(&g_foot_layout, LF_cover))))
+        return np_cover_off_screen();
+    return !lv_obj_has_flag(S.np_img, LV_OBJ_FLAG_HIDDEN);
+}
+
+/* A header that takes the cover's colours, over a list: the cover read at a new song there too. (It was read
+ * on Now Playing only: such a header kept the theme's own colour after a start, and the last album's colour
+ * after a song, until Now Playing was opened.) */
+void hdr_art_refresh(void)
+{
+    if (!g_hdr_layout.names_art || S.now_playing_view || !S.np_img) return;
+    if (layout_set_art(np_cover_off_screen(), S.art_rgb)) hdr_update();
+}
+
 /* What Now Playing says now, as calls and states: for Now Playing itself, or
  * (quiet) for a footer under the lists, which leaves Now Playing's own parts
  * (its cover, the header's title) as they are */
@@ -3241,7 +3304,7 @@ static void np_fill(lay_values_t *v, int quiet)
     NP_ON(v, queue, queued);
     if (S.now.radio) {
         render_np_radio(v, quiet);
-        NP_ON(v, cover, !lv_obj_has_flag(S.np_img, LV_OBJ_FLAG_HIDDEN));
+        NP_ON(v, cover, np_cover_state(quiet));
         if (!quiet) np_art_colours();
         return;
     }
@@ -3270,7 +3333,8 @@ static void np_fill(lay_values_t *v, int quiet)
         }
         int c = S.player && player_episode(S.player, NULL, NULL) &&
                 !strcmp(player_episode(S.player, NULL, NULL)->key, S.pod_ch_key) ? pod_chapter_at(S.now.pos_ms) : -1;
-        v->text[LC_album] = c >= 0 ? S.pod_ch[c].title : S.now.podcast_stream ? tr("Streaming") : "";
+        v->text[LC_album] = S.now.podcast_waiting ? tr("Connecting\xE2\x80\xA6")   /* (over the chapter's name too) */
+                            : c >= 0 ? S.pod_ch[c].title : S.now.podcast_stream ? tr("Streaming") : "";
     } else {
         if (!quiet) {
             show(S.np_radio, 0);
@@ -3291,10 +3355,10 @@ static void np_fill(lay_values_t *v, int quiet)
     np_more(v, t);
 
     int pos = (int)(S.now.pos_ms / 1000), len = (int)(S.now.len_ms / 1000);
-    if (pos > len) pos = len;
+    if (len > 0 && pos > len) pos = len;           /* (no length known: the time as it goes) */
     int shown = S.scrubbing ? S.scrub_s : pos;     /* scrubbing: the times are the marker's */
     fmt_time(NPV.position, sizeof NPV.position, shown, 0);
-    fmt_time(NPV.remaining, sizeof NPV.remaining, len - shown, 1);
+    fmt_time(NPV.remaining, sizeof NPV.remaining, len > shown ? len - shown : 0, 1);
     fmt_time(NPV.length, sizeof NPV.length, len, 0);
     v->text[LC_position] = NPV.position;
     v->text[LC_remaining] = NPV.remaining;
@@ -3355,7 +3419,7 @@ static void np_fill(lay_values_t *v, int quiet)
     v->text[LC_next_artist] = after == S.next_text ? S.next_artist : "";   /* (not "Shuffling…") */
     v->text[LC_next_album] = after == S.next_text ? S.next_album : "";
     NP_ON(v, next, after[0]);
-    NP_ON(v, cover, !lv_obj_has_flag(S.np_img, LV_OBJ_FLAG_HIDDEN));
+    NP_ON(v, cover, np_cover_state(quiet));
     np_tags(v);
     v->text[LC_lyric] = lyric_line(0);             /* (a line of the lyrics: "" unless a layout names them) */
     v->text[LC_lyric_next] = lyric_line(1);
@@ -3754,6 +3818,7 @@ void render(render_mode_t mode)
     int cfv = !S.now_playing_view && S.stack[S.depth - 1].kind == L_COVER_FIND;
     show(S.list, !S.now_playing_view && !cfv);
     show(S.np, S.now_playing_view);
+    hdr_art_refresh();
     /* Now Playing put away without a key (the cable's question over it): its lines
      * stop scrolling, as a key has them (hidden, they scrolled on unseen: woken 50
      * times a second, nothing drawn, till their passes ended) */
@@ -3798,10 +3863,10 @@ void playlists_load(level_t *l)
     int64_t *ids = malloc((size_t)(yours.n + LIB_SMART_N) * sizeof *ids);
     if (!ids) { l->items = yours; return; }
     int n = 0;
+    /* (counted, not listed: Never played listed 49,341 songs on the 50,000-song
+     * test library only to count them; Playlists took 1.1 s to open, 2026-12-06) */
     for (int k = 1; k < LIB_SMART_N; k++) {
-        lib_list_t t;
-        S.smart_n[k] = library_list(S.lib, LIB_SMART, k, &t);
-        library_list_free(&t);
+        S.smart_n[k] = library_smart_count(S.lib, k);
         if (S.smart_n[k] > 0) ids[n++] = -k;
     }
     if (yours.n) memcpy(ids + n, yours.ids, (size_t)yours.n * sizeof *ids);
@@ -3810,6 +3875,28 @@ void playlists_load(level_t *l)
     l->items.view = LIB_PLAYLISTS;
     l->items.ids = ids;
     l->items.n = n;
+}
+
+/* A playlist made, added to, taken from, renamed or deleted: every open list of
+ * playlists (Playlists, Favourites' playlists) and every open playlist's songs read
+ * again, each keeping its place (a list of playlists by the one selected). Those under
+ * the menu kept what they had read: a playlist made from Add to playlist, inside
+ * another playlist, wasn't in Playlists back there, nor a count changed. */
+void playlists_changed(void)
+{
+    if (!S.lib) return;
+    for (int d = 0; d < S.depth; d++) {
+        level_t *l = &S.stack[d];
+        if (l->kind != L_PLAYLISTS && l->kind != L_PLAYLIST_TRACKS) continue;
+        int64_t was = l->kind == L_PLAYLISTS && l->sel < l->items.n ? l->items.ids[l->sel] : 0;
+        library_list_free(&l->items);
+        level_load(l);
+        int sel = l->sel < l->items.n ? l->sel : (l->items.n ? l->items.n - 1 : 0);
+        for (int i = 0; was && i < l->items.n; i++)
+            if (l->items.ids[i] == was) { sel = i; break; }
+        l->sel = sel;
+        if (l->top > sel) l->top = sel;
+    }
 }
 
 /* A library level's rows read into it (its items empty before: a new level,
@@ -3941,6 +4028,7 @@ void pop_level(int stay)
     if (l->kind == L_RDIR_COUNTRIES) rd_free_countries();
     if (to_np) S.now_playing_view = 1;
     if (S.stack[S.depth - 1].kind == L_FAV_MENU) favm_load();   /* (one removed in a list under it: its count) */
+    if (S.stack[S.depth - 1].kind == L_UNINSTALL) uninstall_overlay_again();   /* (the USB question closed over it) */
 }
 
 void pop(void) { pop_level(0); }
@@ -4045,6 +4133,7 @@ void ui_usb_prompt(void)
         if (S.stack[d].kind == L_USB_ASK) return;
     if (S.stack[S.depth - 1].kind == L_CONTEXT) pop_level(1);
     if (S.depth >= (int)(sizeof S.stack / sizeof S.stack[0])) pop_level(1);   /* (every level in use: the top one makes way for the question) */
+    uninstall_overlay_close();   /* (Uninstall's screen is over everything: the question would be under it, and its Back took the question) */
     push_from_here(L_USB_ASK, "Connected to a computer", 0, 1);
     render(R_ANIMATE);
 }
@@ -4708,6 +4797,7 @@ static void open_selected(void)
             tr_fill(msg, sizeof msg, "Added to %s", nm, NULL);
         }
         pop();
+        playlists_changed();                   /* (the new one, the count, in the lists under the menu) */
         ui_toast(msg, 1500);
         break;
     }
@@ -4748,7 +4838,10 @@ void ui_library_changed(void)
         l->sel = sel;
         if (l->top > sel) l->top = sel;
     }
-    if (level_find(L_SEARCH) >= 0) search_run();   /* (Search wherever it is: under a menu or an album it found, too) */
+    if (level_find(L_SEARCH) >= 0) {   /* (Search wherever it is: under a menu or an album it found, too) */
+        search_run();
+        search_settle();   /* (the answer waited for: the results before the change name songs that may be gone) */
+    }
     if (level_find(L_LIBRARY) >= 0) lib_counts_load();
     render(R_SNAP);
 }
@@ -5161,7 +5254,7 @@ static void key_do(ui_key_t k)
         render(R_CONTENT);
         return;
     }
-    if (l->kind == L_THEME_EDIT && k == UI_KEY_BACK && S.the_dirty) {   /* leaving it unsaved: press twice */
+    if (l->kind == L_THEME_EDIT && k == UI_KEY_BACK && the_changed()) {   /* leaving it unsaved: press twice */
         if (!press_twice(&S.the_back_armed, "Not saved: press <Back> again to leave it")) {
             render(R_CONTENT);
             return;
@@ -5311,6 +5404,7 @@ void ui_tick_1s(void)
     packs_tell();
     tz_ask_now();
     if (S.wifi_then.armed && lv_tick_elaps(S.wifi_then.at) >= 45000) wifi_then_run(0);   /* (no network joined, say) */
+    if (level_find(L_SEARCH) < 0) search_idle();   /* (Search gone: its reader's memory back) */
     list_kind_t k = S.stack[S.depth - 1].kind;
     if ((k == L_BATTERY || k == L_BAT_SPAN || k == L_BAT_HISTORY) && lv_tick_elaps(S.bat_at) >= 60000) battery_load();
     pod_second();

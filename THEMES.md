@@ -19,7 +19,7 @@ spool to the other as a song plays. Or anything in between!
 ### With an AI agent (Claude or any other)
 
 Download the theme kit (`fathom-theme-kit-VERSION.zip`) from the
-[release page](https://github.com/raparc0r/fathom-h2/releases/tag/v0.26.0) and give the whole zip
+[release page](https://github.com/raparc0r/fathom-h2/releases/latest) and give the whole zip
 to the agent. It has an md file that describes the theme format and a python script that checks
 the theme and draws a picture of it. Tell it what you'd like ("a clean flat dark theme with pastel
 colors", "a terminal-like theme"), give it a picture of a design you drew, an image for
@@ -145,6 +145,8 @@ bg = surface                 ; a colour of [color] by name, or #RRGGBB (surface)
 color = text                 ; its words (text)
 border = 2                   ; px, 0 to 6
 border_color = signal        ; (signal)
+bar_color = signal           ; optional: the volume and brightness bar's lit part (signal)
+bar_bg = bg                  ; optional: ...and its track (bg): give one that shows on the pop-up's bg
 radius = 10                  ; px 0 to 40, or pill ([shape] radius)
 pad = 14                     ; px at its sides, 0 to 24 (above and below, 4/7 of it)
 font = 18                    ; optional: its words' size in px, 8 to 40 (Fathom's own sizes)
@@ -445,7 +447,8 @@ spin = 10
 ### `progress`: a bar
 
 `w`, `h`; `source` (`position`, the default, `battery`, `volume`, or on Now Playing the music's `level`, `level_left`, `level_right`: see below; in the header, `battery` or `volume`); `style` (`theme`: as the theme's
-`progress`; `bar`; `segments`); `segments` (2 to 64) and `gap` (px between them, 0 to 8, default 2); `color` (the part done), `bg`
+`progress`; `bar`; `segments`); `segments` (2 to 64) and `gap` (px between them, 0 to 8, default 2: segments are drawn 1 px larger on each
+side across the bar than its box, so `h = 6` gives segments 8 px tall, and an upright `w = 10` gives them 12 px wide); `color` (the part done), `bg`
 (the rest); `radius`; `marker` (`yes`: the seek marker, a line across the bar, shows while the wheel
 moves it; `square`: a square as thick as the bar instead, staying inside it; `no`) and
 `marker_color`; `knob` (a picture that moves along the bar, its middle where the bar has got to);
@@ -585,6 +588,8 @@ all of its value, in degrees clockwise from 12 o'clock (a knob's travel, 7 o'clo
 top to 5). `hand` (`dot`, the default, or `needle`); `dot` (1 to 24, default 5): the dot's
 size, or the needle's width; `inner` (0 to 120 px, less than half of `size`): where a needle
 starts, out from the middle (0, the default: the middle). `color` (default `text`; `color.paused = ...` works); `when`, `opacity`.
+While the listener seeks, a dial of the song's `position` is at the place the wheel has reached,
+as the times are.
 
 ```ini
 [dial knob]                ; a knob's mark: a dot that goes round with the volume
@@ -636,10 +641,12 @@ lists have none).
 
 On Now Playing and in the header three more follow the cover that is showing: `art` (its most
 vivid colours, lit enough to see), `art_dim` (the same, dark: a ground for light text) and
-`art_text` (white or near-black, whichever reads better on `art`). With no cover (nothing
+`art_text` (white or near-black, whichever reads better on `art`: at 7:1 or more, because a
+cover's colour that neither reads on is made a little darker or lighter until one does). With no cover (nothing
 playing, a station without a logo) they come from the theme's `signal` as if it were the
-cover's colour. In the header on other screens they are those of the song playing, as Now
-Playing last showed it. The checker can't know a cover, so it doesn't measure their contrast;
+cover's colour. In the header on other screens they are those of what is playing now (the
+song's cover, the station's logo or its song's cover, the show's cover), and the `cover`
+state there says whether it has one. The checker can't know a cover, so it doesn't measure their contrast;
 the mock-up draws them from `signal`.
 
 `radius` is in px, `pill` (fully round ends) or `theme` (the theme's `radius`). Corners are
@@ -1146,6 +1153,7 @@ color.current = signal     ; optional: a colour in a row's state (current, odd, 
 value_color.odd = text_muted ;  screen's; the selected row is selected_color's): color, value_color,
                            ;  icon_color, mark_color
 cover = 34                 ; px of the covers in rows, 20 to 72
+cover_radius = pill        ; optional: their corners, px (0: square) or pill (discs); unsaid, the theme's
 number = no                ; yes: each row's number at its left (1, 2, 3 ...)
 icons = yes                ; no: no icons before the rows' names (Home's, Search's ...)
 mark = yes                 ; no: no dot or bars on what is playing (give color.current one)
@@ -1154,9 +1162,13 @@ mark_paused = needle-off.png ; optional: ...while paused
 mark_edge = left           ; optional: a line at the playing row's left or right edge, in mark_color
 mark_edge_w = 3            ;   px, 1 to 8
 text_right = 30            ; optional: px kept free at a row's right, its words and value ending before (a lamp, a
-                           ;   badge your layout draws there), 0 to 120
+                           ;   badge your layout draws there), 0 to 120; or -1 to -10: the value that much
+                           ;   nearer the row's edge (it ends 10 px before it unless said)
 text_left = 0              ; optional: px from a row's left edge to its words (or its icon), 0 to 40;
                            ;   10 unless said, 24 with the theme's cursor arrow
+plain_left = 12            ; optional: the same for a row with no number, picture or icon before its words
+                           ;   (text_left unless said): with pictures at the rows' edge (text_left = 0), the
+                           ;   rows that have none (search results) don't start at the screen's edge
 
 [selection]
 style = theme              ; theme (as [shape] selection) | pill | bar (from edge to edge)

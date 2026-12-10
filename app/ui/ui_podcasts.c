@@ -229,6 +229,27 @@ int pod_track(void)
         snprintf(S.pod_play.key, sizeof S.pod_play.key, "%s", e->key);
         S.pod_play.saved = pos;
         S.pod_play.marked = 0;
+        S.pod_play.told = 0;
+    }
+    /* A streamed one asked to start where it was left (picked, or Play while
+     * stopped), whose server couldn't jump there (the player says, and where
+     * it was to start: each start its own): it plays from its start, and the
+     * place kept stays there until it's played past it (it was put back to
+     * 0:00 within 15 s, the place lost). Said once a start. */
+    uint32_t from = player_episode_start_missed(S.player);
+    if (!from) S.pod_play.told = 0;
+    else {
+        if (S.pod_play.told != from && from >= 60000) {     /* (a minute in or less: not worth a word) */
+            char at[16], msg[96];
+            fmt_time(at, sizeof at, (int)(from / 1000), 0);
+            tr_fill(msg, sizeof msg, "From the start: download it to go on from %s", at, NULL);
+            ui_toast(msg, 3000);
+        }
+        S.pod_play.told = from;
+        if (pos <= from) {
+            S.pod_play.pos = S.pod_play.saved = from;
+            return 0;
+        }
     }
     S.pod_play.pos = pos;
     if (len) S.pod_play.len = len;
@@ -256,18 +277,12 @@ void pod_play_episode(int i)
     snprintf(pe.id, sizeof pe.id, "%s", s->id);
     snprintf(pe.key, sizeof pe.key, "%s", e->key);
     pe.len_ms = st.len_ms ? st.len_ms : (uint32_t)e->dur_s * 1000;
+    pe.start_ms = st.played ? 0 : st.pos_ms;    /* (streamed too: from there, if its server can) */
     if (S.pod_on_card[i]) {
         pod_episode_path(pod_dir(), s->id, e, pe.path, sizeof pe.path);
-        pe.start_ms = st.played ? 0 : st.pos_ms;
     } else {
         if (!pod_net(WT_OK)) return;
         snprintf(pe.path, sizeof pe.path, "%s", e->url);
-        if (st.pos_ms >= 60000) {
-            char at[16], msg[96];
-            fmt_time(at, sizeof at, (int)(st.pos_ms / 1000), 0);
-            tr_fill(msg, sizeof msg, "From the start: download it to go on from %s", at, NULL);
-            ui_toast(msg, 3000);
-        }
     }
     if (!pod_track() && S.pod_play.key[0])
         pod_save_play(0);                         /* the one playing: where it is now, not 15 s ago */
@@ -277,6 +292,7 @@ void pod_play_episode(int i)
     snprintf(S.pod_play.id, sizeof S.pod_play.id, "%s", pe.id);
     snprintf(S.pod_play.key, sizeof S.pod_play.key, "%s", pe.key);
     S.pod_play.pos = S.pod_play.saved = pe.start_ms;
+    S.pod_play.told = 0;
     S.pod_play.len = pe.len_ms;
     S.now_playing_view = 1;
 }

@@ -4,12 +4,22 @@
 include(FetchContent)
 find_package(PkgConfig REQUIRED)
 # FATHOM_SIM_HEADLESS: no SDL linked at all: the screenshots and the headless
-# checks only, no window. For running them under the sanitizers on a Mac whose
-# SDL2 is sdl2-compat: that library refuses to load in a sanitized program and
-# puts a dialog on the screen, before main() is reached.
+# checks only, no window.
 option(FATHOM_SIM_HEADLESS "Build the simulator without SDL (headless modes only)" OFF)
 if(NOT FATHOM_SIM_HEADLESS)
   pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
+  # A Mac's SDL2 may be sdl2-compat, which loads SDL3 by name as it starts and
+  # finds it by its own search path. In a sanitized program the sanitizer's
+  # dlopen makes the call, so that path isn't searched, SDL3 isn't found and
+  # sdl2-compat puts "Failed loading SDL3 library" on the screen before main().
+  # SDL3's folder in the program's own search path finds it either way.
+  if(APPLE)
+    pkg_check_modules(SDL3 QUIET sdl3)
+    if(SDL3_FOUND AND SDL3_LIBRARY_DIRS)
+      list(GET SDL3_LIBRARY_DIRS 0 FATHOM_SDL3_LIBDIR)
+      set(FATHOM_SDL3_RPATH "LINKER:-rpath,${FATHOM_SDL3_LIBDIR}")
+    endif()
+  endif()
 endif()
 
 set(LV_CONF_PATH ${CMAKE_CURRENT_SOURCE_DIR}/lv_conf.h CACHE FILEPATH "LVGL config" FORCE)
@@ -29,6 +39,9 @@ if(FATHOM_SIM_HEADLESS)
   target_link_libraries(fathom-sim PRIVATE fathom_player lvgl)
 else()
   target_link_libraries(lvgl PUBLIC PkgConfig::SDL2)
+  if(FATHOM_SDL3_RPATH)
+    target_link_options(lvgl INTERFACE ${FATHOM_SDL3_RPATH})   # (each program linking SDL: see above)
+  endif()
   add_executable(fathom-sim main.c ${FATHOM_SRC_UI} ../app/audio/out_sdl.c)
   target_link_libraries(fathom-sim PRIVATE fathom_player lvgl PkgConfig::SDL2)
 endif()

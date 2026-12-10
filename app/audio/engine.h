@@ -37,7 +37,10 @@ typedef struct {
     int            output_lost;  /* a write or open failed (device gone); the engine paused */
     int            starting;     /* a track is about to start (engine_play not yet taken up) */
     uint32_t       start_ms;     /* ...from there in (engine_play_at) */
+    int            start_missed; /* the track playing was to start part-way in and couldn't
+                                    (a stream whose server can't jump): it plays from its start */
     int            start_paused; /* ...and it will start paused */
+    int            net_lost;     /* stopped: a stream whose connection was lost, not one played to its end */
     int            eq;           /* the EQ is on for this track */
     int            crossfeed;    /* ...and the crossfeed (XF_LIGHT..; XF_OFF: off, or a mono track) */
     int            width;        /* ...and the stereo width, in percent (100: untouched, or a mono track) */

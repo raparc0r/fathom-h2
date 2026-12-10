@@ -17,6 +17,7 @@
 #include <zlib.h>
 
 #include "library/library.h"
+#include "core/thread.h"
 #include "net/radiodir.h"
 #include "net/radioicon.h"
 #include "test_util.h"
@@ -120,8 +121,8 @@ static long fake_fetch(const char *url, char *buf, size_t cap, const volatile in
     if (calls < 32) snprintf(asked[calls], sizeof asked[calls], "%s", url);
     calls++;
     pthread_mutex_unlock(&mu);
-    for (int t = 0; t < slow_ms && !(abort && *abort); t += 10) t_sleep_ms(10);
-    if (abort && *abort) return -1;
+    for (int t = 0; t < slow_ms && !flag_get(abort); t += 10) t_sleep_ms(10);
+    if (flag_get(abort)) return -1;
     if (offline || (strstr(url, "unreachable") && !reach)) return -1;
     /* stations' own sites: their pages, and what the pages name */
     if (!strcmp(url, "https://touch.example/"))

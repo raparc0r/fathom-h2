@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "library/lyrics.h"
+#include "core/thread.h"
 #include "library/tags.h"
 #include "net/lyricfind.h"
 #include "test_flac.h"
@@ -460,10 +461,12 @@ static void test_answers(void)
     CHECK(lf_pick_timed(SEARCH, sizeof SEARCH - 1, &other, &text, &len) == 0 && !text);   /* (no artist of ours: none) */
 }
 
-static int g_asked, g_with_album, g_without, g_hold;
+static int g_with_album, g_without;
+static _Atomic int g_asked, g_hold;   /* (read by the fake's thread) */
 static const char *g_first, *g_second;       /* the answers with the album, and without (NULL: "not there") */
 static const char *g_search;                 /* the search's answer (NULL: "not there") */
-static int g_searched, g_hold_search;
+static _Atomic int g_searched;
+static _Atomic int g_hold_search;
 static long g_fail;                          /* what the fetch returns instead, if not 0 */
 
 static long fake_fetch(const char *url, char *buf, size_t cap, const volatile int *abort)
@@ -471,8 +474,8 @@ static long fake_fetch(const char *url, char *buf, size_t cap, const volatile in
     g_asked++;
     if (strstr(url, "/api/search?")) {
         g_searched++;
-        while (g_hold_search && !*abort) t_sleep_ms(5);
-        if (*abort) return -1;
+        while (g_hold_search && !flag_get(abort)) t_sleep_ms(5);
+        if (flag_get(abort)) return -1;
         if (g_fail) return g_fail;
         if (!g_search) return -3;
         snprintf(buf, cap, "%s", g_search);
@@ -481,8 +484,8 @@ static long fake_fetch(const char *url, char *buf, size_t cap, const volatile in
     int with = strstr(url, "&album_name=") != NULL;
     if (with) g_with_album++;
     else g_without++;
-    while (g_hold && !*abort) t_sleep_ms(5);     /* (a server that doesn't answer) */
-    if (*abort) return -1;
+    while (g_hold && !flag_get(abort)) t_sleep_ms(5);     /* (a server that doesn't answer) */
+    if (flag_get(abort)) return -1;
     if (g_fail) return g_fail;
     const char *a = with ? g_first : g_second;
     if (!a) return -3;

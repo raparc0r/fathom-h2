@@ -25,6 +25,7 @@
 
 #include "core/clock.h"
 #include "library/library.h"
+#include "library/tags.h"
 #include "test_db.h"
 #include "test_flac.h"
 #include "test_util.h"
@@ -129,7 +130,7 @@ static void test_open_and_levelling(const char *dir)
     CHECK(before_calls == 1 && before_from == 0);
     CHECK(lib && library_scan(lib, music, NULL, NULL) == 5);
     library_close(lib);
-    CHECK(t_db_int(db, "PRAGMA user_version") == 15);
+    CHECK(t_db_int(db, "PRAGMA user_version") == 16);
 
     /* a column an upgrade would fill, emptied: an open of an up-to-date
      * library leaves it (it doesn't look) */
@@ -159,7 +160,7 @@ static void test_open_and_levelling(const char *dir)
     library_set_before_upgrade(NULL);
     CHECK(library_upgrade_needed(db) == 0);
     CHECK(t_db_int(db, "SELECT COUNT(*) FROM tracks WHERE sort IS NULL") == 0);
-    CHECK(t_db_int(db, "PRAGMA user_version") == 15);
+    CHECK(t_db_int(db, "PRAGMA user_version") == 16);
     library_close(lib);
     /* ...and one from 0.16.0 (8: the search text every word in a row, no index
      * of it) gets its search keys (name|artist|album) and their index, and
@@ -230,10 +231,12 @@ static void make_album(const char *music, const char *name, int count)
 typedef struct {
     library_t *lib;
     const char *music;
-    int result, calls, cancel_after;   /* cancel_after: at that progress call (0: never) */
+    int result, cancel_after;
+    _Atomic int calls;                 /* (read by the test as the job runs) */
+    /* cancel_after: at that progress call (0: never) */
     const char *cancel_unless;         /* ...whose path doesn't have this in it */
     useconds_t nap;                    /* each progress call: slower files, as the H2's card */
-    volatile int done;
+    _Atomic int done;
     char where[160];                   /* the last progress call: a file, "covers" (for a slow write's report) */
 } scan_job_t;
 
@@ -848,9 +851,13 @@ static void test_groups_where_changed(const char *dir)
 /* ---- a first scan loads in bulk: the tracks' indexes set aside, built at the end ----
  * The same library as one scanned the slow way; and cut short mid-scan, the
  * next open builds the indexes before anything else. */
+/* (the tracks' indexes a first scan sets aside: all but tracks_row, which it
+ * keeps -- songs go in in id order, so that one is only added to at its end,
+ * and the rows of a list opened meanwhile read through it) */
 static int64_t track_indexes(const char *db)
 {
-    return t_db_int(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name='tracks' AND sql IS NOT NULL");
+    return t_db_int(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name='tracks' AND sql IS NOT NULL"
+                        " AND name<>'tracks_row'");
 }
 
 static void test_bulk_load(const char *dir)
@@ -900,6 +907,7 @@ static void test_bulk_load(const char *dir)
     job_run(&job);
     CHECK(job.result == -1);
     CHECK(track_indexes(db3) == 0 && t_db_int(db3, "SELECT COUNT(*) FROM bulk_idx") == want);
+    CHECK(t_db_int(db3, "SELECT COUNT(*) FROM sqlite_master WHERE name='tracks_row'") == 1);   /* (kept) */
     /* a song ends while that first scan is still going: its play is written by
      * the library's own thread, whose connection leaves the indexes aside (as
      * a whole library opened there, it built them over the half-filled table,
@@ -917,6 +925,13 @@ static void test_bulk_load(const char *dir)
     CHECK(t_db_int(db3, "SELECT COUNT(*) FROM sqlite_master WHERE name='bulk_idx'") == 0);
     CHECK(library_upgrade_needed(db3) == 0 && library_scan_unfinished(lib));
     CHECK(library_scan(lib, music, NULL, NULL) == 90 && library_check_plans(lib, NULL) == 0);   /* finished, not in bulk */
+    library_close(lib);
+    /* tracks_row not there (16's upgrade couldn't build it: a card too full): the next open builds it */
+    CHECK(t_db_exec(db3, "DROP INDEX tracks_row") == SQLITE_OK);
+    CHECK(t_db_int(db3, "SELECT COUNT(*) FROM sqlite_master WHERE name='tracks_row'") == 0);
+    lib = library_open(db3, art);
+    CHECK(lib && t_db_int(db3, "SELECT COUNT(*) FROM sqlite_master WHERE name='tracks_row'") == 1);
+    CHECK(lib && library_check_plans(lib, NULL) == 0);
     library_close(lib);
     /* an index that can't be made at that open (the card full; here, one that
      * names no table): the list of what is still to build is kept, the others
@@ -2045,6 +2060,123 @@ static int write_comp(const char *path, const char *title, const char *artist, c
                                                                   {"COMPILATION", flag}}});
 }
 
+/* An album in one MP3 with no Info frame, and a CUE sheet: read as the player reads a card's MP3s (its
+ * length a guess from the first frame's bitrate, far off for VBR), the sheet's tracks are where the
+ * sheet says, past the guess too. They were taken for "a sheet for another rip" beyond it: here the
+ * guess (0.5 s, a 320 kb/s frame before 32 kb/s ones) ends before the second track, and the album
+ * stayed one song. The last track's length isn't known then (the player finds it when it plays). */
+static void test_cue_guessed_mp3(const char *dir)
+{
+    char music[300], path[700], db[300], art[300];
+    snprintf(music, sizeof music, "%s/guess", dir);
+    mkdir(music, 0755);
+    snprintf(path, sizeof path, "%s/album.mp3", music);
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL);
+    if (!f) return;
+    unsigned char big[1044] = {0xFF, 0xFB, 0xE0, 0x00};   /* 320 kb/s */
+    unsigned char small[104] = {0xFF, 0xFB, 0x10, 0x00};  /* 32 kb/s */
+    fwrite(big, 1, sizeof big, f);
+    for (int i = 0; i < 199; i++) fwrite(small, 1, sizeof small, f);   /* 200 frames: 5.2 s */
+    CHECK(fclose(f) == 0);
+    snprintf(path, sizeof path, "%s/album.cue", music);
+    f = fopen(path, "wb");
+    if (f) {
+        fputs("PERFORMER \"Alpha\"\nTITLE \"Guessed\"\nFILE \"album.mp3\" MP3\n  TRACK 01 AUDIO\n    TITLE \"One\"\n"
+              "    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    TITLE \"Two\"\n    INDEX 01 00:02:00\n"
+              "  TRACK 03 AUDIO\n    TITLE \"Three\"\n    INDEX 01 00:04:00\n", f);
+        fclose(f);
+    }
+    snprintf(db, sizeof db, "%s/guess.db", dir);
+    snprintf(art, sizeof art, "%s/guess-art", dir);
+    tags_set_exact_mp3_length(0);                  /* (as on the H2: no walk of every frame) */
+    library_t *lib = library_open(db, art);
+    CHECK(lib && library_scan(lib, music, NULL, NULL) == 3);
+    CHECK(t_db_int(db, "SELECT COUNT(*) FROM tracks WHERE cue<>0 AND album='Guessed'") == 3);
+    CHECK(t_db_int(db, "SELECT duration_ms FROM tracks WHERE title='One'") == 2000);
+    CHECK(t_db_int(db, "SELECT duration_ms FROM tracks WHERE title='Two'") == 2000);
+    CHECK(t_db_int(db, "SELECT duration_ms FROM tracks WHERE title='Three'") == 0);
+    library_close(lib);
+    /* with every frame walked (the Mac's way) the length is known: the last track's too */
+    tags_set_exact_mp3_length(1);
+    snprintf(db, sizeof db, "%s/guess2.db", dir);
+    lib = library_open(db, art);
+    CHECK(lib && library_scan(lib, music, NULL, NULL) == 3);
+    long long last = t_db_int(db, "SELECT duration_ms FROM tracks WHERE title='Three'");
+    CHECKF(last > 1000 && last < 1400, "the last track: %lld ms, want about 1224", last);
+    library_close(lib);
+
+    /* A library from before that (0.26.0's: schema 15), the album in it as one long song: its
+     * length taken as ending before the sheet's second track. (Made here with a file as large,
+     * of the same date, that does end there: 20 frames, 0.52 s.) The sheet and the file as they
+     * were aren't read again by a scan; opened by this version, they are, once. */
+    struct stat st0;
+    snprintf(path, sizeof path, "%s/album.mp3", music);
+    CHECK(stat(path, &st0) == 0);
+    f = fopen(path, "wb");
+    CHECK(f != NULL);
+    if (!f) return;
+    unsigned char pad[860] = {0};
+    for (int i = 0; i < 20; i++) fwrite(big, 1, sizeof big, f);
+    fwrite(pad, 1, sizeof pad, f);
+    CHECK(fclose(f) == 0);
+    struct timeval tv[2] = {{st0.st_mtime, 0}, {st0.st_mtime, 0}};
+    CHECK(utimes(path, tv) == 0);
+    snprintf(db, sizeof db, "%s/guess3.db", dir);
+    lib = library_open(db, art);
+    CHECK(lib && library_scan(lib, music, NULL, NULL) == 1);
+    library_close(lib);
+    CHECK(t_db_int(db, "SELECT COUNT(*) FROM tracks WHERE cue<>0") == 0);
+    f = fopen(path, "wb");                         /* the album itself, as large, of the same date */
+    CHECK(f != NULL);
+    if (!f) return;
+    fwrite(big, 1, sizeof big, f);
+    for (int i = 0; i < 199; i++) fwrite(small, 1, sizeof small, f);
+    CHECK(fclose(f) == 0);
+    CHECK(utimes(path, tv) == 0);
+    tags_set_exact_mp3_length(0);
+    lib = library_open(db, art);
+    CHECK(lib && library_scan(lib, music, NULL, NULL) == 1);     /* (as it was: not read again) */
+    library_close(lib);
+    CHECK(t_db_exec(db, "PRAGMA user_version=15") == SQLITE_OK);
+    lib = library_open(db, art);
+    CHECK(lib && library_scan(lib, music, NULL, NULL) == 3);
+    library_close(lib);
+    CHECK(t_db_int(db, "SELECT COUNT(*) FROM tracks WHERE cue<>0 AND album='Guessed'") == 3);
+    CHECK(t_db_int(db, "SELECT COUNT(*) FROM tracks WHERE cue=0") == 0);
+    /* ...and one that lost its last track (the length taken as ending before the third: 3 s) */
+    tags_set_exact_mp3_length(1);
+    f = fopen(path, "wb");
+    CHECK(f != NULL);
+    if (!f) return;
+    static unsigned char rest[21740 - 115 * 104];
+    for (int i = 0; i < 115; i++) fwrite(small, 1, sizeof small, f);   /* 115 frames: 3.0 s */
+    fwrite(rest, 1, sizeof rest, f);
+    CHECK(fclose(f) == 0);
+    CHECK(utimes(path, tv) == 0);
+    snprintf(db, sizeof db, "%s/guess4.db", dir);
+    lib = library_open(db, art);
+    CHECK(lib && library_scan(lib, music, NULL, NULL) == 2);
+    library_close(lib);
+    f = fopen(path, "wb");
+    CHECK(f != NULL);
+    if (!f) return;
+    fwrite(big, 1, sizeof big, f);
+    for (int i = 0; i < 199; i++) fwrite(small, 1, sizeof small, f);
+    CHECK(fclose(f) == 0);
+    CHECK(utimes(path, tv) == 0);
+    tags_set_exact_mp3_length(0);
+    lib = library_open(db, art);
+    CHECK(lib && library_scan(lib, music, NULL, NULL) == 2);     /* (as it was) */
+    library_close(lib);
+    CHECK(t_db_exec(db, "PRAGMA user_version=15") == SQLITE_OK);
+    lib = library_open(db, art);
+    CHECK(lib && library_scan(lib, music, NULL, NULL) == 3);
+    library_close(lib);
+    CHECK(t_db_int(db, "SELECT COUNT(*) FROM tracks WHERE cue<>0 AND album='Guessed'") == 3);
+    tags_set_exact_mp3_length(1);
+}
+
 static void test_compilation(const char *dir)
 {
     static const char *const ART[] = {"Alpha", "Beta", "Gamma"};
@@ -2103,7 +2235,7 @@ static void test_compilation(const char *dir)
                         "PRAGMA user_version=10") == SQLITE_OK);
     lib = library_open(db, art);
     CHECK(lib != NULL);
-    CHECK(t_db_int(db, "PRAGMA user_version") == 15);
+    CHECK(t_db_int(db, "PRAGMA user_version") == 16);
     CHECK(t_db_int(db, "SELECT COUNT(*) FROM tracks WHERE mtime=0") == 0);
     library_close(lib);
     /* ...and the same library without it (from 0.24.0): read again once */
@@ -3135,6 +3267,7 @@ int main(void)
     test_playlists_stopped(dir);
     test_check_and_import(dir);
     test_compilation(dir);
+    test_cue_guessed_mp3(dir);
     test_compilation_unflagged(dir);
     test_mp3_read_again(dir);
     test_long_artist(dir);

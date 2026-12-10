@@ -2,6 +2,8 @@
 /* Additional terms under GPLv3 section 7: see LICENSE. */
 /* Typing with the wheel (Search, names, passwords): its row, the text kept, finished, and the searches it starts. */
 #include "ui/ui_internal.h"
+#include "core/thread.h"
+#include "core/lat.h"
 
 /* ---------- typing with the wheel ---------- */
 
@@ -133,11 +135,218 @@ void search_row(int r, char *main, size_t mn, char *meta, size_t tn)
     else library_row(S.lib, LIB_SONGS, id, main, mn, meta, tn);
 }
 
+/* ---------- Search on a thread of its own ----------
+ * A search through 50,000 songs takes 0.3-0.5 s on the H2 (every song's key
+ * read and matched); on the UI's thread that froze the screen and the wheel
+ * after each letter typed (measured 2026-12-06: 0.39-0.50 s a letter). With
+ * the worker started (the H2: ui_search_worker_start), what's typed goes to a
+ * thread with a read-only connection of its own (library_open_reader, open
+ * while Search is), the newest text only: the list keeps the last results
+ * until the new ones come in (search_poll), and the wheel turns meanwhile.
+ * Without it (the simulator and its checks), here, as before. */
+#define SW_POLL_MS 20
+static struct {
+    pthread_mutex_t m;
+    pthread_cond_t c;
+    int on, stop;                 /* the thread is up; told to stop */
+    library_t *of;                /* the UI's library, whose file the reader opens */
+    library_t *lib;               /* the reader (opened at the first search, closed when Search is gone) */
+    int close_lib;                /* asked to close it */
+    char want[ENTRY_CAP + 1];     /* the newest text asked for */
+    unsigned want_gen, done_gen;  /* asked; answered (equal: nothing under way) */
+    unsigned taken_gen;           /* the answer in the list (S.found) is the one to this */
+    lib_search_t res;             /* the answer to want_gen, for the UI to take */
+    int have;                     /* ...there is one */
+    int failed;                   /* no reader: the UI searches itself */
+    lv_timer_t *poll;
+} g_sw = {.m = PTHREAD_MUTEX_INITIALIZER, .c = PTHREAD_COND_INITIALIZER};
+
+static void *sw_thread(void *arg)
+{
+    (void)arg;
+    thread_nice(2);                               /* (behind the music and the screen, ahead of the covers) */
+    pthread_mutex_lock(&g_sw.m);
+    for (;;) {
+        while (!g_sw.stop && g_sw.want_gen == g_sw.done_gen && !g_sw.close_lib) pthread_cond_wait(&g_sw.c, &g_sw.m);
+        if (g_sw.stop) break;
+        if (g_sw.want_gen == g_sw.done_gen) {      /* (only the close asked) */
+            g_sw.close_lib = 0;
+            library_t *old = g_sw.lib;
+            g_sw.lib = NULL;
+            pthread_mutex_unlock(&g_sw.m);
+            library_close(old);
+            pthread_mutex_lock(&g_sw.m);
+            continue;
+        }
+        unsigned gen = g_sw.want_gen;
+        char q[sizeof g_sw.want];
+        memcpy(q, g_sw.want, sizeof q);
+        g_sw.close_lib = 0;                        /* (searching again: kept) */
+        library_t *lib = g_sw.lib;
+        pthread_mutex_unlock(&g_sw.m);
+        /* (opened with the lock let go: it reads the database's schema from the card,
+         * and the UI's thread takes the lock at each letter and every 20 ms) */
+        if (!lib) lib = library_open_reader(g_sw.of);
+        lib_search_t r;
+        memset(&r, 0, sizeof r);
+        if (lib) library_search_stop_on(lib, &g_sw.want_gen, gen);   /* (a letter typed meanwhile ends it) */
+        if (lib && q[0]) library_search(lib, q, &r);
+        pthread_mutex_lock(&g_sw.m);
+        g_sw.lib = lib;
+        g_sw.done_gen = gen;
+        g_sw.failed = !lib;                        /* (a reader opened after one that couldn't: the thread's again) */
+        if (gen == g_sw.want_gen && lib) {         /* (typed on meanwhile: this one's let go) */
+            library_search_free(&g_sw.res);
+            g_sw.res = r;
+            g_sw.have = 1;
+        } else {
+            library_search_free(&r);
+        }
+        pthread_cond_broadcast(&g_sw.c);
+    }
+    library_t *old = g_sw.lib;
+    g_sw.lib = NULL;
+    library_close(old);
+    library_search_free(&g_sw.res);
+    g_sw.have = 0;
+    g_sw.on = 0;
+    pthread_cond_broadcast(&g_sw.c);
+    pthread_mutex_unlock(&g_sw.m);
+    return NULL;
+}
+
+void ui_search_worker_start(void)
+{
+    pthread_mutex_lock(&g_sw.m);
+    int start = !g_sw.on && S.lib;
+    if (start) { g_sw.of = S.lib; g_sw.stop = 0; g_sw.failed = 0; g_sw.on = 1; }
+    int asked = start && g_sw.done_gen != g_sw.want_gen;   /* (one the stop caught: run now) */
+    pthread_mutex_unlock(&g_sw.m);
+    if (asked && g_sw.poll) lv_timer_resume(g_sw.poll);
+    if (start && thread_detached(sw_thread, NULL, 256 * 1024) != 0) {   /* (SQLite's steps: room) */
+        pthread_mutex_lock(&g_sw.m);
+        g_sw.on = 0;
+        /* (one the stop caught, and no thread to run it: searched here at the next
+         * poll, as when the worker has no reader, not left with the text before's list) */
+        if (asked) { g_sw.done_gen = g_sw.want_gen; g_sw.failed = 1; }
+        pthread_mutex_unlock(&g_sw.m);
+    }
+}
+
+/* Before the library is closed: a search under way ends, and the reader is closed */
+void ui_search_worker_stop(void)
+{
+    pthread_mutex_lock(&g_sw.m);
+    g_sw.stop = 1;
+    /* (a search under way stops at once: its answer was to be let go anyway) */
+    unsigned asked = g_sw.want_gen;
+    __atomic_store_n(&g_sw.want_gen, asked + 1, __ATOMIC_RELAXED);
+    pthread_cond_broadcast(&g_sw.c);
+    while (g_sw.on) pthread_cond_wait(&g_sw.c, &g_sw.m);
+    /* (the list has the newest text's answer: nothing left asked; one not begun,
+     * or caught under way, or answered but not yet taken: run again on start) */
+    if (g_sw.taken_gen == asked) g_sw.done_gen = g_sw.taken_gen = g_sw.want_gen;   /* (...at the next stop too: the
+                                                                                     * list's answer is still the newest) */
+    else g_sw.done_gen = asked;
+    pthread_mutex_unlock(&g_sw.m);
+    if (g_sw.poll) lv_timer_pause(g_sw.poll);
+}
+
+int ui_test_search_asked(void)
+{
+    pthread_mutex_lock(&g_sw.m);
+    int asked = g_sw.done_gen != g_sw.want_gen;
+    pthread_mutex_unlock(&g_sw.m);
+    return asked;
+}
+
+/* The newest answer into the list (with g_sw.m held); 1 if there was one */
+static int sw_take(void)
+{
+    if (g_sw.have && g_sw.done_gen == g_sw.want_gen) {
+        library_search_free(&S.found);
+        S.found = g_sw.res;
+        memset(&g_sw.res, 0, sizeof g_sw.res);
+        g_sw.have = 0;
+        g_sw.taken_gen = g_sw.done_gen;
+        return 1;
+    }
+    return 0;
+}
+
+/* The worker couldn't open its reader: searched here, the old way (with g_sw.m held) */
+static int sw_failed_here(void)
+{
+    if (!g_sw.failed || g_sw.done_gen != g_sw.want_gen) return 0;
+    char q[sizeof g_sw.want];
+    memcpy(q, g_sw.want, sizeof q);
+    g_sw.failed = 0;
+    library_search_free(&S.found);
+    if (S.lib && q[0]) library_search(S.lib, q, &S.found);
+    g_sw.taken_gen = g_sw.want_gen;
+    return 1;
+}
+
+static void search_poll(lv_timer_t *t)
+{
+    pthread_mutex_lock(&g_sw.m);
+    int got = sw_take() || sw_failed_here();
+    int waiting = g_sw.on && g_sw.done_gen != g_sw.want_gen;
+    pthread_mutex_unlock(&g_sw.m);
+    if (got) LAT("search: answer in, %d found", S.found.n);
+    if (!waiting) lv_timer_pause(t);
+    if (got && S.depth > 0 && S.stack[S.depth - 1].kind == L_SEARCH) render(R_CONTENT);
+}
+
+/* What's being searched for answered, waiting for it if it's under way
+ * (<Menu> to the results: they're those of all that's typed) */
+void search_settle(void)
+{
+    pthread_mutex_lock(&g_sw.m);
+    while (g_sw.on && g_sw.done_gen != g_sw.want_gen) pthread_cond_wait(&g_sw.c, &g_sw.m);
+    if (!sw_take()) sw_failed_here();
+    pthread_mutex_unlock(&g_sw.m);
+}
+
+/* Search gone from the screens: its reader closed (memory), the thread kept */
+void search_idle(void)
+{
+    pthread_mutex_lock(&g_sw.m);
+    if (g_sw.on && g_sw.lib && !g_sw.close_lib && g_sw.done_gen == g_sw.want_gen) {
+        g_sw.close_lib = 1;
+        pthread_cond_broadcast(&g_sw.c);
+    }
+    pthread_mutex_unlock(&g_sw.m);
+}
+
 void search_run(void)
 {
     const char *text = S.entry_kept_on ? S.entry_kept : S.entry;   /* (a password being typed over Search: Search's own) */
+    pthread_mutex_lock(&g_sw.m);
+    int worker = g_sw.on;
+    if (worker) {
+        snprintf(g_sw.want, sizeof g_sw.want, "%s", text);
+        __atomic_store_n(&g_sw.want_gen, g_sw.want_gen + 1, __ATOMIC_RELAXED);   /* (read unlocked by a search under way) */
+        library_search_free(&g_sw.res);            /* (an answer not taken yet: to older text) */
+        g_sw.have = 0;
+        pthread_cond_broadcast(&g_sw.c);
+    }
+    pthread_mutex_unlock(&g_sw.m);
+    if (worker) {
+        LAT("search: asked");
+        if (!text[0]) library_search_free(&S.found);   /* (nothing typed: no results, at once) */
+        if (!g_sw.poll) g_sw.poll = lv_timer_create(search_poll, SW_POLL_MS, NULL);
+        if (g_sw.poll) lv_timer_resume(g_sw.poll);
+        return;
+    }
     library_search_free(&S.found);
     if (S.lib && text[0]) library_search(S.lib, text, &S.found);
+    /* (answered here: a search the worker's stop caught isn't run when it starts again) */
+    pthread_mutex_lock(&g_sw.m);
+    snprintf(g_sw.want, sizeof g_sw.want, "%s", text);
+    __atomic_store_n(&g_sw.want_gen, g_sw.want_gen + 1, __ATOMIC_RELAXED);
+    g_sw.done_gen = g_sw.taken_gen = g_sw.want_gen;
+    pthread_mutex_unlock(&g_sw.m);
 }
 
 /* The typing text emptied, the cursor at its end and the wheel on its first
@@ -296,6 +505,7 @@ void entry_finish(level_t *l)
     if (S.find_timer) lv_timer_delete(S.find_timer);
     S.find_timer = NULL;
     if (l->kind == L_SEARCH) {
+        search_settle();                           /* (the results of all that's typed, one on its way waited for) */
         if (list_count(l) > 1) l->sel = 1;
     } else if (l->kind == L_RDIR_SEARCH || l->kind == L_POD_SEARCH) {
         if (!S.entry[0]) { ui_toast("Type a name first", 1500); return; }
@@ -341,6 +551,7 @@ void entry_finish(level_t *l)
         char name[sizeof S.entry];
         entry_trimmed(name, sizeof name);
         if (!name[0]) { ui_toast("Type a name first", 1500); return; }
+        memset(S.the.name, 0, sizeof S.the.name);   /* (the_changed compares every byte: none of a longer name left) */
         snprintf(S.the.name, sizeof S.the.name, "%s", name);
         S.the_dirty = 1;
         pop();
@@ -353,8 +564,7 @@ void entry_finish(level_t *l)
         entry_trimmed(name, sizeof name);
         if (name[0] && library_playlist_rename(S.lib, S.rename_id, name) == 0) {
             pop();
-            level_t *up = &S.stack[S.depth - 1];   /* show the new name */
-            if (up->kind == L_PLAYLISTS) playlists_load(up);
+            playlists_changed();                   /* show the new name (in its place in the order) */
             ui_toast("Playlist renamed", 1500);
         } else {
             ui_toast(name[0] ? "Can't rename the playlist" : "Type a name first", 1500);

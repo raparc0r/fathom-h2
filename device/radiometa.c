@@ -20,6 +20,7 @@
 #include "audio/ff_util.h"
 #include "core/lat.h"
 #include "library/library.h"
+#include "net/http.h"
 #include "net/netclock.h"
 #include "net/neturl.h"
 #include "player/rfmeta.h"
@@ -74,6 +75,10 @@ static unsigned char *fetch(const char *url, job_t *job, size_t max, size_t *len
     int r = avio_open2(&pb, url, AVIO_FLAG_READ, &icb, &opt);
     av_dict_free(&opt);
     if (r < 0 && !interrupted(job)) netclock_net_failed(url);   /* (the clock may be why: netclock.h) */
+    if (r < 0 && !interrupted(job)) {
+        char why[AV_ERROR_MAX_STRING_SIZE];
+        http_log_failed(url, av_make_error_string(why, sizeof why, r));
+    }
     if (r < 0) return NULL;
     unsigned char *buf = malloc(max + 1);
     size_t n = 0;

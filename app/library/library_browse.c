@@ -77,8 +77,13 @@ const char *list_sql(lib_view_t view, int64_t parent, int64_t *cut)
             break;
         case LIB_SMART_REPEAT:
             smart_cut = now - 30 * 86400;
-            sql = "SELECT track_id FROM plays WHERE at>?1 AND track_id IN (SELECT id FROM tracks)"
-                  " GROUP BY track_id HAVING COUNT(*)>=2 ORDER BY COUNT(*) DESC, MAX(at) DESC LIMIT 50";
+            /* (the songs still there looked up only for those played twice or more: looked
+             * up for every play of the month, 685 of them, it took 0.46-0.72 s of opening
+             * Playlists on the H2 with 50,000 songs, 2026-12-06; MATERIALIZED, or SQLite
+             * moves the lookup back in among the plays) */
+            sql = "WITH r AS MATERIALIZED (SELECT track_id, COUNT(*) AS n, MAX(at) AS last FROM plays WHERE at>?1"
+                  " GROUP BY track_id HAVING n>=2)"
+                  " SELECT track_id FROM r WHERE track_id IN (SELECT id FROM tracks) ORDER BY n DESC, last DESC LIMIT 50";
             break;
         case LIB_SMART_NOT_HEARD:
             smart_cut = now - 90 * 86400;
@@ -132,6 +137,80 @@ static int list_ended(lib_list_t *out, int rc, const char *what)
  * list the songs of (?2). (A variable of the file's once, set around the
  * call: two threads listing at once, each on its own connection, could have
  * one list the other's album.) */
+/* Songs and Never played, the lists as long as the library, read in one
+ * step: each id handed to list_put() as the query reaches it, in the list's
+ * order, and no row coming out (on the H2, a step costs about 5 us a row
+ * besides the row itself: a quarter of a second for 50,000 songs). The order
+ * is the index's, so it's right only if SQLite sorts nothing (the plan check,
+ * library_check_plans, and a count of sorts afterwards: one there, and the
+ * list is read again a row a step). NULL: the view has none. */
+const char *list_sql_one(lib_view_t view, int64_t parent)
+{
+    if (view == LIB_SONGS) return "SELECT 1 FROM tracks WHERE list_put(id)=0 ORDER BY sort, title COLLATE NOCASE";
+    if (view == LIB_SMART && parent == LIB_SMART_NEVER)
+        /* (list_put only for the rows the list has, whatever order SQLite tries the terms in) */
+        return "SELECT 1 FROM albums a CROSS JOIN tracks t ON t.album_id=a.id"
+               " WHERE t.play_count=0 AND t.skip_count=0"
+               " AND CASE WHEN t.play_count=0 AND t.skip_count=0 THEN list_put(t.id)=0 ELSE 0 END"
+               " ORDER BY a.sort, a.year, a.id, t.disc, t.track";
+    return NULL;
+}
+
+typedef struct { lib_list_t *out; int cap, nomem; } list_run_t;
+
+/* SQL list_put(id): the id onto the list being read; 1 (so no row comes out) */
+static void sql_list_put(sqlite3_context *ctx, int argc, sqlite3_value **argv)
+{
+    (void)argc;
+    list_run_t *r = *(list_run_t **)sqlite3_user_data(ctx);
+    if (!r) { sqlite3_result_error(ctx, "no list", -1); return; }
+    int64_t *ni = vec_room(r->out->ids, r->out->n, &r->cap, 256, sizeof *ni);
+    if (!ni) { r->nomem = 1; sqlite3_result_error_nomem(ctx); return; }
+    r->out->ids = ni;
+    r->out->ids[r->out->n++] = sqlite3_value_int64(argv[0]);
+    sqlite3_result_int(ctx, 1);
+}
+
+void browse_register(library_t *lib)
+{
+    sqlite3_create_function(lib->db, "list_put", 1, SQLITE_UTF8, &lib->list_run, sql_list_put, NULL, NULL);
+}
+
+static int g_list_one = 1, g_lists_one;
+int library_test_list_one(int on)
+{
+    g_list_one = on;
+    return __atomic_load_n(&g_lists_one, __ATOMIC_RELAXED);
+}
+
+/* list_ids in one step (list_sql_one): 1 read, 0 not (nothing kept: read it a row a step) */
+static int list_one(library_t *lib, lib_view_t view, int64_t parent, lib_list_t *out)
+{
+    const char *sql = g_list_one ? list_sql_one(view, parent) : NULL;
+    sqlite3_stmt *s = sql ? prep(lib->db, sql) : NULL;
+    if (!s) return 0;
+    if (view == LIB_SMART) {
+        int64_t cut;
+        (void)list_sql(view, parent, &cut);
+        if (cut) sqlite3_bind_int64(s, 1, cut);
+    }
+    list_run_t r = {.out = out};
+    lib->list_run = &r;
+    int rc = sqlite3_step(s);
+    lib->list_run = NULL;
+    int sorted = sqlite3_stmt_status(s, SQLITE_STMTSTATUS_SORT, 0) > 0;
+    sqlite3_finalize(s);
+    if (rc == SQLITE_DONE && !sorted && !r.nomem) {
+        __atomic_fetch_add(&g_lists_one, 1, __ATOMIC_RELAXED);
+        return 1;
+    }
+    if (sorted) fprintf(stderr, "library: %s sorted in one step: read again a row a step\n", view == LIB_SONGS ? "Songs" : "a list");
+    free(out->ids);
+    out->ids = NULL;
+    out->n = 0;
+    return 0;
+}
+
 static int list_ids(library_t *lib, lib_view_t view, int64_t parent, int64_t album, lib_list_t *out)
 {
     int64_t smart_cut = 0;
@@ -144,6 +223,7 @@ static int list_ids(library_t *lib, lib_view_t view, int64_t parent, int64_t alb
         parent = db_int(lib->db, "SELECT id FROM folders WHERE parent=0 ORDER BY length(path) LIMIT 1", 0, 0);
     memset(out, 0, sizeof *out);
     out->view = view;
+    if (list_one(lib, view, parent, out)) return out->n;
     sqlite3_stmt *s = prep(lib->db, sql);
     if (!s) return -1;
     if (view == LIB_ARTIST_ALBUMS || view == LIB_ALBUM_TRACKS || view == LIB_PLAYLIST_TRACKS ||

@@ -52,7 +52,7 @@ static struct {
     int down;                   /* share_shutdown: the player is going, nothing is started again */
     int tried;                  /* the worker has started lighttpd (or tried) this session */
     unsigned kick;              /* +1 with each of the above changed: the worker looks */
-    char password[32];
+    char password[65];          /* (up to 64 bytes: one hand-written in settings.ini, not cut) */
     /* what the UI sees */
     int state;                  /* UI_SHARE_* */
     char ip[16];
@@ -86,10 +86,27 @@ static void wipe(void *p, size_t n)
     while (n--) *v++ = 0;
 }
 
+/* What the script said on stderr with nothing gone wrong ("share: left up-X: it was being moved
+ * into place when the power went"): to the player's log, a line each. It was kept only to say why
+ * a start failed, and thrown away at off: the line reached no log. */
+static void said(char *out)
+{
+    char *save = NULL;
+    for (char *l = strtok_r(out, "\n", &save); l; l = strtok_r(NULL, "\n", &save))
+        if (*l) fprintf(stderr, "%s\n", l);
+}
+
+static void script_off(void)
+{
+    char out[600] = "";
+    sh_run(FATHOM_SHARE " off 2>&1 >/dev/null", out, sizeof out);
+    said(out);
+}
+
 /* full: what takes room on the card refused (share_room.h) */
 static int start(const char *music, const char *password, int full)
 {
-    char qm[600], qp[4 * 64 + 3], c[1000], err[200] = "", fp[24];   /* (a password of 64 bytes, all quotes) */
+    char qm[600], qp[4 * 64 + 3], c[1000], err[600] = "", fp[24];   /* (a password of 64 bytes, all quotes) */
     if (tlscert_ensure(CERT_KEY, CERT_CRT, HOST, fp, sizeof fp)) return -1;
     pthread_mutex_lock(&S.mu);
     snprintf(S.cert, sizeof S.cert, "%s", fp);
@@ -103,10 +120,16 @@ static int start(const char *music, const char *password, int full)
     int st = sh_run(c, err, sizeof err);
     wipe(qp, sizeof qp); wipe(c, sizeof c);           /* (the password in both, done with) */
     if (st) {
-        err[strcspn(err, "\n")] = '\0';
-        fprintf(stderr, "share: didn't start: %s\n", err);
+        /* (why: the script's last line. Its first was taken, which since the script says what an
+         * upload left behind was "share: left up-X", and the reason after it reached no log) */
+        size_t n = strlen(err);
+        while (n && err[n - 1] == '\n') err[--n] = '\0';
+        char *why = strrchr(err, '\n');
+        if (why) { *why++ = '\0'; said(err); } else why = err;
+        fprintf(stderr, "share: didn't start: %s\n", why);
         return -1;
     }
+    said(err);
     if (full) fprintf(stderr, "share: on (https://" HOST "/, certificate %s), uploads refused: under %d MB free on the card\n",
                       fp, SHARE_RESERVE_MB);
     else fprintf(stderr, "share: on (https://" HOST "/, certificate %s)\n", fp);
@@ -115,7 +138,7 @@ static int start(const char *music, const char *password, int full)
 
 static void stop(void)
 {
-    sh_run(FATHOM_SHARE " off >/dev/null 2>&1", NULL, 0);
+    script_off();
     fprintf(stderr, "share: off\n");
 }
 
@@ -167,7 +190,7 @@ static void *worker(void *arg)
      * 40 to 80 ms of the main thread before Home was drawn. Nothing can start
      * a drive before it's done: only this thread starts one, in the loop below,
      * whatever share_set() and share_set_wifi() ask for meanwhile. */
-    sh_run(FATHOM_SHARE " off >/dev/null 2>&1", NULL, 0);
+    script_off();
     for (;;) {
         pthread_mutex_lock(&S.mu);
         if (running) {                       /* its log, once a second */
@@ -177,7 +200,7 @@ static void *worker(void *arg)
         }
         seen = S.kick;
         int want = S.want, wifi = S.wifi, restart = S.restart;
-        char pass[32], music[512];
+        char pass[65], music[512];
         snprintf(pass, sizeof pass, "%s", S.password);
         snprintf(music, sizeof music, "%s", S.music);
         S.restart = 0;

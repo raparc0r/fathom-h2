@@ -155,16 +155,41 @@ static uint32_t art_text(uint32_t rgb)
     return theme_contrast(0xFFFFFF, rgb) >= theme_contrast(0x111111, rgb) ? 0xFFFFFF : 0x111111;
 }
 
+/* A cover's colour as art shows it. One that neither white nor near-black reads on at 7:1 (reds,
+ * greens, blues and violets of middle lightness: 4.3:1 at worst) is moved until one does, so that
+ * art_text on art is always a text that can be read: darkened for white, or, when that is much the
+ * shorter way (half the steps or fewer), lightened for near-black. */
+static int art_reads(uint32_t rgb)
+{
+    return theme_contrast(0xFFFFFF, rgb) >= 7.0 || theme_contrast(0x111111, rgb) >= 7.0;
+}
+
+static uint32_t art_ground(uint32_t rgb)
+{
+    uint32_t dark = rgb, light = rgb;
+    int nd = 0, nl = 0;
+    for (; nd < 48 && !art_reads(dark); nd++) {
+        unsigned r = dark >> 16 & 255, g = dark >> 8 & 255, b = dark & 255;
+        dark = (r * 31 / 32) << 16 | (g * 31 / 32) << 8 | (b * 31 / 32);
+    }
+    for (; nl < 48 && !art_reads(light); nl++) {
+        unsigned r = light >> 16 & 255, g = light >> 8 & 255, b = light & 255;
+        light = (r + (255 - r + 31) / 32) << 16 | (g + (255 - g + 31) / 32) << 8 | (b + (255 - b + 31) / 32);
+    }
+    return nl * 2 <= nd ? light : dark;
+}
+
 int layout_set_art(int have, uint32_t rgb)
 {
-    uint32_t dim = 0, text = 0;
+    uint32_t art = 0, dim = 0, text = 0;
     if (have) {
-        dim = art_dim(rgb);
-        text = art_text(rgb);
+        art = art_ground(rgb);
+        dim = art_dim(rgb);                          /* (of the cover's colour itself, as it has been) */
+        text = art_text(art);
     }
-    if (have == g_art.have && (!have || rgb == g_art.art)) return 0;
+    if (have == g_art.have && (!have || (art == g_art.art && dim == g_art.dim))) return 0;
     g_art.have = have;
-    g_art.art = rgb;
+    g_art.art = art;
     g_art.dim = dim;
     g_art.text = text;
     return 1;
@@ -398,7 +423,11 @@ static int color(parse_t *p, const char *what, const char *v, layout_color_t *ou
         fail(p, "%s = %s: the cover's colours are for Now Playing and the header", what, v);
         return -1;
     }
-    if (role >= 0) { out->set = 1; out->role = (uint8_t)role; out->rgb = 0; return 0; }
+    if (role >= 0) {
+        if (LCOL_IS_ART(role)) p->l->names_art = 1;
+        out->set = 1; out->role = (uint8_t)role; out->rgb = 0;
+        return 0;
+    }
     int hex = v[0] == '#' && strlen(v) == 7;
     for (int i = 1; hex && i < 7; i++) hex = isxdigit((unsigned char)v[i]) != 0;
     if (!hex) {
@@ -1132,6 +1161,7 @@ static void list_defaults(layout_t *l)
     l->list.sb_radius = 2;
     l->list.sb_x = 6;
     l->list.text_left = LAYOUT_TEXT_LEFT_STD;
+    l->list.plain_left = LAYOUT_TEXT_LEFT_STD;
     l->list.sb_len = LAYOUT_UNSET;              /* (across: to as far from the right as x is from the left) */
     /* ([pane]: placed by the layout, nothing until then) */
     l->pane.x = l->pane.y = l->pane.w = l->pane.h = LAYOUT_UNSET;
@@ -1306,12 +1336,17 @@ static void list_key(parse_t *p, char *k, char *v)
     else if (!strcmp(k, "cover") && !digits(v))
         fail(p, "[list] cover = %s: px from %d to %d, or no", v, LAYOUT_COVER_MIN, LAYOUT_COVER_MAX);
     else if (!strcmp(k, "cover")) number_u8(p, "[list] cover", v, LAYOUT_COVER_MIN, LAYOUT_COVER_MAX, &l->list.cover);
+    else if (!strcmp(k, "cover_radius") && !strcmp(v, "pill")) l->list.cover_radius = 255;
+    else if (!strcmp(k, "cover_radius") && !digits(v))
+        fail(p, "[list] cover_radius = %s: px from 0 to %d, or pill", v, LAYOUT_COVER_MAX / 2);
+    else if (!strcmp(k, "cover_radius")) { if (!number(p, "[list] cover_radius", v, 0, LAYOUT_COVER_MAX / 2, &n)) l->list.cover_radius = (uint8_t)(n + 1); }
     else if (!strcmp(k, "number")) yes_no(p, "[list] number", v, &l->list.number);
     else if (!strcmp(k, "mark_image")) { if (!picture_ok(p, "[list] mark_image", v)) l->list.mark_image = pool_add(p, v); }
     else if (!strcmp(k, "mark_paused")) { if (!picture_ok(p, "[list] mark_paused", v)) l->list.mark_paused = pool_add(p, v); }
     else if (!strcmp(k, "mark_edge")) edge(p, "[list] mark_edge", v, &l->list.mark_edge);
     else if (!strcmp(k, "mark_edge_w")) number_u8(p, "[list] mark_edge_w", v, 1, 8, &l->list.mark_edge_w);
-    else if (!strcmp(k, "text_right")) number_u8(p, "[list] text_right", v, 0, 120, &l->list.text_right);
+    else if (!strcmp(k, "text_right")) number_i16(p, "[list] text_right", v, -10, 120, &l->list.text_right);
+    else if (!strcmp(k, "plain_left")) number_u8(p, "[list] plain_left", v, 0, 40, &l->list.plain_left);
     else if (!strcmp(k, "text_left")) number_u8(p, "[list] text_left", v, 0, 40, &l->list.text_left);
     else if ((!strcmp(k, "tile_icon") || !strcmp(k, "tile_top") || !strcmp(k, "tile_pad") || !strcmp(k, "tile_wrap") ||
               !strcmp(k, "tile_line_space")) && screen != LAYOUT_HOME && (screen != LAYOUT_ALBUMS || !strcmp(k, "tile_icon")))
@@ -1336,7 +1371,7 @@ static void list_key(parse_t *p, char *k, char *v)
         if (k[0] == 'i') l->list.no_icons = !on; else l->list.no_mark = !on;
     }
     else fail(p, "[list] has no %s (it has: rows, gap, margin, margin_left, margin_right, top, bottom, detail, font, value_font, face, color, value_color, "
-                 "artist_color, icon_color, mark_color, selected_color, cover, number, icons, mark, mark_image, mark_paused, mark_edge, mark_edge_w, text_right, text_left%s)", k,
+                 "artist_color, icon_color, mark_color, selected_color, cover, cover_radius, number, icons, mark, mark_image, mark_paused, mark_edge, mark_edge_w, text_right, text_left, plain_left%s)", k,
                  screen == LAYOUT_HOME ? ", tiles, tile_icon, tile_top, tile_pad, tile_wrap, tile_line_space"
                  : screen == LAYOUT_ALBUMS ? ", tiles, tile_top, tile_pad, tile_wrap, tile_line_space, tile_name" : "");
 }
@@ -1859,7 +1894,9 @@ void layout_check_theme(const char *dir, const theme_t *t, layout_report_t *r, c
             int w = 0, h = 0, alpha = 0;
             picture_check(dir, pics[i], &w, &h, &alpha, msg, sizeof msg);
             if (msg[0]) report(r, s, LAYOUT_REFUSED, msg, all, allcap);
-            c->cost[i] = (long)w * h * (alpha ? 3 : 2);   /* (with transparency: RGB565A8) */
+            /* (with transparency: RGB565A8; a refused one's size, up to 2^31 a
+             * side from its header, not multiplied: it isn't counted) */
+            c->cost[i] = msg[0] ? 0 : (long)w * h * (alpha ? 3 : 2);
         }
         if (r->status[s] != LAYOUT_REFUSED && bar_sizes(dir, l, msg, sizeof msg)) report(r, s, LAYOUT_REFUSED, msg, all, allcap);
         if (r->status[s] == LAYOUT_REFUSED) continue;   /* (its pictures not counted: it isn't used) */
@@ -2322,6 +2359,18 @@ int layout_names_np(const layout_t *l)
             if (FLAG_WHERE[e->state[k].on.flag] == WHERE_NP) return 1;
             if (e->state[k].prop == LP_TEXT && names_np_call(layout_str(l, e->state[k].v))) return 1;
         }
+    }
+    return 0;
+}
+
+int layout_names_flag(const layout_t *l, int flag)
+{
+    for (int i = 0; i < l->n; i++) {
+        const layout_elem_t *e = &l->el[i];
+        for (int k = 0; k < e->n_when; k++)
+            if (e->when[k].flag == flag) return 1;
+        for (int k = 0; k < e->n_state; k++)
+            if (e->state[k].on.flag == flag) return 1;
     }
     return 0;
 }

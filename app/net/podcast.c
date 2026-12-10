@@ -557,27 +557,69 @@ static int in_text(const char *text, const char *word, size_t n)
     return 0;
 }
 
+/* word (n bytes) is one of text's words, whole (folded: a space apart) */
+static int whole_word(const char *text, const char *word, size_t n)
+{
+    for (const char *p = text; *p; p++)
+        if ((p == text || p[-1] == ' ') && !strncmp(p, word, n) && (p[n] == ' ' || !p[n])) return 1;
+    return 0;
+}
+
+/* A name without its possessives: "BBC's" as "BBC" ('s and ’s at a word's end). Folded,
+ * "BBC's" is the one word "bbcs", which "bbc" isn't the whole of. */
+static void no_possessives(const char *in, char *out, size_t max)
+{
+    size_t k = 0;
+    for (const char *p = in; *p && k + 1 < max; ) {
+        size_t q = *p == '\'' ? 1 : !strncmp(p, "\xE2\x80\x99", 3) ? 3 : 0;
+        unsigned char after = q ? (unsigned char)p[q + 1] : 0;
+        if (q && p > in && (p[q] == 's' || p[q] == 'S') && after < 0x80 && !isalnum(after)) { p += q + 1; continue; }
+        out[k++] = *p++;
+    }
+    out[k] = '\0';
+}
+
 int pod_search_filter(const char *term, pod_show_t *s, int n)
 {
     char t[256];
     text_search_fold(term ? term : "", t, sizeof t);
     if (!t[0]) return n;
-    int kept = 0;
+    int kept = 0, first_by = 0;          /* (first_by: where those found by a publisher's word begin) */
     for (int i = 0; i < n; i++) {
-        char f[sizeof s[i].title];                   /* (its title alone: an author "ENC | ..." made "enc" find "Vive tu llamado") */
+        char f[sizeof s[i].title], a[sizeof s[i].author], plain[sizeof s[i].author], ap[sizeof s[i].author];
         text_search_fold(s[i].title, f, sizeof f);
+        text_search_fold(s[i].author, a, sizeof a);
+        no_possessives(s[i].author, plain, sizeof plain);
+        text_search_fold(plain, ap, sizeof ap);
         size_t k = 0;
         for (size_t r = 0; f[r]; r++)
             if (f[r] != ' ') f[k++] = f[r];
         f[k] = '\0';
-        int all = 1;
+        int all = 1, by = 0;
         for (const char *w = t; *w && all; ) {
             const char *sp = strchr(w, ' ');
             size_t len = sp ? (size_t)(sp - w) : strlen(w);
-            all = in_text(f, w, len);
+            /* (in the title anywhere; in the publisher's name only as a whole
+             * word: "bbc" finds BBC Radio 4's shows, but a word half typed, "enc",
+             * doesn't pick up every publisher with a word that starts so; "bbc"
+             * finds "BBC's Earth" too, as "bbcs" and "bbc's" do) */
+            if (!in_text(f, w, len)) {
+                all = whole_word(a, w, len) || whole_word(ap, w, len);
+                by = 1;
+            }
             w = sp ? sp + 1 : w + len;
         }
-        if (all) s[kept++] = s[i];
+        if (!all) continue;
+        s[kept] = s[i];
+        if (!by) {                       /* the title's alone: before those the publisher's name found */
+            if (first_by < kept) {
+                pod_show_t m = s[kept];
+                memmove(&s[first_by + 1], &s[first_by], (size_t)(kept - first_by) * sizeof *s);
+                s[first_by] = m;
+            }
+            first_by++;
+        }
+        kept++;
     }
     return kept;
 }

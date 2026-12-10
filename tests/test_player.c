@@ -1692,6 +1692,21 @@ int main(void)
         library_played(sl, u[5], 0, now);
         CHECK(library_list(sl, LIB_SMART, LIB_SMART_REPEAT, &sm) == 1 && sm.ids[0] == u[1]);
         library_list_free(&sm);
+        /* On repeat: most plays first; a song no longer in the library left out,
+         * however often it was played (its plays outlast it in the log) */
+        library_played(sl, u[2], 0, now - 7200);          /* u2: twice this month, after u1's three */
+        library_played(sl, 999999, 0, now);
+        library_played(sl, 999999, 0, now);
+        library_played(sl, 999999, 0, now);
+        library_played(sl, 999999, 0, now);
+        CHECK(library_list(sl, LIB_SMART, LIB_SMART_REPEAT, &sm) == 2 && sm.ids[0] == u[1] && sm.ids[1] == u[2]);
+        library_list_free(&sm);
+        /* Playlists' counts (library_smart_count) are the lists' lengths */
+        for (int k = 1; k < LIB_SMART_N; k++) {
+            int n = library_list(sl, LIB_SMART, k, &sm);
+            library_list_free(&sm);
+            CHECK(n >= 0 && library_smart_count(sl, k) == n);
+        }
         CHECK(library_list(sl, LIB_SMART, 0, &sm) == -1 && library_list(sl, LIB_SMART, LIB_SMART_N, &sm) == -1);
         CHECK(!strcmp(library_smart_name(LIB_SMART_REPEAT), "On repeat") && !strcmp(library_smart_name(99), ""));
         library_close(sl);
@@ -2087,6 +2102,10 @@ int main(void)
               player_stream_why(0, DECODER_WHY_NET) == PLAYER_STREAM_UNREACHABLE &&
               player_stream_why(0, DECODER_WHY_REFUSED) == PLAYER_STREAM_REFUSED &&
               player_stream_why(0, 0) == PLAYER_STREAM_FAILED && player_stream_why(0, DECODER_WHY_MEMORY) == PLAYER_STREAM_FAILED);
+        /* ...and one that waits for its server says so: while it's opened,
+         * and while it plays with a read that has waited; not paused or stopped */
+        CHECK(player_stream_waiting(0, 1, 0) && player_stream_waiting(0, 1, 1) && player_stream_waiting(1, 0, 1) &&
+              !player_stream_waiting(1, 0, 0) && !player_stream_waiting(0, 0, 1) && !player_stream_waiting(0, 0, 0));
         player_episode_t se = {0};
         snprintf(se.show, sizeof se.show, "The Show");
         snprintf(se.title, sizeof se.title, "Episode 8");
@@ -2094,7 +2113,7 @@ int main(void)
         player_radio_net(p, 0);
         player_episode_play(p, &se);
         WAIT_FOR(p, (player_now(p, &n), n.podcast_failed), SLOW);
-        CHECK(n.podcast && n.podcast_stream && !n.playing && n.podcast_failed == PLAYER_STREAM_NO_NET);
+        CHECK(n.podcast && n.podcast_stream && !n.playing && n.podcast_failed == PLAYER_STREAM_NO_NET && !n.podcast_waiting);
         unsigned fails = n.podcast_fail_seq;
         player_radio_net(p, 1);
         player_toggle_pause(p);                           /* (Play: tried again) */
@@ -2109,7 +2128,7 @@ int main(void)
         player_episode_play(p, &de);
         WAIT_FOR(p, 0, 300);
         player_now(p, &n);
-        CHECK(n.podcast && !n.podcast_stream && !n.playing && !n.podcast_failed);
+        CHECK(n.podcast && !n.podcast_stream && !n.playing && !n.podcast_failed && !n.podcast_waiting);
         player_play(p, t, N, 0);
         player_now(p, &n);
         CHECK(!n.podcast && !n.podcast_failed);
@@ -2558,7 +2577,10 @@ int main(void)
     if (pls.n == 1) {
         pl = pls.ids[0];
         CHECK(library_playlist_move(lib, pl, 0, +1) == 0);    /* T1 T3 T5 */
-        CHECK(library_playlist_remove(lib, pl, 2) == 0);      /* T1 T3 */
+        CHECK(library_playlist_remove_track(lib, pl, 2, t[0]) == 1);   /* (not the song there: nothing removed) */
+        CHECK(library_list(lib, LIB_PLAYLIST_TRACKS, pl, &items) == 3);
+        library_list_free(&items);
+        CHECK(library_playlist_remove_track(lib, pl, 2, t[4]) == 0);   /* T1 T3 */
         CHECK(library_list(lib, LIB_PLAYLIST_TRACKS, pl, &items) == 2 && items.ids[0] == t[0] && items.ids[1] == t[2]);
         library_list_free(&items);
         {   /* entries not in the library that it hasn't noted (just after the schema-11
@@ -2592,6 +2614,18 @@ int main(void)
         snprintf(renamed, sizeof renamed, "%s/Late Night.m3u8", pldir);
         CHECK(library_playlist_rename(lib, pl, "Late Night") == 0 && access(renamed, F_OK) == 0 &&
               access(plfile, F_OK) != 0);
+        {   /* a "?" (the wheel has it, the card's FAT refuses it): "-" in the file's name only;
+             * a change of case alone: the same file, not "late night 2" */
+            char qf[400], lower[400];
+            snprintf(qf, sizeof qf, "%s/Late Night-.m3u8", pldir);
+            snprintf(lower, sizeof lower, "%s/late night 2.m3u8", pldir);
+            CHECK(library_playlist_rename(lib, pl, "Late Night?") == 0 && access(qf, F_OK) == 0 && access(renamed, F_OK) != 0);
+            CHECK(m3u_read(qf, &m) == 0 && !strcmp(m.name, "Late Night?"));
+            m3u_free(&m);
+            CHECK(library_playlist_rename(lib, pl, "Late Night") == 0 && access(renamed, F_OK) == 0);
+            CHECK(library_playlist_rename(lib, pl, "late night") == 0 && access(lower, F_OK) != 0);
+            CHECK(library_playlist_rename(lib, pl, "Late Night") == 0 && access(lower, F_OK) != 0);
+        }
         CHECK(m3u_read(renamed, &m) == 0 && !strcmp(m.name, "Late Night") && m.n == 2);
         m3u_free(&m);
         {   /* an entry not in the library (a song moved, a folder not scanned yet): kept in the

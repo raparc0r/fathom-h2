@@ -11,6 +11,14 @@ include $(sort $(wildcard $(BR2_EXTERNAL_FATHOM_PATH)/package/*/*.mk))
 ifeq ($(BR2_PACKAGE_FFMPEG)$(BR2_PACKAGE_MBEDTLS),yy)
 $(FFMPEG_TARGET_CONFIGURE): | mbedtls
 endif
+# With mbedTLS (Apache-2.0) FFmpeg is built LGPL-3.0 (--enable-version3 in
+# FFMPEG_EXTRACONF), not ffmpeg.mk's LGPL-2.1: the licence the release's
+# THIRD-PARTY.txt names, and its text with the others (its hash:
+# board/h2/package-patches/ffmpeg/ffmpeg.hash, read with Buildroot's)
+ifeq ($(BR2_PACKAGE_FFMPEG):$(BR2_PACKAGE_FFMPEG_GPL),y:)
+FFMPEG_LICENSE = LGPL-3.0+, libjpeg license
+FFMPEG_LICENSE_FILES += COPYING.LGPLv3
+endif
 
 # Two builds of one commit make the same kernel image (buildroot/build.sh
 # gives the commit's time as SOURCE_DATE_EPOCH): the initramfs inside it is
@@ -50,8 +58,10 @@ BLUEZ_ALSA_CONF_ENV += LDFLAGS="$(TARGET_LDFLAGS) -Wl,--as-needed"
 # -O flag musl would pick its own default, -O2 with -O3 for malloc and the
 # string functions: 47 KB more. On MIPS memcpy, memset and the rest are C,
 # already unrolled by hand: -O3 gives them the same code within a few
-# instructions, so -Os costs them nothing.)
-# (Changing this needs musl-dirclean.)
+# instructions, so -Os costs them nothing. memcpy's loops load their words
+# before storing them: package-patches/musl/0001.)
+# (Changing this or musl's patches needs musl-dirclean, then
+# fathom-player-rebuild: the player is linked statically.)
 MUSL_EXTRA_CFLAGS += -Os
 
 # SQLite and mbedTLS for size: about 1.7 MB of the player's code, nearly all

@@ -4,7 +4,9 @@
 #define _GNU_SOURCE                    /* pipe2 */
 #endif
 #include "reader.h"
+#include "core/thread.h"
 #include "core/clock.h"
+#include "core/fsafe.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -136,7 +138,7 @@ static int read_all(int fd, void *p, size_t n, long deadline, const volatile int
     unsigned char *b = p;
     while (n) {
         long left = (long)(deadline - clock_ms());
-        if (stop && *stop) return -4;
+        if (flag_get(stop)) return -4;
         if (left <= 0) return -2;
         if (stop && left > 200) left = 200;
         struct pollfd pf = {fd, POLLIN, 0};
@@ -257,11 +259,17 @@ void reader_close_nowait(void)
  * is (Linux). */
 static void limit_memory(long budget_kb)
 {
-    FILE *f = fopen("/proc/self/statm", "re");
-    long pages = 0;
-    int got = f && fscanf(f, "%ld", &pages) == 1 && pages > 0;
-    if (f) fclose(f);
-    if (!got) return;
+    /* (read without stdio: 45 us a file on the H2 against 78, ~1.7 s of a
+     * 50,000-song first scan) */
+    char b[64];
+    int fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    ssize_t got = read(fd, b, sizeof b - 1);
+    close(fd);
+    if (got <= 0) return;
+    b[got] = '\0';
+    long pages = strtol(b, NULL, 10);
+    if (pages <= 0) return;
     struct rlimit rl;
     if (getrlimit(RLIMIT_AS, &rl)) return;
     rlim_t want = budget_kb > 0 ? (rlim_t)pages * (rlim_t)sysconf(_SC_PAGESIZE) + (rlim_t)budget_kb * 1024 : RLIM_INFINITY;
@@ -306,6 +314,15 @@ int reader_serve(reader_fn fn)
         size_t n = 0;
         int32_t reply[2];
         reply[0] = fn(head[0], path, &b, &n);
+        /* the file's pages out of the page cache, as covers' are (art_done): a scan reads each
+         * of 50,000 files once (16-64 KB of readahead each, a song measured for levelling all of
+         * it), and the kernel made room for them by scanning and evicting, the player's own code
+         * (run from the card) among them */
+        int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);   /* (never waits: a FIFO, say) */
+        if (fd >= 0) {
+            file_drop_cache(fd, 0, 0);
+            close(fd);
+        }
         if (n > REPLY_MAX) { free(b); b = NULL; n = 0; reply[0] = -1; }
         reply[1] = (int32_t)n;
         int bad = write_all(out, reply, sizeof reply) || (n && write_all(out, b, n));

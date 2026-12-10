@@ -124,7 +124,8 @@ static void opml_search_chapters(void)
         CHECKF(!strcmp(s[0].image, "https://is1.example/600x600bb.jpg"), "search 1's picture [%s]", s[0].image);
         CHECKF(!strcmp(s[1].image, "https://is2.example/100x100bb.jpg"), "search 2's picture [%s]", s[1].image);
     }
-    /* what was typed, each word in the title ("encry": the owner's report), not the author */
+    /* what was typed, each word in the title ("encry": the owner's report) or a
+     * whole word of the publisher's name */
     if (n == 2) {
         pod_show_t f[2];
         memcpy(f, s, sizeof f);
@@ -132,7 +133,15 @@ static void opml_search_chapters(void)
         memcpy(f, s, sizeof f);
         CHECKF(pod_search_filter("RADIO", f, 2) == 1, "any case");
         memcpy(f, s, sizeof f);
-        CHECKF(pod_search_filter("wnyc", f, 2) == 0, "the author's words: not searched");
+        CHECKF(pod_search_filter("wnyc", f, 2) == 1 && !strcmp(f[0].title, "Radiolab"), "the publisher's name");
+        memcpy(f, s, sizeof f);
+        CHECKF(pod_search_filter("stud", f, 2) == 0, "a publisher's word begun: not a match");
+        memcpy(f, s, sizeof f);
+        CHECKF(pod_search_filter("studios", f, 2) == 1 && !strcmp(f[0].title, "Radiolab"), "a publisher's whole word");
+        memcpy(f, s, sizeof f);
+        CHECKF(pod_search_filter("udios", f, 2) == 0, "inside a publisher's word: not a match");
+        memcpy(f, s, sizeof f);
+        CHECKF(pod_search_filter("wnyc lab", f, 2) == 1, "one word the publisher's, one the title's");
         memcpy(f, s, sizeof f);
         CHECKF(pod_search_filter("cafe ta", f, 2) == 1 && f[0].episodes == 12, "Latin accents folded");
         memcpy(f, s, sizeof f);
@@ -142,6 +151,74 @@ static void opml_search_chapters(void)
         memcpy(f, s, sizeof f);
         CHECKF(pod_search_filter("\xe6\x97\xa5\xe6\x9c\xac", f, 2) == 2 && pod_search_filter("", f, 2) == 2,
                "nothing to fold by (Japanese alone, nothing): all kept");
+    }
+    /* the titles' matches first, in Apple's order, then the publishers' ("bbc" finds
+     * BBC's shows, not BBCamp's; "enc" not a show whose publisher's word starts so:
+     * the owner's call of 2026-12-08) */
+    {
+        static const char *const sh[][2] = {
+            {"Global News Podcast", "BBC World Service"}, {"BBC Sounds Daily", "Someone"},
+            {"Camp Stories", "BBCamp"}, {"In Our Time", "BBC Radio 4"}, {"The BBC Hour", "Other"},
+            {"Fe y vida", "Encuentro Media"}, {"Encrypted", "Tech Folk"},
+        };
+        enum { NSH = sizeof sh / sizeof sh[0] };
+        pod_show_t f[NSH];
+        #define LOAD() do { memset(f, 0, sizeof f); for (int i = 0; i < NSH; i++) { \
+            snprintf(f[i].title, sizeof f[i].title, "%s", sh[i][0]);               \
+            snprintf(f[i].author, sizeof f[i].author, "%s", sh[i][1]); } } while (0)
+        LOAD();
+        int m = pod_search_filter("bbc", f, NSH);
+        CHECKF(m == 4 && !strcmp(f[0].title, "BBC Sounds Daily") && !strcmp(f[1].title, "The BBC Hour")
+               && !strcmp(f[2].title, "Global News Podcast") && !strcmp(f[3].title, "In Our Time"),
+               "titles first, then publishers; not BBCamp (%d: %s, %s, %s, %s)", m, f[0].title, f[1].title,
+               f[2].title, f[3].title);
+        LOAD();
+        m = pod_search_filter("enc", f, NSH);
+        CHECKF(m == 1 && !strcmp(f[0].title, "Encrypted"), "a publisher's word begun isn't kept (%d)", m);
+        LOAD();
+        m = pod_search_filter("encuentro", f, NSH);
+        CHECKF(m == 1 && !strcmp(f[0].title, "Fe y vida"), "its whole word is (%d)", m);
+        LOAD();
+        m = pod_search_filter("bbc radio", f, NSH);
+        CHECKF(m == 1 && !strcmp(f[0].title, "In Our Time"), "both of the publisher's words (%d)", m);
+        #undef LOAD
+    }
+    /* a publisher's possessive ("NPR's", "Wondery’s") is found by its plain word, and as typed
+     * with or without the apostrophe; "news" is not "new's", nor "ess" a word of "Tess's" */
+    {
+        static const char *const sh[][2] = {
+            {"Planet Money", "NPR's Desk"}, {"Dr. Death", "Wondery’s"}, {"Daily", "New News"},
+            {"Letters", "Tess's Room"}, {"Rock 'n' Roll Hour", "O'Sullivan Sound"},
+        };
+        enum { NSH = sizeof sh / sizeof sh[0] };
+        pod_show_t f[NSH];
+        #define LOAD() do { memset(f, 0, sizeof f); for (int i = 0; i < NSH; i++) { \
+            snprintf(f[i].title, sizeof f[i].title, "%s", sh[i][0]);               \
+            snprintf(f[i].author, sizeof f[i].author, "%s", sh[i][1]); } } while (0)
+        LOAD();
+        int m = pod_search_filter("npr", f, NSH);
+        CHECKF(m == 1 && !strcmp(f[0].title, "Planet Money"), "\"npr\" finds NPR's (%d)", m);
+        LOAD();
+        m = pod_search_filter("nprs", f, NSH);
+        CHECKF(m == 1 && !strcmp(f[0].title, "Planet Money"), "\"nprs\" finds NPR's (%d)", m);
+        LOAD();
+        m = pod_search_filter("npr's", f, NSH);
+        CHECKF(m == 1 && !strcmp(f[0].title, "Planet Money"), "\"npr's\" finds NPR's (%d)", m);
+        LOAD();
+        m = pod_search_filter("wondery", f, NSH);
+        CHECKF(m == 1 && !strcmp(f[0].title, "Dr. Death"), "a curly apostrophe's (%d)", m);
+        LOAD();
+        m = pod_search_filter("new", f, NSH);
+        CHECKF(m == 1 && !strcmp(f[0].title, "Daily"), "\"new\" finds New News by its \"New\" (%d)", m);
+        LOAD();
+        CHECKF(pod_search_filter("np", f, NSH) == 0 && pod_search_filter("ess", f, NSH) == 0, "no part of a word");
+        LOAD();
+        m = pod_search_filter("tess", f, NSH);
+        CHECKF(m == 1 && !strcmp(f[0].title, "Letters"), "\"tess\" finds Tess's (%d)", m);
+        LOAD();
+        m = pod_search_filter("osullivan", f, NSH);
+        CHECKF(m == 1 && !strcmp(f[0].title, "Rock 'n' Roll Hour"), "an apostrophe inside a name stays (%d)", m);
+        #undef LOAD
     }
     CHECKF(pod_parse_search("{}", 2, s, 8) == -1, "not an answer");
     static const char odd[] = "{\"results\":[{\"feedUrl\":\"https://a.example/f\",\"artworkUrl600\":\"\","

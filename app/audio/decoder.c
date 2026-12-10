@@ -1,12 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Additional terms under GPLv3 section 7: see LICENSE. */
 #include "decoder.h"
+#include "core/thread.h"
 
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <FLAC/stream_decoder.h>
@@ -23,7 +25,9 @@
 #include "audio/ff_util.h"
 #include "audio/streamlist.h"
 #include "net/netclock.h"
+#include "net/dnscache.h"
 #endif
+#include "audio/mp3_guess.h"
 #include "library/cue.h"
 
 typedef enum { DEC_FLAC, DEC_MP3, DEC_FF, DEC_DSD, DEC_VORBIS } dec_kind_t;
@@ -40,6 +44,8 @@ struct decoder {
     FLAC__StreamDecoder *flac;
     int32_t *buf;
     long buf_frames, buf_pos, buf_cap;
+    int32_t *direct;     /* the reader's own buffer, where a frame that fits goes at once (read_flac, read_ff) */
+    long direct_room, direct_frames;
     int flac_error;
 
     mpg123_handle *mp3;
@@ -50,6 +56,7 @@ struct decoder {
      * 0: to its end). Reads, seeks and total_frames are the part's. */
     int part;
     uint64_t part_start, part_end, file_frames;
+    int len_guess;   /* file_frames is a guess (an MP3 with no LAME/Info or Xing frame: mp3_guess.h) */
     uint64_t at;     /* the next frame read, in the file */
     char *file;
 
@@ -69,6 +76,7 @@ struct decoder {
     /* internet radio */
     int net;
     int net_err;         /* the last connection's error, as FFmpeg gave it (0: none) */
+    int net_lost;        /* the stream ended on a read error (the connection lost), not at its end */
     const volatile int *abort;
     AVIOContext *vpb;    /* Ogg Vorbis radio: Tremor's connection */
     char meta[256], meta_url[512], icy_last[512];
@@ -91,15 +99,22 @@ static FLAC__StreamDecoderWriteStatus flac_write(const FLAC__StreamDecoder *dec,
     if (!ch || ch != d->fmt.channels || !frame->header.bits_per_sample || frame->header.bits_per_sample > 32)
         return FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
     unsigned shift = 32 - frame->header.bits_per_sample;
-    if ((long)n > d->buf_cap) {
+    /* straight into the reader's buffer when the whole frame fits there: a frame
+     * of 4096 is 32 KB (twice the X1000's data cache), and its copy out of ours
+     * after was a quarter of the FLAC path's time at 24/192 */
+    int32_t *o = d->buf;
+    if (d->direct && (long)n <= d->direct_room) {
+        o = d->direct;
+        d->direct_frames = n;
+    } else if ((long)n > d->buf_cap) {
         int32_t *nb = realloc(d->buf, (size_t)n * ch * sizeof *nb);
         if (!nb) return FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
         d->buf = nb;
         d->buf_cap = n;
+        o = nb;
     }
     /* stereo and mono on their own: the general loop took 11 MIPS instructions a
      * sample, a tenth of decoding (levelling reads whole tracks) */
-    int32_t *o = d->buf;
     if (ch == 2) {
         const FLAC__int32 *l = buffer[0], *r = buffer[1];
         for (unsigned i = 0; i < n; i++) {
@@ -113,8 +128,10 @@ static FLAC__StreamDecoderWriteStatus flac_write(const FLAC__StreamDecoder *dec,
         for (unsigned i = 0; i < n; i++)
             for (unsigned c = 0; c < ch; c++) o[i * ch + c] = (int32_t)((uint32_t)buffer[c][i] << shift);
     }
-    d->buf_frames = n;
-    d->buf_pos = 0;
+    if (o == d->buf) {
+        d->buf_frames = n;
+        d->buf_pos = 0;
+    }
     return FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
 }
 
@@ -167,7 +184,18 @@ static long read_flac(decoder_t *d, int32_t *out, long max)
         if (d->buf_pos >= d->buf_frames) {
             if (FLAC__stream_decoder_get_state(d->flac) == FLAC__STREAM_DECODER_END_OF_STREAM) break;
             d->buf_frames = d->buf_pos = 0;
-            if (!FLAC__stream_decoder_process_single(d->flac)) return got ? got : -1;
+            d->direct = out + got * ch;
+            d->direct_room = max - got;
+            d->direct_frames = 0;
+            int ok = FLAC__stream_decoder_process_single(d->flac);
+            d->direct = NULL;                      /* (a seek's frame goes to ours: no reader then) */
+            if (d->direct_frames) {                /* (written where it's read: nothing to copy) */
+                got += d->direct_frames;
+                d->direct_frames = 0;
+                if (!ok) break;
+                continue;
+            }
+            if (!ok) return got ? got : -1;
             if (d->buf_frames == 0) {
                 if (FLAC__stream_decoder_get_state(d->flac) == FLAC__STREAM_DECODER_END_OF_STREAM) break;
                 continue;
@@ -234,6 +262,9 @@ static int open_mp3(decoder_t *d, const char *path)
     d->fmt.bits = 0;
     off_t len = mpg123_length(d->mp3);
     d->fmt.total_frames = len > 0 ? (uint64_t)len : 0;
+    /* With nothing in the file to say how many frames it has, the length is
+     * mpg123's guess from the first frame's bitrate: far off for VBR */
+    d->len_guess = mp3_length_guessed(d->mp3);
     strcpy(d->fmt.codec, "MP3");
     return 0;
 }
@@ -291,7 +322,7 @@ static int open_vorbis(decoder_t *d, const char *path)
 static int ff_interrupted(void *opaque)
 {
     const decoder_t *d = opaque;
-    return d->abort && *d->abort;
+    return flag_get(d->abort);
 }
 
 #define NET_UA "Fathom (HiFi Walker H2)"
@@ -397,6 +428,11 @@ static int open_ff(decoder_t *d, const char *path, int hls)
         /* (the hls demuxer gives its segments' demuxer these too) */
         d->fc->probesize = 64 * 1024;
         d->fc->max_analyze_duration = 1000000;
+        /* A jump in an episode (where it was left, a skip): an MP3 with no
+         * index (most) was read from where it was to there, 20 min in 24 s
+         * of silence on the H2's Wi-Fi; with this, one request for the place
+         * worked out from its size (exact for constant bitrate, the usual) */
+        d->fc->flags |= AVFMT_FLAG_FAST_SEEK;
         if (hls) {
             ifmt = av_find_input_format("hls");
             d->fc->io_open = hls_io_open;
@@ -420,7 +456,9 @@ static int open_ff(decoder_t *d, const char *path, int hls)
     if (!d->fc) d->fc = avformat_alloc_context();
     if (!d->fc) { av_dict_free(&opt); return -1; }
     d->fc->flags |= FATHOM_AVFMT_NO_PICTURES;
+    if (d->net && dnscache_abort) dnscache_abort(d->abort);   /* (its name's lookup: not waited on once this is set) */
     int r = avformat_open_input(&d->fc, path, ifmt, &opt);
+    if (d->net && dnscache_abort) dnscache_abort(NULL);
     av_dict_free(&opt);
     LAT("decoder: open_input %d (%s)", r, d->fc && d->fc->iformat ? d->fc->iformat->name : "-");
     if (r < 0 && d->net) d->net_err = r;
@@ -481,6 +519,11 @@ static long ff_take(decoder_t *d, const AVFrame *f)
             if (at < d->ff_target) skip = (long)(d->ff_target - at);
         }
         d->ff_target = -1;
+    }
+    if (d->direct && !skip && n <= d->direct_room) {   /* straight into the reader's buffer (as FLAC's) */
+        if (ff_to_s32(f, ch, d->direct) < 0) return -1;
+        d->direct_frames = n;
+        return n;
     }
     if (n > d->buf_cap) {
         int32_t *nb = realloc(d->buf, (size_t)n * ch * sizeof *nb);
@@ -566,7 +609,13 @@ static long ff_fill(decoder_t *d)
         if (d->ff_eof) return 0;
         if (d->pkt_held) {
             d->pkt_held = 0;                          /* (read when the file was opened) */
-        } else if (av_read_frame(d->fc, d->pkt) < 0) {
+        } else if ((r = av_read_frame(d->fc, d->pkt)) < 0) {
+            /* A stream whose connection went (Wi-Fi gone past FFmpeg's
+             * reconnects) ends here too: said apart from its end, so an
+             * episode isn't taken as played to it */
+            int pe = d->fc->pb ? d->fc->pb->error : 0;
+            if (d->net && ((r != AVERROR_EOF && r != AVERROR_EXIT) || (pe < 0 && pe != AVERROR_EOF && pe != AVERROR_EXIT)))
+                d->net_lost = 1;
             d->ff_eof = 1;
             avcodec_send_packet(d->cc, NULL);                   /* drain the decoder */
             continue;
@@ -584,7 +633,16 @@ static long read_ff(decoder_t *d, int32_t *out, long max)
     while (got < max) {
         if (d->buf_pos >= d->buf_frames) {
             d->buf_frames = d->buf_pos = 0;
+            d->direct = out + got * ch;
+            d->direct_room = max - got;
+            d->direct_frames = 0;
             long r = ff_fill(d);
+            d->direct = NULL;
+            if (d->direct_frames) {                /* (written where it's read) */
+                got += d->direct_frames;
+                d->direct_frames = 0;
+                continue;
+            }
             if (r < 0) return got ? got : -1;
             if (r == 0) break;
         }
@@ -608,6 +666,7 @@ static int seek_ff(decoder_t *d, uint64_t frame)
     if (av_seek_frame(d->fc, d->stream, ts, AVSEEK_FLAG_BACKWARD) < 0) return -1;
     avcodec_flush_buffers(d->cc);
     d->ff_eof = 0;
+    d->net_lost = 0;
     d->buf_frames = d->buf_pos = 0;
     d->ff_target = (int64_t)frame;    /* the demuxer lands on a packet at or before it */
     return 0;
@@ -752,7 +811,7 @@ static int open_net(decoder_t *d, const char *path)
         snprintf(url, sizeof url, "%s", next);
     }
     r = open_stream(d, url);
-    if (r && !d->fc && !d->vpb && depth < LIST_DEPTH && !(d->abort && *d->abort)) {
+    if (r && !d->fc && !d->vpb && depth < LIST_DEPTH && !flag_get(d->abort)) {
         long n = fetch_text(d, url, buf, 16384);
         int k = n > 0 ? streamlist_first(buf, (size_t)n, url, next, sizeof next) : STREAMLIST_NONE;
         if (k == STREAMLIST_HLS) {
@@ -767,8 +826,8 @@ out:
     free(buf);
     /* (not opened: a clock days behind may be why, a newer certificate
      * refused; the time is asked for, and the radio's next try finds it set) */
-    if (r && !(d->abort && *d->abort) && netclock_net_failed) netclock_net_failed(path);
-    if (r && !(d->abort && *d->abort)) t_open_why = net_why(d->net_err);
+    if (r && !flag_get(d->abort) && netclock_net_failed) netclock_net_failed(path);
+    if (r && !flag_get(d->abort)) t_open_why = net_why(d->net_err);
     return r;
 }
 #endif
@@ -782,19 +841,50 @@ int decoder_is_stream(const char *path)
 
 static int raw_seek(decoder_t *d, uint64_t frame);
 
+/* An MP3's bytes that aren't sound: the ID3v2 tag at its start (its header says how long: four 7-bit
+ * bytes, and 10 more with a footer), the 128 of an ID3v1 at its end. (Read beside mpg123's own
+ * reading: pread leaves the file's place alone.) */
+static void mp3_tag_bytes(int fd, off_t size, off_t *head, off_t *tail)
+{
+    unsigned char h[10];
+    *head = *tail = 0;
+    if (pread(fd, h, 10, 0) == 10 && !memcmp(h, "ID3", 3) && !((h[6] | h[7] | h[8] | h[9]) & 0x80))
+        *head = 10 + ((off_t)h[6] << 21 | (off_t)h[7] << 14 | (off_t)h[8] << 7 | (off_t)h[9]) + (h[5] & 0x10 ? 10 : 0);
+    if (size >= 128 + *head && pread(fd, h, 3, size - 128) == 3 && !memcmp(h, "TAG", 3)) *tail = 128;
+}
+
 /* Make `d` play the part [cs, ce) (CD frames; ce 0 = to the end) of its file:
  * 0, or -1 if the file has no such part. Seeks only if it's elsewhere. */
 static int part_set(decoder_t *d, uint32_t cs, uint32_t ce)
 {
     uint64_t s = (uint64_t)cs * d->fmt.rate / CUE_FPS, e = (uint64_t)ce * d->fmt.rate / CUE_FPS;
-    if (d->file_frames && e >= d->file_frames) e = 0;   /* a sheet a little longer than its file */
-    if ((d->file_frames && s >= d->file_frames) || (e && e <= s)) return -1;
+    /* (a guessed length says nothing of where the file ends: the sheet's
+     * places are taken, and a part past the real end reads nothing) */
+    uint64_t known = d->len_guess ? 0 : d->file_frames;
+    if (known && e >= known) e = 0;                    /* a sheet a little longer than its file */
+    if ((known && s >= known) || (e && e <= s)) return -1;
     if (s != d->at && raw_seek(d, s)) return -1;
     d->part = 1;
     d->part_start = s;
     d->part_end = e;
     d->at = s;
     d->fmt.total_frames = e ? e - s : d->file_frames > s ? d->file_frames - s : 0;
+    /* The last track of an MP3 whose length is a guess (no Info frame: the first
+     * frame's bitrate times the file's size, far off for VBR): the rest of the
+     * file at the bitrate of all before it, a better guess, and never 0 (no
+     * length shown, no seeking in it) where the first guess ended before here */
+    if (!e && d->len_guess && s && d->mp3) {
+        /* (the sound's bytes: not the tag in front, a cover of megabytes in some, nor the one at the end.
+         * Counted in, a 2 MB cover on a 10 MB album made the last track a third too short, and the
+         * wheel couldn't reach its end) */
+        off_t pos = mpg123_tell_stream(d->mp3), head = 0, tail = 0;
+        struct stat st;
+        if (pos > 0 && !fstat(d->mp3_fd, &st)) {
+            mp3_tag_bytes(d->mp3_fd, st.st_size, &head, &tail);
+            if (pos > head && st.st_size - tail > pos)
+                d->fmt.total_frames = (uint64_t)(st.st_size - tail - pos) * s / (uint64_t)(pos - head);
+        }
+    }
     return 0;
 }
 
@@ -894,18 +984,19 @@ decoder_t *decoder_open(const char *path, audio_format_t *fmt)
 }
 
 static int g_test_open_delay_ms;
-void decoder_test_open_delay(int ms) { g_test_open_delay_ms = ms; }
+void decoder_test_open_delay(int ms) { flag_set(&g_test_open_delay_ms, ms); }
 
 decoder_t *decoder_open_ex(const char *path, audio_format_t *fmt, const volatile int *abort)
 {
     /* (a test's slow connection: given up when *abort is set, as a real one) */
-    for (int t = 0; t < g_test_open_delay_ms && !(abort && *abort); t += 10) usleep(10000);
+    for (int t = 0, ms = flag_get(&g_test_open_delay_ms); t < ms && !flag_get(abort); t += 10) usleep(10000);
     return decoder_open_any(path, fmt, abort, 0);
 }
 
 decoder_t *decoder_open_flags(const char *path, audio_format_t *fmt, unsigned flags)
 {
-    if (g_test_open_delay_ms) usleep((useconds_t)g_test_open_delay_ms * 1000);   /* (a test's slow file) */
+    int slow = flag_get(&g_test_open_delay_ms);
+    if (slow) usleep((useconds_t)slow * 1000);   /* (a test's slow file) */
     return decoder_open_any(path, fmt, NULL, flags);
 }
 
@@ -944,7 +1035,12 @@ int decoder_seek(decoder_t *d, uint64_t frame)
     if (g_test_seek_delay_ms) usleep((useconds_t)g_test_seek_delay_ms * 1000);   /* (a test's slow seek) */
     uint64_t at = d->part_start + frame;
     if (d->part_end && at >= d->part_end) at = d->part_end - 1;
-    if (raw_seek(d, at)) return -1;
+    if (raw_seek(d, at)) {
+        /* back where it was (libFLAC's failed search left the file elsewhere, and the
+         * engine carries on from the old place): best effort, it can fail too */
+        if (d->kind == DEC_FLAC) raw_seek(d, d->at);
+        return -1;
+    }
     d->at = at;
     return 0;
 }
@@ -960,13 +1056,23 @@ static int raw_seek(decoder_t *d, uint64_t frame)
         return -1;
     }
 #ifdef FATHOM_HAVE_FFMPEG
-    if (d->kind == DEC_FF) return d->net ? -1 : seek_ff(d, frame);
+    if (d->kind == DEC_FF) return seek_ff(d, frame);   /* (a stream too: FFmpeg asks its server for the file from there) */
 #endif
 #ifdef FATHOM_HAVE_FFMPEG
     if (d->kind == DEC_VORBIS && d->net) return -1;
 #endif
     if (d->kind == DEC_VORBIS) return vorbis_seek(d->vorbis, frame);
     return mpg123_seek(d->mp3, (off_t)frame, SEEK_SET) >= 0 ? 0 : -1;
+}
+
+int decoder_net_lost(const decoder_t *d)
+{
+#ifdef FATHOM_HAVE_FFMPEG
+    return d->kind == DEC_FF && d->net_lost;
+#else
+    (void)d;
+    return 0;
+#endif
 }
 
 unsigned decoder_meta(decoder_t *d, char *out, size_t cap, char *url, size_t ucap)

@@ -31,6 +31,7 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
+#include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -65,9 +66,23 @@ static int q_n, q_running;            /* (the background's queue, below) */
 static dns_resolve_fn g_resolve;      /* (for the prefetch: the last ones used) */
 static dns_free_fn g_free;
 static int g_v4;                      /* dnscache_ipv4_only */
+static dns_radio_fn g_radio;          /* dnscache_radio */
+static _Thread_local const volatile int *t_abort;   /* dnscache_abort: this thread's connection no longer wanted */
+static volatile int g_hurry;          /* dnscache_hurry */
 static unsigned g_gen;                /* dnscache_flush's count: a lookup begun before one isn't kept */
 
 void dnscache_ipv4_only(int on) { g_v4 = on; }
+
+void dnscache_radio(dns_radio_fn radio)
+{
+    pthread_mutex_lock(&mu);
+    g_radio = radio;
+    pthread_mutex_unlock(&mu);
+}
+
+void dnscache_abort(const volatile int *flag) { t_abort = flag; }
+void dnscache_hurry(void) { flag_set(&g_hurry, 1); }
+static int unwanted(void) { return flag_get(&g_hurry) || flag_get(t_abort); }
 
 /* The hints a lookup is made (and kept) with: the caller's, or with IPv4
  * asked for where either family would have done (dnscache_ipv4_only). */
@@ -92,6 +107,8 @@ void dnscache_test_reset(void)
     pthread_mutex_lock(&mu);
     memset(cache, 0, sizeof cache);
     pthread_mutex_unlock(&mu);
+    flag_set(&g_hurry, 0);
+    t_abort = NULL;
 }
 
 void dnscache_flush(void)
@@ -236,28 +253,36 @@ int dnscache_getaddrinfo(const char *node, const char *service, const struct add
         return resolve(node, service, hints, res);   /* (too many out: as without the cache) */
     }
     unsigned gen = g_gen;
+    dns_radio_fn radio = g_radio;
     pthread_mutex_unlock(&mu);
 
-    struct addrinfo *got = NULL;
-    int rc = resolve(node, service, hints, &got);
-    LAT("dns: %s looked up (%d) in %u ms", node, rc, now_ms() - t0);
-    pthread_mutex_lock(&mu);
-    if (rc == 0) {
-        if (gen == g_gen) keep(node, hints, got);   /* (asked on the network before: not kept) */
+    for (int again = 0;; again = 1) {
+        struct addrinfo *got = NULL;
+        int rc = resolve(node, service, hints, &got);
+        LAT("dns: %s looked up (%d) in %u ms", node, rc, now_ms() - t0);
+        pthread_mutex_lock(&mu);
+        if (rc == 0) {
+            if (gen == g_gen) keep(node, hints, got);   /* (asked on the network before: not kept) */
+            pthread_mutex_unlock(&mu);
+            *res = got;                   /* (the real result: freed by the real free) */
+            return 0;
+        }
+        /* Asking failed for the moment: what it was lately, if anything */
+        e = rc == EAI_AGAIN ? find(node, hints) : NULL;
+        struct addrinfo *r = e && (uint32_t)(now_ms() - e->at) < DNSCACHE_STALE_MS ? hand_out(e, port) : NULL;
         pthread_mutex_unlock(&mu);
-        *res = got;                       /* (the real result: freed by the real free) */
-        return 0;
+        if (r) {
+            fprintf(stderr, "dns: %s didn't answer: its address from before\n", node);
+            *res = r;
+            return 0;
+        }
+        /* Not answered, and the radio was someone else's while it was asked
+         * (dnscache.h): once it's Wi-Fi's again, asked once more */
+        if (again || rc != EAI_AGAIN || !radio || unwanted() || !radio(t0)) return rc;
+        for (int i = 0; i < DNSCACHE_RADIO_WAIT_MS / 100 && radio(t0) == 2 && !unwanted(); i++) usleep(100000);
+        if (unwanted()) return rc;        /* (left meanwhile for something else, or the player stopping: not asked again) */
+        fprintf(stderr, "dns: %s wasn't answered while Bluetooth had the radio: asked again\n", node);
     }
-    /* Asking failed for the moment: what it was lately, if anything */
-    e = rc == EAI_AGAIN ? find(node, hints) : NULL;
-    struct addrinfo *r = e && (uint32_t)(now_ms() - e->at) < DNSCACHE_STALE_MS ? hand_out(e, port) : NULL;
-    pthread_mutex_unlock(&mu);
-    if (r) {
-        fprintf(stderr, "dns: %s didn't answer: its address from before\n", node);
-        *res = r;
-        return 0;
-    }
-    return rc;
 }
 
 void dnscache_freeaddrinfo(struct addrinfo *ai, dns_free_fn real_free)

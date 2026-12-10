@@ -9,6 +9,7 @@
 #include <time.h>
 
 #include "net/radiodir.h"
+#include "core/thread.h"
 #include "test_util.h"
 
 static char *slurp(const char *name, size_t *len)
@@ -23,7 +24,9 @@ static char *slurp(const char *name, size_t *len)
 /* ---- fetching from the fixtures, as the simulator does ---- */
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-static int calls, fail_all, slow;
+static _Atomic int calls;
+static int fail_all;
+static _Atomic int slow;
 static char last_url[512];
 
 static long fixture_fetch(const char *url, char *buf, size_t cap, const volatile int *abort)
@@ -33,7 +36,7 @@ static long fixture_fetch(const char *url, char *buf, size_t cap, const volatile
     snprintf(last_url, sizeof last_url, "%s", url);
     pthread_mutex_unlock(&mu);
     if (slow) {                                   /* a server that doesn't answer: until abort */
-        for (int i = 0; i < 300 && !(abort && *abort); i++) t_sleep_ms(10);
+        for (int i = 0; i < 300 && !flag_get(abort); i++) t_sleep_ms(10);
         return -1;
     }
     if (fail_all) return -1;

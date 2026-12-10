@@ -443,7 +443,7 @@ static void test_kept_tables(void)
  * opens another): each gets tables that work, and the same samples. */
 #define RACERS 8
 static int32_t race_out[RACERS][DSD_CHUNK * 2];
-static volatile int race_go;
+static _Atomic int race_go;
 
 static void *race_run(void *arg)
 {

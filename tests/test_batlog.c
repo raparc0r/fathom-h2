@@ -511,7 +511,7 @@ static void test_damaged_records(void)
     FILE *f = fopen(g_path, "rb");
     struct stat st;
     if (!f || fstat(fileno(f), &st)) { CHECK(0); if (f) fclose(f); return; }
-    unsigned char *d = malloc((size_t)st.st_size), bad[8 * 8];
+    unsigned char *d = malloc((size_t)st.st_size), bad[10 * 8];
     size_t got = fread(d, 1, (size_t)st.st_size, f), at = 8 + 8 * 10;   /* (after the first start's tenth record: 1 h in) */
     fclose(f);
     int f0 = flags_of(BL_ACT_PLAYING, 0);
@@ -522,7 +522,9 @@ static void test_damaged_records(void)
     raw(bad + 32, base + 60, 50, f0, BL_OFF, 0);                     /* behind the record before it */
     raw(bad + 40, base + 3700, 50, f0, BL_BOOT, 0);                  /* a start has no charge */
     raw(bad + 48, base + 3700, 0, f0, BL_CLOCK, 0);                  /* nor a clock a state */
-    raw(bad + 56, base + 3700, 50, f0, BL_SAMPLE, 7);                /* the last byte is always 0 */
+    raw(bad + 56, base + 3700, 50, f0, BL_SAMPLE, 7);                /* the last byte is 0 but in a voltage's */
+    raw(bad + 64, base + 3700, 50, f0, BL_VOLT, 0);                  /* where it's never 0 */
+    raw(bad + 72, base + 3700, 50, f0, BL_VOLT + 1, 9);              /* no such kind */
     f = fopen(g_path, "wb");
     CHECK(got > at && f && fwrite(d, 1, at, f) == at && fwrite(bad, 1, sizeof bad, f) == sizeof bad &&
           fwrite(d + at, 1, got - at, f) == got - at);
@@ -535,10 +537,107 @@ static void test_damaged_records(void)
     for (int i = 0; i < m; i++) over += r[i].pct > 100;
     for (int i = 1; i < m; i++) ordered &= r[i].t >= r[i - 1].t;
     free(r);
-    printf("damaged records: %d read of %d good and 8 bad\n", m, n);
+    printf("damaged records: %d read of %d good and 10 bad\n", m, n);
     CHECK(m == n && !over && ordered);
     CHECK(b.t1 == a.t1 && b.nspans == a.nspans && b.span[0].used == a.span[0].used && b.span[0].on_s == a.span[0].on_s);
     CHECK(!memcmp(a.pct, b.pct, sizeof a.pct));
+}
+
+/* The battery's voltage (batlog_volt): noted as it falls, a few dozen times a
+ * discharge and never more than every 2 minutes, loaded as samples carrying
+ * it, the report the same as without; and a player from before it reads the
+ * file's other records as ever (it skips a kind it doesn't know). */
+static int mv_at(double level) { return 3400 + (int)(level * 9.3); }   /* 4330 mV full, 3400 empty */
+
+static void run_v(h2_t *h, int secs, int act, int jitter)
+{
+    for (int s = 0; s < secs; s += 10) {
+        h->mono += 10, h->wall_true += 10;
+        h->level -= RATE[act] * 10 / 3600;
+        batlog_note(&h->log, h->mono, pct_of(h->level), flags_of(act, 0));
+        batlog_volt(&h->log, h->mono, mv_at(h->level) + ((s / 10) % 2 ? jitter : -jitter));
+    }
+}
+
+static void test_voltage(void)
+{
+    batrep_t without, with;
+    for (int v = 0; v < 2; v++) {
+        unlink(g_path);
+        h2_t h = {.wall_true = 1795000000, .level = 100};
+        start(&h, h.wall_true);
+        if (v) run_v(&h, 6 * 3600, BL_ACT_PLAYING, 15);
+        else run(&h, 6 * 3600, BL_ACT_PLAYING, 0);
+        batlog_off(&h.log, h.mono);
+        batrec_t *r;
+        int n = batlog_load(g_path, NULL, 0, &r);
+        batlog_report(r, n, 1, v ? &with : &without);
+        if (!v) { free(r); continue; }
+        int nv = 0, kinds = 1, falls = 1, near_model = 1, last = 0;
+        int64_t prev_t = 0, closest = 1 << 30;
+        for (int i = 0; i < n; i++) {
+            kinds &= r[i].kind != BL_VOLT;
+            if (!r[i].mv) continue;
+            kinds &= r[i].kind == BL_SAMPLE;
+            if (nv) closest = r[i].t - prev_t < closest ? r[i].t - prev_t : closest;
+            if (last) falls &= r[i].mv < last;
+            /* (the average lags the fall a little: a minute's worth, ~1.5 mV) */
+            double level = 100 - RATE[BL_ACT_PLAYING] * (double)(r[i].t - r[0].t) / 3600;
+            near_model &= abs(r[i].mv - mv_at(level)) <= 12;
+            last = r[i].mv, prev_t = r[i].t, nv++;
+        }
+        free(r);
+        printf("voltage: %d noted over 6 h (4330 to %d mV), at least %lld s apart\n", nv, last, (long long)closest);
+        CHECK(kinds && falls && near_model);
+        CHECK(nv >= 12 && nv <= 6 * 30 && closest >= 120);   /* (~220 mV in 12 mV steps) */
+        CHECK(abs(last - mv_at(h.level)) <= 12);
+
+        /* the file: a voltage only in a VOLT's last byte; read as a player
+         * before it does (ours() then), all but the voltages */
+        FILE *f = fopen(g_path, "rb");
+        unsigned char b[8];
+        int vfile = 0, other = 0, old_reads = 0, last_ok = 1;
+        if (f && fread(b, 1, 8, f) == 8)
+            while (fread(b, 1, 8, f) == 8) {
+                if (b[6] == BL_VOLT) vfile++, last_ok &= b[7] != 0;
+                else other++, last_ok &= b[7] == 0;
+                old_reads += !(memcmp(b, "FBATLOG1", 8) == 0 || b[6] > BL_CLOCK || b[4] > 100 || b[7]);
+            }
+        if (f) fclose(f);
+        CHECK(vfile == nv && last_ok && old_reads == other);
+    }
+    CHECK(with.nspans == without.nspans && with.since.used == without.since.used && with.since.on_s == without.since.on_s);
+    CHECK(!memcmp(with.since.min_per_pct, without.since.min_per_pct, sizeof with.since.min_per_pct));
+    CHECK(!memcmp(with.pct, without.pct, sizeof with.pct));
+
+    /* a voltage that jumps about (the load): noted no more than every 2 minutes */
+    unlink(g_path);
+    h2_t h = {.wall_true = 1795000000, .level = 80};
+    start(&h, h.wall_true);
+    for (int s = 0; s < 3600; s += 10) {
+        h.mono += 10;
+        batlog_note(&h.log, h.mono, 80, flags_of(BL_ACT_SCREEN, 0));
+        batlog_volt(&h.log, h.mono, (s / 30) % 2 ? 3700 : 4000);
+    }
+    batlog_off(&h.log, h.mono);
+    batrec_t *r;
+    int n = batlog_load(g_path, NULL, 0, &r), nv = 0;
+    for (int i = 0; i < n; i++) nv += r[i].mv != 0;
+    free(r);
+    CHECK(nv >= 2 && nv <= 3600 / 120 + 1);
+    /* none before the charge (nothing to note it with), none of no reading,
+     * none before a minute's average */
+    unlink(g_path);
+    start(&h, h.wall_true);
+    batlog_volt(&h.log, h.mono, 4000);
+    batlog_note(&h.log, h.mono + 10, 80, flags_of(BL_ACT_SCREEN, 0));
+    batlog_volt(&h.log, h.mono + 10, 0);
+    for (int k = 2; k <= 5; k++) batlog_volt(&h.log, h.mono + 10 * k, 4000);
+    batlog_off(&h.log, h.mono + 60);
+    n = batlog_load(g_path, NULL, 0, &r), nv = 0;
+    for (int i = 0; i < n; i++) nv += r[i].mv != 0;
+    free(r);
+    CHECK(nv == 0);
 }
 
 /* A file that doesn't begin with the header (cut short as it was first
@@ -673,6 +772,7 @@ int main(void)
     test_stray_headers();
     test_closed_by_off();
     test_damaged_records();
+    test_voltage();
     test_bad_header();
     test_trim_read_fails();
     test_low_step();

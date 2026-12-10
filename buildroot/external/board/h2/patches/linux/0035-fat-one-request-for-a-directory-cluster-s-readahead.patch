@@ -1,0 +1,49 @@
+From: Fathom <fathom@localhost>
+Subject: [PATCH] fat: one request for a directory cluster's readahead
+
+fat_dir_readahead() reads ahead the whole cluster when a directory's
+first sector of a cluster is wanted, one sb_breadahead() a sector, but
+without a plug: every sector went to the card as a request of its own (a
+cluster of 64 sectors, 64 single-sector commands, each with its
+interrupts and the threads woken to finish it). The FAT's own readahead
+(fatent.c, fat_ent_reada's caller) has been plugged since 2020; exFAT's
+directory readahead got the same plug in 2025.
+
+On the H2 (X1000, one core, an SD card with 32 KB clusters, 24 MiB of
+RAM: a folder's sectors don't stay cached for long), the 50,000-song test
+library (1,357 folders in its top folder):
+- 2,000 files looked up from cold, then read: 14,297 then 15,444 card
+  requests before, 282 then 2,265 with the plug; 72,074 and 79,951 task
+  switches before, 2,210 and 14,603 after; 12.4 s before, 4.2 s after
+  (the same number of sectors read).
+- The player's first scan of the library: 460 s before, 364 s after;
+  reading the songs' tags 257 s to 137 s; the kernel's time 236 s to
+  175 s.
+
+Plug the loop, so the block layer merges the cluster's sectors into one
+request.
+---
+--- a/fs/fat/dir.c
++++ b/fs/fat/dir.c
+@@ -15,6 +15,7 @@
+  */
+
+ #include <linux/slab.h>
++#include <linux/blkdev.h>
+ #include <linux/compat.h>
+ #include <linux/uaccess.h>
+ #include <linux/iversion.h>
+@@ -63,8 +64,13 @@
+
+ 	bh = sb_find_get_block(sb, phys);
+ 	if (bh == NULL || !buffer_uptodate(bh)) {
++		struct blk_plug plug;
++
++		/* one request for the cluster, not one a sector */
++		blk_start_plug(&plug);
+ 		for (sec = 0; sec < sbi->sec_per_clus; sec++)
+ 			sb_breadahead(sb, phys + sec);
++		blk_finish_plug(&plug);
+ 	}
+ 	brelse(bh);
+ }

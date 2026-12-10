@@ -53,6 +53,31 @@ void dnscache_use(dns_resolve_fn resolve, dns_free_fn real_free);
  * turns it on (with the wrap). */
 void dnscache_ipv4_only(int on);
 
+/* The radio, when Wi-Fi shares it (the H2's one chip): Bluetooth calling
+ * headphones that don't answer holds it for the whole of its call (5 s), with
+ * next to nothing of Wi-Fi's getting through, and a lookup gives up after 3 s:
+ * every lookup begun in those seconds failed ("Try again"), at each start of
+ * the player with the headphones of last time off. radio(since) says whether
+ * it was taken since `since` (ms, the clock dnscache reads: CLOCK_MONOTONIC's
+ * low 32 bits): 0, no; 1, yes, and it's free now; 2, it's taken now. A lookup
+ * left unanswered (EAI_AGAIN) meanwhile, with no address from before to give,
+ * waits for the radio to be free (DNSCACHE_RADIO_WAIT_MS at most) and asks
+ * once more, instead of failing. NULL (the start): never. */
+#define DNSCACHE_RADIO_WAIT_MS 7000
+typedef int (*dns_radio_fn)(uint32_t since_ms);
+void dnscache_radio(dns_radio_fn radio);
+/* That wait and the second asking are for a lookup still wanted: a lookup can't be
+ * interrupted (3 s without an answer), and with them it was 10 s and more before a
+ * station being connected to could be left for a song, a pack's download cancelled,
+ * or the player stopped (S90fathom kills it at 5 s, the library not yet closed).
+ * dnscache_abort: the flag that says the connection this thread is about to open is
+ * no longer wanted (set: the wait ends within 100 ms and the name isn't asked again;
+ * NULL once it's open or given up). Weak: http.c and decoder.c call it where it's
+ * linked (the player), as they do netclock's. dnscache_hurry: the player is
+ * stopping, for every thread, from now on. */
+void dnscache_abort(const volatile int *flag) __attribute__((weak));
+void dnscache_hurry(void);
+
 /* tests: the clock (ms) instead of CLOCK_MONOTONIC (NULL: the real one), and
  * everything forgotten */
 void dnscache_test_clock(uint32_t (*now)(void));

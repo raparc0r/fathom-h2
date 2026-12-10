@@ -292,7 +292,7 @@ static void wifi_poll(lv_timer_t *t)
  * and digits that can't be mistaken for one another on the screen. */
 static const char *made_up_password(const char *key, int fresh)
 {
-    static char pw[2][16];
+    static char pw[2][65];             /* (a password hand-written in settings.ini: up to 64 bytes, as fathom-ssh takes) */
     char *p = pw[!strcmp(key, "ssh.password")];
     snprintf(p, sizeof pw[0], "%s", settings_get(key, ""));
     if (fresh || strlen(p) < 8) {
@@ -1028,6 +1028,7 @@ static int stop_player(player_t *player, engine_t *eng, library_t *lib)
      * waited for one after another here, they took up to 15 s, and S90fathom
      * stop kills the player at 5: before the library was closed and the
      * clean stop marked. */
+    dnscache_hurry();      /* (a lookup not answered while Bluetooth called: not waited for, not asked again) */
     podsync_stop_ask();    /* (a download under way: dropped, its .part removed) */
     packs_stop_ask();      /* (a pack being fetched: dropped; what it left is cleared by the next fetch) */
     cf_stop_ask();
@@ -1038,6 +1039,7 @@ static int stop_player(player_t *player, engine_t *eng, library_t *lib)
     if (eng) engine_free(eng);
     LAT("main: saved, player and engine freed");
     ui_covers_reader_stop();    /* (nothing reads the library's covers after this) */
+    ui_search_worker_stop();    /* (a search under way ended, its reader closed) */
     library_close(lib);
     LAT("main: library closed");
     mark_clean_stop();                  /* (it checks the library otherwise) */
@@ -1141,6 +1143,7 @@ int main(int argc, char **argv)
     ff_set_ca_file("/mnt/sd/fathom/share/ca-certificates.crt");
     netclock_set_fetcher(clock_from_https);   /* (the time before a secure connection, when unset) */
     ff_set_before_net(before_net);
+    dnscache_radio(bt_radio_taken);       /* (a name not answered while Bluetooth was calling headphones: asked again) */
 
     lv_init();
     lv_tick_set_cb(clock_ms32);
@@ -1285,6 +1288,7 @@ int main(int argc, char **argv)
     hooks.screen_copy = disp_drm_copy;   /* (a slide's picture of what was there: copied, not drawn again) */
     ui_set_hooks(&hooks);
     ui_covers_reader_start();   /* (covers met while the wheel spins: read meanwhile) */
+    ui_search_worker_start();   /* (Search's letters: searched meanwhile) */
     route_apply(0);                    /* the output's name: the first route_apply() came before the UI */
     LAT("main: hooks");
     ui_set_theme(theme);

@@ -11,7 +11,8 @@ static size_t g_tiny_len;
 static uint16_t *cov_slot(int j) { return (uint16_t *)(void *)(g_cov->slot + (size_t)j * g_cov->slot_bytes); }
 
 /* The pictures in lists have the theme's corners: rounded (COVER_RADIUS, with
- * the pill, the chip and Now Playing's cover) or square. Rounded, each is
+ * the pill, the chip and Now Playing's cover) or square; or the layout's own
+ * ([list] cover_radius: up to a disc). Rounded, each is
  * drawn through a mask of its own (no layer, nothing to clip: the corner
  * pixels are simply let through less); square, as plain pixels. */
 #define COVER_RADIUS 5
@@ -19,12 +20,18 @@ void covers_shape(void)
 {
     int n = cov_px() ? cov_px() : LIB_ART_SMALL;
     S.cov_size = cov_px();
+    S.cov_radius = cov_radius();
     if (!g_cov) return;
-    if (g_cov->n != n) { covers_free(); return; }   /* (made for rows of another size: taken again for these) */
+    /* (made for rows of another size, or for fewer or more of them: taken again for these. A list of
+     * 5 rows after one of 4 whose pictures were as large with other corners was shaped here for 7
+     * slots where 6 were made: written past them, and a row not made yet asked to draw) */
+    if (g_cov->n != n || g_cov->slots != SLOTS) { covers_free(); return; }
     /* (its pixels, then how much of each shows, packed one after the other in the slot, as
      * RGB565A8 wants them; the corners' radius grows and shrinks with it) */
-    int round = T()->corner == THEME_CORNER_ROUND, r = COVER_RADIUS * n / LIB_ART_SMALL;
+    int own = S.cov_radius;
+    int round = own < 0 ? T()->corner == THEME_CORNER_ROUND : own > 0, r = own < 0 ? COVER_RADIUS * n / LIB_ART_SMALL : own;
     if (r < 2) r = 2;
+    if (r > n / 2) r = n / 2;                       /* (a disc at most) */
     uint8_t mask[LAYOUT_COVER_MAX * LAYOUT_COVER_MAX];
     memset(mask, 255, sizeof mask);
     for (int y = 0; round && y < r; y++)
@@ -47,9 +54,11 @@ void covers_shape(void)
         S.cov_dsc[j].data = (const uint8_t *)cov_slot(j);
         S.cov_dsc[j].data_size = (uint32_t)(n * n * (round ? 3 : 2));
         lv_image_cache_drop(&S.cov_dsc[j]);
-        lv_obj_invalidate(S.row_cov[j]);
+        if (S.row_cov[j]) lv_obj_invalidate(S.row_cov[j]);
     }
 }
+
+int ui_test_cover_slots(void) { return g_cov ? g_cov->slots : 0; }
 
 static void covers_give(void)
 {
@@ -78,7 +87,8 @@ int covers_take(void)
     g_cov->n_cache = big && SLOTS + 4 < COV_CACHE ? SLOTS + 4 : COV_CACHE;
     g_cov->slot_bytes = ((size_t)n * n * 3 + 3) & ~(size_t)3;   /* (each slot's pixels on a word) */
     g_cov->cache_px = malloc((size_t)g_cov->n_cache * g_cov->e * g_cov->e * 2);
-    g_cov->slot = calloc((size_t)SLOTS, g_cov->slot_bytes);
+    g_cov->slots = SLOTS;
+    g_cov->slot = calloc((size_t)g_cov->slots, g_cov->slot_bytes);
     if (big) g_cov->large = malloc(sizeof(uint16_t) * LIB_ART_LARGE * LIB_ART_LARGE);
     if (!g_cov->cache_px || !g_cov->slot || (big && !g_cov->large)) { covers_give(); return 0; }
     for (int k = 0; k < g_cov->n_cache; k++) g_cov->cache[k].px = g_cov->cache_px + (size_t)k * g_cov->e * g_cov->e;

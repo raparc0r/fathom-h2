@@ -25,5 +25,11 @@ int  bt_take_message(char *out, size_t cap);  /* a message for a toast, once */
 int  bt_volume_step(int dir);                 /* the link's volume, 0..127; returns the new one */
 int  bt_volume_now(void);                     /* the link's volume, 0..127; -1 until it is known */
 void bt_volume_limit(int max);                /* no higher than max (0..127); lowers it now if above */
+/* The radio, which Wi-Fi shares on the H2's one chip: whether Bluetooth was
+ * calling or searching (a connection asked for, a pairing, a search: next to
+ * nothing of Wi-Fi's gets through meanwhile) at any time since `since`
+ * (clock_ms32): 0, no; 1, yes, and it has ended; 2, it is now. For the name
+ * lookups (dnscache_radio), which ask again instead of failing. */
+int  bt_radio_taken(uint32_t since);
 
 #endif

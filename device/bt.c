@@ -26,6 +26,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -222,6 +223,30 @@ static void monitor_line(const char *line)
  * page timeout (about 5 s) found no headphones there. */
 #define BT_REFUSED_MS 3000
 
+/* The radio taken for a call or a search (bt.h: bt_radio_taken): how many are
+ * under way (the worker's, so one), and when the last ended (clock_ms32_set;
+ * 0: none yet) */
+static atomic_int g_radio_n;
+static _Atomic uint32_t g_radio_end;
+
+static int radio_run(const char *cmd, char *out, size_t cap)
+{
+    atomic_fetch_add(&g_radio_n, 1);
+    int r = sh_run(cmd, out, cap);
+    atomic_store(&g_radio_end, clock_ms32_set());
+    atomic_fetch_sub(&g_radio_n, 1);
+    return r;
+}
+
+int bt_radio_taken(uint32_t since)
+{
+    if (atomic_load(&g_radio_n) > 0) return 2;
+    uint32_t end = atomic_load(&g_radio_end);
+    /* (ended since, and lately: a lookup is seconds long, and the 32-bit clock comes round, so a call
+     * 25 days of uptime ago was "since" every lookup for the next 25) */
+    return end && clock_ms32_set() - end < 60000 && (int32_t)(end - since) >= 0;
+}
+
 static void do_cmd(int cmd, const char *addr)
 {
     char c[160], out[256];
@@ -255,7 +280,7 @@ static void do_cmd(int cmd, const char *addr)
              * later connect by themselves. */
             for (int i = 0; i < 4; i++) {
                 long t0 = (long)clock_ms();
-                if (sh_run(c, NULL, 0) == 0) break;
+                if (radio_run(c, NULL, 0) == 0) break;
                 long took = (long)clock_ms() - t0;
                 LAT("bt: connect %d failed after %ld ms", i, took);
                 if (took >= BT_REFUSED_MS || i == 3) break;
@@ -281,7 +306,7 @@ static void do_cmd(int cmd, const char *addr)
         char text[2048] = "";
         ui_bt_dev_t found[MAX_DEV];
         int n = 0;
-        if (sh_run(FATHOM_BT " scan 8 2>/dev/null", text, sizeof text) == 0) n = parse_devices(text, found, MAX_DEV, 0);
+        if (radio_run(FATHOM_BT " scan 8 2>/dev/null", text, sizeof text) == 0) n = parse_devices(text, found, MAX_DEV, 0);
         refresh_paired(found, n);
         if (!n) say("No headphones found: are they in pairing mode?");
         break;
@@ -289,7 +314,7 @@ static void do_cmd(int cmd, const char *addr)
     case CMD_PAIR: {
         set_busy("Pairing");
         snprintf(c, sizeof c, FATHOM_BT " pair %s 2>/dev/null", addr);
-        int st = sh_run(c, NULL, 0);
+        int st = radio_run(c, NULL, 0);
         say(st == 0 ? "Paired and connected" : st == 2 ? "Paired: turn the headphones on to connect"
                                                        : "Pairing didn't work: try pairing mode again");
         refresh_paired(NULL, 0);
@@ -298,7 +323,7 @@ static void do_cmd(int cmd, const char *addr)
     case CMD_CONNECT:
         set_busy("Connecting");
         snprintf(c, sizeof c, FATHOM_BT " connect %s 2>/dev/null", addr);
-        if (sh_run(c, NULL, 0) != 0) say("Couldn't connect: are the headphones on?");
+        if (radio_run(c, NULL, 0) != 0) say("Couldn't connect: are the headphones on?");
         break;
     case CMD_DISCONNECT:
         set_busy("Disconnecting");

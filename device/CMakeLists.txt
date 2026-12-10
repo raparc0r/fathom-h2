@@ -144,6 +144,21 @@ set_property(SOURCE main.c early.c output.c usbmode.c clockset.c updates.c radio
 # keeps its -O level.
 target_compile_options(fathom-player PRIVATE -flto)
 target_link_options(fathom-player PRIVATE -static -Wl,--gc-sections -flto=auto)
+# The player's code in the order a session uses it (text-order.ld, made by
+# tools/layout/layout.py): the H2 keeps only the pages it runs in memory, and
+# a session's ~0.9 MB of functions were scattered over 1.6 MB of them.
+# -ffunction-sections here too: LTO's code in a section a function, so it can
+# be placed. A name the list has and the build doesn't is just not placed.
+# (Another list for a measurement, tools/layout's spread one: FATHOM_TEXT_ORDER in
+# the environment when the build is configured; not kept in the build's cache,
+# so a release build never gets it by accident.)
+set(text_order "${CMAKE_CURRENT_SOURCE_DIR}/text-order.ld")
+if(DEFINED ENV{FATHOM_TEXT_ORDER})
+  set(text_order "$ENV{FATHOM_TEXT_ORDER}")
+  message(STATUS "fathom-player: code order from ${text_order}")
+endif()
+target_link_options(fathom-player PRIVATE -ffunction-sections "-Wl,--section-ordering-file=${text_order}")
+set_property(TARGET fathom-player APPEND PROPERTY LINK_DEPENDS "${text_order}")
 # The certificate bundle parsed once for all of FFmpeg's HTTPS connections
 # (app/net/tls_wrap.c: FFmpeg's calls to mbedTLS are redirected to it)
 if(MBEDTLS_FOUND)
@@ -155,6 +170,12 @@ endif()
 # DNS answers kept a while (app/net/dnscache.c): every lookup in the player,
 # FFmpeg's included, goes through it
 target_sources(fathom-player PRIVATE ${ROOT}/app/net/dnscache.c)
+# A profiling build (tools/prof: where the CPU goes, with FATHOM_PROF=FILE at run
+# time): only a test build made with -DFATHOM_PROF=ON, never the release.
+option(FATHOM_PROF "link tools/prof's sampling profiler into fathom-player" OFF)
+if(FATHOM_PROF)
+  target_sources(fathom-player PRIVATE ${ROOT}/tools/prof/prof.c)
+endif()
 set_property(SOURCE ${ROOT}/app/net/dnscache.c APPEND PROPERTY COMPILE_DEFINITIONS DNSCACHE_WRAP)
 target_link_options(fathom-player PRIVATE -Wl,--wrap=getaddrinfo -Wl,--wrap=freeaddrinfo)
 # z: the updater's unzip (app/net/unzip.c), the zlib FFmpeg already links
@@ -225,6 +246,18 @@ target_compile_definitions(fathom-decode-check PRIVATE FATHOM_HAVE_FFMPEG FATHOM
 # (the player's name lookups: IPv4 where either family would do, as on a network without IPv6)
 target_link_options(fathom-decode-check PRIVATE -static -Wl,--wrap=getaddrinfo -Wl,--wrap=freeaddrinfo)
 target_link_libraries(fathom-decode-check PRIVATE ${DEPS_STATIC_LDFLAGS} pthread m)
+
+# Decoding's cost, each format (tools/decode-bench): the player's decoders, as
+# fast as they go. Not installed; copied by hand.
+add_executable(fathom-decode-bench
+  ${ROOT}/tools/decode-bench/main.c
+  ${ROOT}/app/net/dnscache.c
+  ${FATHOM_SRC_DECODE_TOOL})
+target_include_directories(fathom-decode-bench PRIVATE ${ROOT}/app ${DEPS_STATIC_INCLUDE_DIRS})
+target_compile_options(fathom-decode-bench PRIVATE -Wall -Wextra -Wno-unused-parameter)
+target_compile_definitions(fathom-decode-bench PRIVATE FATHOM_HAVE_FFMPEG FATHOM_HAVE_VORBIS FATHOM_VORBIS_TREMOR)
+target_link_options(fathom-decode-bench PRIVATE -static -Wl,--wrap=getaddrinfo -Wl,--wrap=freeaddrinfo)
+target_link_libraries(fathom-decode-bench PRIVATE ${DEPS_STATIC_LDFLAGS} pthread m)
 
 # Request timing (tools/httptime): a URL fetched a few times through the
 # player's HTTP client, each a new connection. Not installed; copied by hand.

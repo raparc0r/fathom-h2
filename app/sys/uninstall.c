@@ -76,8 +76,9 @@ static void look_in(const char *card, const char *sub, finding_t *f)
 uni_err_t uninstall_find(const char *card, char *name, size_t cap, upt_err_t *why)
 {
     finding_t f = {.first = UPT_OK};
+    /* (the top alone: not Music, which the network drive writes, from a phone
+     * too: the owner's call of 2026-12-07) */
     look_in(card, "", &f);
-    look_in(card, UNINSTALL_MUSIC, &f);     /* (where the network drive puts files) */
     char *found = f.found, *bad = f.bad;
     int n = f.n, update_is_hiby = f.update_is_hiby;
     upt_err_t first = f.first;

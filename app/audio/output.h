@@ -93,7 +93,12 @@ void out_alsa_set_tap(void *ctx, FILE *f);
 void out_clock_create(audio_output_t *out);
 
 /* Accepts everything instantly and counts it (tests). */
-typedef struct { unsigned long long frames; audio_format_t fmt; int opens; } out_null_stats_t;
+typedef struct {             /* (counted on the engine's thread, read by the test's) */
+    _Atomic unsigned long long frames;
+    audio_format_t fmt;        /* (read once opens says it's there) */
+    _Atomic int opens;
+    _Atomic int bits;          /* fmt.bits, for a test that waits for a reopen */
+} out_null_stats_t;
 void out_null_create(audio_output_t *out, out_null_stats_t *stats);
 
 #endif

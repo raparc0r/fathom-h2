@@ -219,7 +219,7 @@ static int search_timed(job_t *j, char **text, size_t *text_len)
 {
     const lf_song_t *s = &j->song;
     *text = NULL;
-    if (s->duration_s <= 0 || j->abort) return -1;
+    if (s->duration_s <= 0 || flag_get(&j->abort)) return -1;
     char *buf = malloc(SEARCH_MAX), url[2048];
     if (!buf) return -1;
     lf_search_url(s, url, sizeof url);
@@ -233,7 +233,7 @@ static int search_timed(job_t *j, char **text, size_t *text_len)
 static void answer(job_t *j, int state, lyrics_t *found, int from, int tried)
 {
     pthread_mutex_lock(&L.mu);
-    if (L.now == j && !j->abort) {
+    if (L.now == j && !flag_get(&j->abort)) {
         lyrics_free(&L.found);
         if (found) { L.found = *found; memset(found, 0, sizeof *found); }
         L.from = from;
@@ -248,7 +248,7 @@ static void answer(job_t *j, int state, lyrics_t *found, int from, int tried)
 static void answer_timed(job_t *j, lyrics_t *found)
 {
     pthread_mutex_lock(&L.mu);
-    if (L.now == j && !j->abort && L.state == LF_FOUND) {
+    if (L.now == j && !flag_get(&j->abort) && L.state == LF_FOUND) {
         lyrics_free(&L.found);
         L.found = *found;
         memset(found, 0, sizeof *found);
@@ -266,7 +266,7 @@ static void look_timed(job_t *j, const char *store, const lyrics_song_t *ls)
     size_t tl;
     lyrics_t l;
     int r = search_timed(j, &text, &tl);
-    if (r < 0 || j->abort) { free(text); return; }
+    if (r < 0 || flag_get(&j->abort)) { free(text); return; }
     int ok = r == 1 && lyrics_parse(text, tl, &l) == 0;
     if (ok) lyrics_store_save(store, ls, text, tl);   /* (not kept: shown all the same) */
     else lyrics_store_plain(store, ls);
@@ -290,12 +290,12 @@ static void look(job_t *j, const char *store)
         return;
     }
     int tried = lyrics_store_tried(store, &ls, NONE_DAYS);
-    if (j->online != 1 || j->abort) { answer(j, LF_NONE, NULL, 0, tried); return; }
+    if (j->online != 1 || flag_get(&j->abort)) { answer(j, LF_NONE, NULL, 0, tried); return; }
     if (!store[0] || !s->artist[0] || !s->title[0]) { answer(j, LF_NOT_FOUND, NULL, 0, tried); return; }
     char *buf = malloc(ANSWER_MAX), url[2048];
     if (!buf) { answer(j, LF_FAILED, NULL, 0, tried); return; }
     int state = LF_NOT_FOUND;
-    for (int with_album = s->album[0] ? 1 : 0; with_album >= 0 && !j->abort; with_album--) {
+    for (int with_album = s->album[0] ? 1 : 0; with_album >= 0 && !flag_get(&j->abort); with_album--) {
         lf_url(s, with_album, url, sizeof url);
         long n = fetch(url, buf, ANSWER_MAX, &j->abort);
         if (n == -3 || n == -2) continue;           /* not there under that album (or an answer too long to be one) */
@@ -313,7 +313,7 @@ static void look(job_t *j, const char *store)
             text = timed;
             tl = ttl;
         }
-        if (j->abort) { free(text); break; }
+        if (flag_get(&j->abort)) { free(text); break; }
         int ok = lyrics_parse(text, tl, &l) == 0;
         /* (not kept: shown all the same, and asked again another day; kept as
          * words alone, the search had none timed: noted, not searched again soon) */
@@ -325,7 +325,7 @@ static void look(job_t *j, const char *store)
         return;
     }
     free(buf);
-    if (j->abort) return;
+    if (flag_get(&j->abort)) return;
     if (state != LF_FAILED) lyrics_store_none(store, &ls);
     answer(j, state, NULL, 0, state != LF_FAILED);
 }
@@ -375,7 +375,7 @@ int lf_ask(const lf_song_t *s, int online)
     L.later = 0;
     L.track = s->track;
     if (L.running) {                               /* after the one at work, which is told to give up */
-        if (L.now) L.now->abort = 1;
+        if (L.now) flag_set(&L.now->abort, 1);
         free(L.pending);
         L.pending = j;
         pthread_mutex_unlock(&L.mu);
@@ -440,7 +440,7 @@ void lf_stop_ask(void)
 {
     pthread_mutex_lock(&L.mu);
     L.started = 0;
-    if (L.now) L.now->abort = 1;
+    if (L.now) flag_set(&L.now->abort, 1);
     free(L.pending);
     L.pending = NULL;
     lyrics_free(&L.found);

@@ -6,6 +6,9 @@
  *
  *   FATHOM_SQL_SLOW_MS=20 build/profile-library DIR    (DIR: library.db, queue.txt)
  *
+ * (FATHOM_LIST_ROWS=1: Songs and Never played read a row a step, as before
+ * they were read in one.)
+ *
  * Start-up (open, the "any songs?" check, the queue's restore), Songs, the
  * other top lists, Playlists (each smart playlist), Shuffle all songs.
  * Opens a copy of the database (DIR/profile.db), so plays and the queue
@@ -18,7 +21,8 @@
  *   profile-library --search DIR "WORDS"...
  *
  * Each search on DIR/library.db itself (opened, and upgraded, as it is: give
- * it a copy), three times over, with what it found.
+ * it a copy), three times over, with what it found. FATHOM_SEARCH_FULL=1:
+ * every song's key read, as before the closest songs' ranges.
  *
  *   profile-library --rescan DIR MUSIC [DEV MOUNT]
  *
@@ -237,6 +241,7 @@ static int search(int argc, char **argv)
     library_t *lib = NULL;
     TIME("library_open", (lib = library_open(db, art)) != NULL);
     if (!lib) return 1;
+    if (getenv("FATHOM_SEARCH_FULL")) library_test_search_ranges(0);
     drop_caches();
     for (int i = 3; i < argc; i++) {
         double ms[3];
@@ -264,6 +269,7 @@ static int search(int argc, char **argv)
 
 int main(int argc, char **argv)
 {
+    if (getenv("FATHOM_LIST_ROWS")) library_test_list_one(0);
     if (argc > 1 && !strcmp(argv[1], "--search")) return search(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "--check")) return check(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "--rescan")) return rescan(argc, argv);

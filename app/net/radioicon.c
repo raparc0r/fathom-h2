@@ -325,7 +325,7 @@ static int get_picture(const char *url, const char *path)
     if (buf && large && small) {
         long n = g_fetch(url, (char *)buf, RICON_MAX_FILE + 1, &R.abort);
         int side = 0, bad;
-        if (R.abort || n == -1) {
+        if (flag_get(&R.abort) || n == -1) {
             r = -1;
         } else if (n < 8 || n == -2 || n == -3) {
             r = 0;                                   /* not there, or over the cap */
@@ -524,7 +524,7 @@ static int site_picture(const char *site, const char *path)
     if (!page) return -1;
     long n = g_fetch(site, page, SITE_PAGE_MAX, &R.abort);
     if (n == -2) n = SITE_PAGE_MAX - 1;              /* (a long page: its start is enough) */
-    if (R.abort || n == -1) { free(page); return -1; }
+    if (flag_get(&R.abort) || n == -1) { free(page); return -1; }
     if (n > 0) nc = site_icons(page, (size_t)n, site, cand, SITE_ICONS);
     free(page);
     /* The home-screen icon at its usual address goes before the small ones
@@ -542,7 +542,7 @@ static int site_picture(const char *site, const char *path)
     }
     if (url_join(site, "/favicon.ico", cand[nc].url, sizeof cand[nc].url) == 0) cand[nc++].size = 0;
     int unreached = 0;
-    for (int i = 0; i < nc && !R.abort; i++) {
+    for (int i = 0; i < nc && !flag_get(&R.abort); i++) {
         int dup = 0;
         for (int k = 0; k < i; k++) dup |= !strcmp(cand[k].url, cand[i].url);
         if (dup) continue;
@@ -550,7 +550,7 @@ static int site_picture(const char *site, const char *path)
         if (r == 1) return 1;
         unreached |= r < 0;
     }
-    return R.abort || unreached ? -1 : 0;
+    return flag_get(&R.abort) || unreached ? -1 : 0;
 }
 
 /* ...under the site's own id, marked when it has none: 1, 0, -1 as fetch_one */
@@ -593,7 +593,7 @@ static int fetch_stream(const char *stream, const char *own_icon, const char *id
     }
     if (!known) {
         known = rdir_lookup_stream(stream, site, sizeof site, icon, sizeof icon, &R.abort);
-        if (R.abort || known < 0) return -2;          /* the directory itself wasn't reached */
+        if (flag_get(&R.abort) || known < 0) return -2;          /* the directory itself wasn't reached */
         if (known && (icon[0] || site[0])) {
             int n = snprintf(line, sizeof line, "%s\n%s\n", icon, site);
             put(memo, line, (size_t)n, NULL, 0);
@@ -666,8 +666,8 @@ static void run_job(const job_t *j)
      * a row looked like one that's gone and ended the run. The directory
      * not answering is the directory's trouble, not the network's: it isn't
      * asked again in this run, and the other stations' icons carry on.) */
-    for (int i = 0; i < j->n && j->net && !R.abort && unreached < OFFLINE_AFTER; i++)
-        for (int pass = 0; pass < 3 && !R.abort && unreached < OFFLINE_AFTER; pass++) {
+    for (int i = 0; i < j->n && j->net && !flag_get(&R.abort) && unreached < OFFLINE_AFTER; i++)
+        for (int pass = 0; pass < 3 && !flag_get(&R.abort) && unreached < OFFLINE_AFTER; pass++) {
             char path[700], none[700];
             const char *id = ids[pass * j->n + i];
             if (!id[0]) continue;
@@ -693,7 +693,7 @@ static void run_job(const job_t *j)
             if (r == -2) dir_down = 1;
             else if (r >= 0) unreached = 0;
             else if (unreached_n(id, 0) == 0) unreached++;
-            if (r < 0 && !R.abort) unreached_n(id, 1);
+            if (r < 0 && !flag_get(&R.abort)) unreached_n(id, 1);
             if (r == 1) {
                 remove(none);                                     /* (an old mark asked again: wrong, as it turns out) */
                 pthread_mutex_lock(&R.mu);
@@ -720,7 +720,7 @@ static void *run(void *arg)
      * when a station is likely to be started */
     thread_nice(19);
     while (j) {
-        if (!R.abort) run_job(j);
+        if (!flag_get(&R.abort)) run_job(j);
         job_free(j);
         pthread_mutex_lock(&R.mu);
         j = R.pending;                               /* a list given meanwhile: its turn */
@@ -768,7 +768,7 @@ int ricon_start(const char *dir)
 {
     pthread_mutex_lock(&R.mu);
     snprintf(R.dir, sizeof R.dir, "%s", dir ? dir : "");
-    R.abort = 0;
+    flag_set(&R.abort, 0);
     R.started = R.dir[0] != '\0';
     pthread_mutex_unlock(&R.mu);
     return 0;
@@ -778,7 +778,7 @@ void ricon_stop_ask(void)
 {
     pthread_mutex_lock(&R.mu);
     R.started = 0;
-    R.abort = 1;
+    flag_set(&R.abort, 1);
     job_free(R.pending);
     R.pending = NULL;
     pthread_mutex_unlock(&R.mu);

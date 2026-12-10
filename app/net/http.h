@@ -89,6 +89,16 @@ int64_t http_download_public(const char *url, const char *path, http_progress_fn
  * Apart for the tests. */
 int http_downgraded(const char *asked, const char *got);
 
+/* The host an address names, lower case, into out (cap bytes): without the
+ * scheme, a login before '@', the port, the path and the query ("" for NULL
+ * or an address with none; an IPv6 number keeps its brackets). */
+void http_host(const char *url, char *out, size_t cap);
+/* A request that failed, in the log by its host and the reason: the host
+ * only, since a feed's address may carry its subscriber's key, and so that
+ * "a connection failed" in the log says which (the soak of 2026-12-08: three
+ * failed requests during the radio, none of them told apart). */
+void http_log_failed(const char *url, const char *why);
+
 /* The same, tried up to 3 times, 2 s and then 5 s apart, while they fail for
  * want of the network (-1): a name lookup fails now and then (a home router
  * slow to answer for a name it hasn't looked up lately: "Try again"), and a

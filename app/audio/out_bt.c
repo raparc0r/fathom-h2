@@ -22,6 +22,7 @@
  * paused). A flush makes a write in progress drop the rest of its (old) audio. */
 #define _GNU_SOURCE   /* pipe2 */
 #include "audio/out_bt.h"
+#include "core/thread.h"
 #include "audio/btconv.h"
 #include "core/clock.h"
 
@@ -213,6 +214,7 @@ static int pcm_ctrl(out_bt_t *o, const char *cmd, int timeout_ms)
     return rv;
 }
 
+/* 0: open; 1: paused while it opened, nothing kept; -1: failed */
 static int pcm_open(out_bt_t *o)
 {
     int sv[2];
@@ -258,6 +260,12 @@ static int pcm_open(out_bt_t *o)
     fcntl(fds[0], F_SETPIPE_SZ, PIPE_BYTES);
 #endif
     pthread_mutex_lock(&o->mu);
+    if (flag_get(&o->paused)) {                           /* paused while it opened (up to OPEN_MS): */
+        pthread_mutex_unlock(&o->mu);          /* no stream kept through the pause (AirPods */
+        close(fds[0]);                         /* took no audio after the resume), none of */
+        close(fds[1]);                         /* the write's audio after the Pause */
+        return 1;
+    }
     o->fd = fds[0];
     o->ctrl = fds[1];
     o->broken = 0;
@@ -283,6 +291,7 @@ static int bt_open(void *ctx, const audio_format_t *fmt)
     if (!o->pcm[0]) return -2;                 /* no link */
     if (!btconv_rate_for(fmt->rate)) {
         fprintf(stderr, "bt: can't play %u Hz over Bluetooth\n", fmt->rate);
+        pcm_close(o);                          /* (the last track's stream: not left open behind a switch to another output) */
         return -1;
     }
     /* The link asked about (bluealsa-cli: a program started, 0.3 to 0.4 s on the H2)
@@ -309,7 +318,7 @@ static int bt_open(void *ctx, const audio_format_t *fmt)
     o->fmt = *fmt;
     fprintf(stderr, "bt: %s %u Hz, from %u Hz %d-bit\n", o->codec, o->link_rate, fmt->rate, fmt->bits);
     /* the stream stays open across tracks; paused, it opens at the resume */
-    return o->fd >= 0 || o->paused || pcm_open(o) == 0 ? 0 : -2;
+    return o->fd >= 0 || flag_get(&o->paused) || pcm_open(o) >= 0 ? 0 : -2;
 }
 
 /* Adds `len` bytes to what's to be written. */
@@ -340,14 +349,14 @@ static int send_kept(out_bt_t *o, unsigned gen)
 {
     uint32_t since = 0, deadline = 0;          /* the link stopped taking audio at, and give up at */
     while (o->kept_off < o->kept_len) {
-        if (o->gen != gen) break;              /* flushed meanwhile: the rest is old audio */
+        if (__atomic_load_n(&o->gen, __ATOMIC_RELAXED) != gen) break;              /* flushed meanwhile: the rest is old audio */
         pthread_mutex_lock(&o->mu);            /* a pause may close the stream meanwhile */
         int fd = o->fd;
         ssize_t r = fd >= 0 ? write(fd, o->kept + o->kept_off, o->kept_len - o->kept_off) : -1;
         int err = fd >= 0 ? errno : EAGAIN;
         pthread_mutex_unlock(&o->mu);
         errno = err;
-        if (fd < 0 && !o->paused) return -1;
+        if (fd < 0 && !flag_get(&o->paused)) return -1;
         if (r > 0) {
             o->kept_off += (size_t)r;
             deadline = 0;
@@ -358,7 +367,7 @@ static int send_kept(out_bt_t *o, unsigned gen)
             fprintf(stderr, "bt: the link is gone (%s)\n", strerror(errno));
             return -1;
         }
-        if (o->paused) return 1;               /* full because bluez-alsa is paused */
+        if (flag_get(&o->paused)) return 1;               /* full because bluez-alsa is paused */
         /* full: bluez-alsa isn't taking audio (the headphones paused the
          * stream, another device took them over, ...). Don't wait for ever:
          * the engine would hang with it, and play/pause and skips with it.
@@ -387,9 +396,13 @@ static long bt_write(void *ctx, const int32_t *frames, long n)
     out_bt_t *o = ctx;
     if (!o->conv) return -1;
     if (o->broken) pcm_close(o);
-    if (o->paused) return n;                   /* the write in flight at a pause: its audio goes */
-    if (o->fd < 0 && pcm_open(o)) return -1;
-    unsigned gen = o->gen;
+    if (flag_get(&o->paused)) return n;                   /* the write in flight at a pause: its audio goes */
+    if (o->fd < 0) {
+        int r = pcm_open(o);
+        if (r < 0) return -1;
+        if (r > 0) return n;                   /* paused meanwhile: as at a pause */
+    }
+    unsigned gen = __atomic_load_n(&o->gen, __ATOMIC_RELAXED);
     if (o->kept_gen != gen) o->kept_len = o->kept_off = 0;   /* kept before a flush: old */
     if (o->reset_seen != gen) {                /* and the filters' history: here, not in bt_flush, */
         btconv_reset(o->conv);                 /* which can come from another thread mid-write */
@@ -435,7 +448,7 @@ static void bt_drain(void *ctx)
 static void bt_flush(void *ctx)
 {
     out_bt_t *o = ctx;
-    o->gen++;
+    __atomic_fetch_add(&o->gen, 1, __ATOMIC_RELAXED);
     o->start_until = clock_ms32() + START_MS;
     o->lost = 0;
     pcm_must(o, "Drop", 500);                  /* what's queued goes; the stream stays */
@@ -451,13 +464,13 @@ static void bt_pause(void *ctx, int on)
     out_bt_t *o = ctx;
     if (!on) {
         o->start_until = clock_ms32() + START_MS;
-        o->paused = 0;
+        flag_set(&o->paused, 0);
         return;
     }
     pthread_mutex_lock(&o->mu);
-    o->paused = 1;
+    flag_set(&o->paused, 1);
     o->lost = 0;
-    o->gen++;                                  /* what the engine's side kept is dropped */
+    __atomic_fetch_add(&o->gen, 1, __ATOMIC_RELAXED);                                  /* what the engine's side kept is dropped */
     stream_end(o);
     pthread_mutex_unlock(&o->mu);
 }
@@ -470,7 +483,7 @@ static void bt_close(void *ctx)
 {
     out_bt_t *o = ctx;
     pcm_close(o);
-    o->paused = 0;
+    flag_set(&o->paused, 0);
     o->lost = 0;
     btconv_destroy(o->conv);
     o->conv = NULL;

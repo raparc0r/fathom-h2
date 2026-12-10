@@ -11,7 +11,7 @@
  *
  * TARGET: json feed opml search chapters dates cue m3u theme layout stream rfmeta rdir
  * cover mp3 flac ogg opus dsf dff wav aiff fat play art zip settings lang wifitxt batlog
- * radio release clock (and TZ rules) keys upt stage url http pods wifi. Seeds: the files in
+ * radio release clock (and TZ rules) keys upt stage url http pods wifi font. Seeds: the files in
  * tests/data and tests/fixtures, and a few music files' first 64-400 KB.
  * FUZZ_TMP: where the file targets write their input (default /tmp);
  * FUZZ_CORPUS: a folder each new input is kept in, to seed the next run.
@@ -752,6 +752,8 @@ static void t_stage(const uint8_t *d, size_t n)
     if (only_inside(root, 0)) abort();
 }
 
+void t_font(const uint8_t *d, size_t n);   /* fuzz_font.c: a font the check takes, read by stb_truetype */
+
 static const char *g_target;
 
 static void run_one(const uint8_t *d, size_t n)
@@ -804,6 +806,7 @@ static void run_one(const uint8_t *d, size_t n)
     else if (!strcmp(t, "http")) t_http(s, n);
     else if (!strcmp(t, "pods")) t_pods(s, n);
     else if (!strcmp(t, "wifi")) t_wifi(s, n);
+    else if (!strcmp(t, "font")) t_font(d, n);
     else { fprintf(stderr, "unknown target %s\n", t); exit(2); }
     free(s);
 }
@@ -926,6 +929,94 @@ static uint8_t *read_file(const char *p, size_t *n)
     return b;
 }
 
+/* A small valid character pack (tests/test_glyphpack.c's): 16 KB, five
+ * characters at sizes 8 and 12, the index at page 1. Without it the
+ * glyphpack target never got past the size check (8 edges in 12 M runs:
+ * a pack is 8 KB or more with a dozen fields that must agree). */
+static void le16w(uint8_t *p, unsigned v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void le32w(uint8_t *p, uint32_t v) { le16w(p, v & 0xffff); le16w(p + 2, v >> 16); }
+static uint8_t *pack_seed(size_t len)
+{
+    static const unsigned cp[5] = {0x3042, 0x4E00, 0x6771, 0xFF71, 0xFF9F}, num[5] = {1, 0, 4, 2 | 0x8000, 3 | 0x8000};
+    uint8_t *b = calloc(1, len);
+    if (!b) return NULL;
+    memcpy(b, "FATHGLY1", 8);
+    le32w(b + 8, 5);
+    le16w(b + 12, 2);
+    le32w(b + 16, 4096);
+    le32w(b + 20, (uint32_t)len);
+    uint8_t *h = b + 24;
+    le16w(h, 8); le16w(h + 2, 4); le32w(h + 4, 32); le32w(h + 8, 2 * 4096); h[12] = (uint8_t)-1; h[13] = 4;
+    h += 16;
+    le16w(h, 12); le16w(h + 2, 6); le32w(h + 4, 72); le32w(h + 8, 3 * 4096); h[12] = (uint8_t)-2; h[13] = 4;
+    for (int i = 0; i < 5; i++) { le16w(b + 4096 + i * 4, cp[i]); le16w(b + 4096 + i * 4 + 2, num[i]); }
+    for (int k = 0; k < 5; k++) { memset(b + 2 * 4096 + k * 32, (k + 1) * 0x11, 32); memset(b + 3 * 4096 + k * 72, (k + 1) * 0x11, 72); }
+    return b;
+}
+
+/* A small sound FAT32 card (tests/test_fatwalk.c's, with 512-byte clusters:
+ * its 2.6 MB image is past the fuzzer's 1 MB cap): 47 KB, a file in the root,
+ * Music/A with long names over two chained clusters. Without it the fat
+ * target stopped at the boot sector (7 edges in 7 M runs). */
+enum { FS_SPC = 1, FS_RES = 32, FS_FATSZ = 1, FS_DATA = FS_RES + FS_FATSZ, FS_CLUSTERS = 60 };
+static void fs_entry(uint8_t *img, uint32_t c, int i, const char *name11, int folder, uint32_t first, uint32_t size)
+{
+    uint8_t *e = img + (size_t)(FS_DATA + (c - 2) * FS_SPC) * 512 + 32 * (size_t)i;
+    memcpy(e, name11, 11);
+    e[11] = folder ? 0x10 : 0x20;
+    le16w(e + 20, first >> 16);
+    le16w(e + 26, first & 0xffff);
+    le32w(e + 28, size);
+}
+static void fs_long(uint8_t *img, uint32_t c, int i, const char *ascii, const char *name11)
+{
+    static const int at[13] = {1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30};
+    uint8_t *e = img + (size_t)(FS_DATA + (c - 2) * FS_SPC) * 512 + 32 * (size_t)i, sum = 0;
+    int n = (int)strlen(ascii);
+    for (int k = 0; k < 11; k++) sum = (uint8_t)(((sum & 1) << 7) + (sum >> 1) + (uint8_t)name11[k]);
+    e[0] = 0x41;
+    e[11] = 0x0f;
+    e[13] = sum;
+    for (int k = 0; k < 13; k++) le16w(e + at[k], k < n ? (uint8_t)ascii[k] : k == n ? 0 : 0xffff);
+}
+static uint8_t *fat_seed(size_t *len)
+{
+    *len = (size_t)(FS_DATA + FS_CLUSTERS * FS_SPC) * 512;
+    uint8_t *b = calloc(1, *len);
+    if (!b) return NULL;
+    le16w(b + 11, 512);
+    b[13] = FS_SPC;
+    le16w(b + 14, FS_RES);
+    b[16] = 1;
+    le32w(b + 32, FS_DATA + FS_CLUSTERS * FS_SPC);
+    le32w(b + 36, FS_FATSZ);
+    le32w(b + 44, 2);
+    memcpy(b + 82, "FAT32   ", 8);
+    b[510] = 0x55, b[511] = 0xAA;
+    uint8_t *fat = b + FS_RES * 512;
+    le32w(fat + 4 * 2, 0x0FFFFFFF);                 /* root */
+    le32w(fat + 4 * 3, 0x0FFFFFFF);                 /* Music */
+    le32w(fat + 4 * 4, 5);                          /* Music/A: 4 then 5 */
+    le32w(fat + 4 * 5, 0x0FFFFFFF);
+    fs_long(b, 2, 0, "Read me.txt", "README~1TXT");
+    fs_entry(b, 2, 1, "README~1TXT", 0, 0, 5);
+    fs_long(b, 2, 2, "Music", "MUSIC      ");
+    fs_entry(b, 2, 3, "MUSIC      ", 1, 3, 0);
+    fs_entry(b, 3, 0, "A          ", 1, 4, 0);
+    for (int i = 0; i < 16; i += 2) {               /* Music/A: 8 songs a cluster, each with its long name */
+        char n11[12], longn[16];
+        snprintf(n11, sizeof n11, "SONG%02d~1FLA", i);
+        snprintf(longn, sizeof longn, "Song %02d.flac", i);
+        fs_long(b, 4, i, longn, n11);
+        fs_entry(b, 4, i + 1, n11, 0, 0, 1000 + (uint32_t)i);
+        snprintf(n11, sizeof n11, "SONG%02d~1FLA", 16 + i);
+        snprintf(longn, sizeof longn, "Song %02d.flac", 16 + i);
+        fs_long(b, 5, i, longn, n11);
+        fs_entry(b, 5, i + 1, n11, 0, 0, 2000 + (uint32_t)i);
+    }
+    return b;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 3) { fprintf(stderr, "fuzz TARGET SECONDS SEED... | fuzz TARGET -run FILE...\n"); return 2; }
@@ -955,6 +1046,16 @@ int main(int argc, char **argv)
         run_count_new(b, n);
         add(b, n);
         free(b);
+    }
+    if (!strcmp(g_target, "glyphpack")) {          /* a valid pack to start from (random bytes never get one) */
+        size_t n = 4 * 4096;
+        uint8_t *b = pack_seed(n);
+        if (b) { run_count_new(b, n); add(b, n); free(b); }
+    }
+    if (!strcmp(g_target, "fat")) {
+        size_t n;
+        uint8_t *b = fat_seed(&n);
+        if (b) { run_count_new(b, n); add(b, n); free(b); }
     }
     if (!g_nc) add((const uint8_t *)"", 0);
     size_t cap = 1 << 20;

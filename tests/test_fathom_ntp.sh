@@ -3,8 +3,8 @@
 # Additional terms under GPLv3 section 7: see LICENSE.
 #
 # Off-device test of the udhcpc hook fathom-ntp: NTP tried again with longer
-# and longer waits while Wi-Fi stays up, one loop at a time, the player told
-# when the clock is set. With stand-ins for ntpd, timeout, sleep and logger:
+# and longer waits while Wi-Fi stays up (a try: ntpd asked three times, for
+# 10, 10 and 30 s), one loop at a time, the player told when the clock is set. With stand-ins for ntpd, timeout, sleep and logger:
 # no network, and no real waiting.
 #   sh tests/test_fathom_ntp.sh        (in the build container too: docker/run.sh sh tests/test_fathom_ntp.sh)
 set -u
@@ -15,7 +15,7 @@ H=$T/fathom-ntp
 sed -e "s#^RUN=.*#RUN=$T/run#" -e "s#^CARRIER=.*#CARRIER=$T/carrier#" \
     $SRC/usr/share/udhcpc/default.script.d/fathom-ntp > $H
 chmod +x $H
-# ntpd: answers once st/answer_after tries have gone unanswered (none: never)
+# ntpd: answers once st/answer_after askings have gone unanswered (none: never)
 cat > $T/bin/ntpd <<X
 #!/bin/sh
 echo "\$*" >> $T/st/calls
@@ -23,7 +23,7 @@ n=\$(wc -l < $T/st/calls)
 [ -f $T/st/answer_after ] && [ \$n -gt \$(cat $T/st/answer_after) ] && exit 0
 exit 1
 X
-printf '#!/bin/sh\nshift\nexec "$@"\n' > $T/bin/timeout
+printf '#!/bin/sh\necho "$1" >> %s/st/given\nshift\nexec "$@"\n' $T > $T/bin/timeout
 printf '#!/bin/sh\necho "$*" >> %s/st/log\n' $T > $T/bin/logger
 # sleep: the wait asked for noted; st/hold makes it a real (long) one, to be woken
 cat > $T/bin/sleep <<X
@@ -54,12 +54,22 @@ interface=wlan0 ntpsrv= $H renew
 until_ '[ -f $T/run/fathom-clock ]'
 check "no server named: the pool" '[ "$(lines $T/st/calls)" = "-n -q -p 0.pool.ntp.org -p 1.pool.ntp.org" ]'
 
-# 3. Five tries unanswered, then an answer: 1, 5, 15, 30, 30 minutes between
-fresh; echo 1 > $T/carrier; echo 5 > $T/st/answer_after
+# 2b. The first asking unanswered (Bluetooth calling headphones as Wi-Fi joins), the
+# second answered: the clock set in the same try, 10 s on, with no wait and nothing counted
+fresh; echo 1 > $T/carrier; echo 1 > $T/st/answer_after
+interface=wlan0 ntpsrv=10.0.0.1 $H bound
+until_ '[ -f $T/run/fathom-clock ] && [ ! -d $LOCK ]'
+check "asked again in the same try, 10 s each" '[ $(wc -l < $T/st/calls) -eq 2 ] && [ "$(lines $T/st/given)" = "10 10" ]'
+check "... with no wait, and no try counted" '[ ! -f $T/st/sleeps ] && [ ! -f $T/run/fathom-ntp-fails ] && ! grep -q "no answer" $T/st/log'
+check "... and the log says so" 'grep -q "clock set: .* (asked 2 times)" $T/st/log'
+
+# 3. Five tries unanswered (three askings each), then an answer: 1, 5, 15, 30, 30 minutes between
+fresh; echo 1 > $T/carrier; echo 15 > $T/st/answer_after
 interface=wlan0 ntpsrv=10.0.0.1 $H bound
 until_ '[ -f $T/run/fathom-clock ] && [ ! -d $LOCK ]'
 check "waits of 1, 5, 15, 30, 30 minutes" '[ "$(lines $T/st/sleeps)" = "60 300 900 1800 1800" ]'
-check "six tries, the last answered" '[ $(wc -l < $T/st/calls) -eq 6 ] && [ -s $T/run/fathom-clock ]'
+check "six tries, the last answered at its first asking" '[ $(wc -l < $T/st/calls) -eq 16 ] && [ -s $T/run/fathom-clock ]'
+check "... which the log doesn't count" 'grep "clock set" $T/st/log | grep -qv "asked"'
 check "unanswered tries counted for the player" 'grep -q "(5): again in 1800 s" $T/st/log'
 check "the count gone once set" '[ ! -f $T/run/fathom-ntp-fails ]'
 
@@ -68,7 +78,8 @@ fresh; echo 1 > $T/carrier; touch $T/st/hold
 interface=wlan0 ntpsrv=10.0.0.1 $H bound
 until_ '[ -f $T/st/sleeps ]'
 pid=$(cat $LOCK/pid)
-check "waiting after one try, the count at 1" '[ $(wc -l < $T/st/calls) -eq 1 ] && [ "$(cat $T/run/fathom-ntp-fails)" = 1 ]'
+check "a try: asked for 10, 10 and 30 s" '[ "$(lines $T/st/given)" = "10 10 30" ]'
+check "waiting after one try of three askings, the count at 1" '[ $(wc -l < $T/st/calls) -eq 3 ] && [ "$(cat $T/run/fathom-ntp-fails)" = 1 ]'
 interface=wlan0 ntpsrv=10.0.0.2 $H renew
 until_ '[ $(wc -l < $T/st/sleeps) -eq 2 ]'
 check "a new address: tried again at once, with its server" '[ "$(tail -n 1 $T/st/calls)" = "-n -q -p 10.0.0.2" ]'
@@ -76,7 +87,7 @@ check "the same loop, waiting longer" '[ "$(cat $LOCK/pid)" = "$pid" ] && [ "$(l
 check "the count at 2" '[ "$(cat $T/run/fathom-ntp-fails)" = 2 ]'
 interface=wlan0 $H bound; until_ '[ $(wc -l < $T/st/sleeps) -eq 3 ]'
 interface=wlan0 $H renew; until_ '[ $(wc -l < $T/st/sleeps) -eq 4 ]'
-check "no second loop" '[ $(wc -l < $T/st/calls) -eq 4 ] && [ "$(cat $LOCK/pid)" = "$pid" ]'
+check "no second loop" '[ $(wc -l < $T/st/calls) -eq 12 ] && [ "$(cat $LOCK/pid)" = "$pid" ]'
 check "... and the waits go on growing" '[ "$(lines $T/st/sleeps)" = "60 300 900 1800" ]'
 spid=$(cat $T/st/sleep.pid)
 # 5. The address lost: the loop ends, its wait with it, the count cleared
@@ -97,7 +108,7 @@ pid=$(cat $LOCK/pid)
 echo 0 > $T/carrier
 kill $(cat $T/st/sleep.pid)
 until_ '[ ! -d $LOCK ] && ! kill -0 $pid 2>/dev/null'
-check "Wi-Fi gone: the loop ends" '[ ! -d $LOCK ] && [ $(wc -l < $T/st/calls) -eq 1 ]'
+check "Wi-Fi gone: the loop ends" '[ ! -d $LOCK ] && [ $(wc -l < $T/st/calls) -eq 3 ]'
 
 # 7. Not joined at all: no try. Such a loop leaves nothing to wait for, so it is given a
 # pipe to hold open (descriptor 9, which the hook hands on to it): cat ends when it has

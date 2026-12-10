@@ -2,6 +2,7 @@
 /* Additional terms under GPLv3 section 7: see LICENSE. */
 /* Podcasts over the network: one worker, one job at a time (podsync.h). */
 #include "net/podsync.h"
+#include "core/thread.h"
 #include "core/fsafe.h"
 #include "core/clock.h"
 
@@ -80,11 +81,11 @@ void podsync_set_retry_waits(int first_ms, int second_ms) { g_wait[0] = first_ms
 
 static int wait_abortable(int ms)
 {
-    for (int t = 0; t < ms && !P.abort && !P.stop; t += 100) {
+    for (int t = 0; t < ms && !flag_get(&P.abort) && !flag_get(&P.stop); t += 100) {
         struct timespec ts = {0, 100 * 1000 * 1000L};
         nanosleep(&ts, NULL);
     }
-    return P.abort || P.stop;
+    return flag_get(&P.abort) || flag_get(&P.stop);
 }
 
 static long g_fetch(const char *url, char *buf, size_t cap, const volatile int *abort)
@@ -247,7 +248,7 @@ static void cover_progress(uint64_t done, uint64_t total, void *ctx)
 {
     int *over = ctx;
     if (done > (uint64_t)COVER_MAX_FILE || total > (uint64_t)COVER_MAX_FILE) *over = 1;
-    if (*over || P.abort || P.stop) P.img_abort = 1;
+    if (*over || flag_get(&P.abort) || flag_get(&P.stop)) flag_set(&P.img_abort, 1);
 }
 
 /* Up to 3 tries as g_download, but not again for one that's too big */
@@ -257,7 +258,7 @@ static int64_t cover_download(const char *url, const char *img, int *over)
     int64_t n = -1;
     *over = 0;
     pthread_mutex_lock(&P.mu);
-    P.img_abort = P.stop || P.abort;                 /* (podsync_stop sets it too: a stalled download ends at once) */
+    flag_set(&P.img_abort, flag_get(&P.stop) || flag_get(&P.abort));                 /* (podsync_stop sets it too: a stalled download ends at once) */
     pthread_mutex_unlock(&P.mu);
     for (int i = 0; i < 3; i++) {
         n = g_image_once(url, img, cover_progress, over, &P.img_abort);
@@ -362,10 +363,10 @@ static void refresh_all(job_t *round)
     if (!shows) return;
     int n = pod_shows_list(P.dir, shows, POD_MAX_SHOWS), run = 0, start = n > 0 ? from % n : 0;   /* (their addresses) */
     from = 0;
-    for (int k = 0; k < n && !P.abort && !P.stop; k++) {
+    for (int k = 0; k < n && !flag_get(&P.abort) && !flag_get(&P.stop); k++) {
         int i = (start + k) % n;
         if (round) asked_first(round);
-        if (P.stop) break;
+        if (flag_get(&P.stop)) break;
         run = refresh_one(shows[i].url) == -2 ? run + 1 : 0;
         if (run >= OFFLINE_RUN && k + 1 < n) {
             fprintf(stderr, "podcasts: no server reached for %d shows running: the other %d left for the next time\n",
@@ -441,19 +442,21 @@ static void download(job_t *j)
         pod_chapter_t one;
         if (n > 0 && pod_parse_chapters(buf, (size_t)n, &one, 1) > 0) {
             pod_chapters_path(P.dir, j->id, j->ep.key, cp, sizeof cp);
-            FILE *f = fopen(cp, "we");
-            if (f) { fwrite(buf, 1, (size_t)n, f); fclose(f); }
+            /* (whole or not at all: cut short by a full card or the power,
+             * it no longer parses and the episode had only its own chapters) */
+            if (file_write_whole(cp, buf, (size_t)n, NULL, 0))
+                fprintf(stderr, "podcasts: chapters not kept\n");
         }
         free(buf);
     }
     if (got <= 0) {
-        if (!P.abort) failed(j->ep.title);
+        if (!flag_get(&P.abort)) failed(j->ep.title);
         char part[820];
         snprintf(part, sizeof part, "%s.part", path);
         remove(part);
         if (got == 0) remove(path);              /* (a server's empty answer: not an episode on the card) */
     }
-    if (got > 0 || !P.abort) bad_note(j->id, j->ep.key, got <= 0);
+    if (got > 0 || !flag_get(&P.abort)) bad_note(j->id, j->ep.key, got <= 0);
     touched();
 }
 
@@ -507,7 +510,7 @@ static void import(job_t *j)
             if (pod_shows_add(P.dir, &s[i]) == 1) {
                 added++;
                 touched();
-                if (run < OFFLINE_RUN && !P.stop) run = refresh_one(s[i].url) == -2 ? run + 1 : 0;   /* (stopping: added, not read) */
+                if (run < OFFLINE_RUN && !flag_get(&P.stop)) run = refresh_one(s[i].url) == -2 ? run + 1 : 0;   /* (stopping: added, not read) */
             }
     }
     free(t);
@@ -529,7 +532,7 @@ static void auto_job(job_t *j)
     pod_state_t *st = calloc(400, sizeof *st);
     if (!shows || !eps || !st) goto out;
     int ns = pod_shows_load(P.dir, shows, POD_MAX_SHOWS);
-    for (int i = 0; i < ns && !P.stop; i++) {
+    for (int i = 0; i < ns && !flag_get(&P.stop); i++) {
         int ne = pod_episodes_load(P.dir, shows[i].id, eps, POD_MAX_EPISODES);
         int nst = pod_state_load(P.dir, shows[i].id, st, 400), want = 0;
         for (int e = 0; e < ne; e++) {
@@ -598,8 +601,8 @@ static void run(job_t *j, unsigned search_gen)
 }
 
 /* What a download or a cover cut short left (the player killed, the card
- * pulled, the power gone): KEY.mp3.part, cover.565.img(.part), cover.565.tmp,
- * thumb.565.tmp, cover.url.tmp. Only this worker writes those, so at its start
+ * pulled, the power gone): KEY.mp3.part, KEY.json.tmp, cover.565.img(.part),
+ * cover.565.tmp, thumb.565.tmp, cover.url.tmp. Only this worker writes those, so at its start
  * none is under way. And a show with a cover from before there were
  * thumbnails gets its thumbnail now (no network needed for that). */
 static void sweep(void)
@@ -616,7 +619,8 @@ static void sweep(void)
         while (s && (g = readdir(s))) {
             size_t n = strlen(g->d_name);
             /* (only the worker's own: the UI may be writing a state.txt.tmp now) */
-            int left = n > 5 && !strcmp(g->d_name + n - 5, ".part");
+            int left = (n > 5 && !strcmp(g->d_name + n - 5, ".part")) ||
+                       (n > 9 && !strcmp(g->d_name + n - 9, ".json.tmp"));   /* (a chapters file's) */
             for (size_t k = 0; k < sizeof LEFT / sizeof LEFT[0]; k++) left |= !strcmp(g->d_name, LEFT[k]);
             if (left) {
                 snprintf(f, sizeof f, "%s/%s", sd, g->d_name);
@@ -637,7 +641,7 @@ static void sweep(void)
 static void run_job(job_t *j)
 {
     P.cur = j;
-    P.abort = 0;
+    flag_set(&P.abort, 0);
     P.pct = j->kind == J_DOWNLOAD ? 1 : 0;
     unsigned gen = P.search_gen;
     pthread_mutex_unlock(&P.mu);
@@ -666,7 +670,7 @@ static void asked_first(job_t *round)
 {
     pthread_mutex_lock(&P.mu);
     P.round = round;
-    while (!P.stop) {
+    while (!flag_get(&P.stop)) {
         job_t **pp = &P.head;
         while (*pp && !asked(*pp)) pp = &(*pp)->next;
         job_t *j = *pp;
@@ -679,7 +683,7 @@ static void asked_first(job_t *round)
     }
     P.round = NULL;
     P.cur = round;                                   /* the round is the job under way again */
-    P.abort = P.stop;                                /* (what ended the job asked for doesn't end the round) */
+    flag_set(&P.abort, flag_get(&P.stop));                                /* (what ended the job asked for doesn't end the round) */
     pthread_mutex_unlock(&P.mu);
 }
 
@@ -688,7 +692,7 @@ static void *worker(void *arg)
     (void)arg;
     sweep();
     pthread_mutex_lock(&P.mu);
-    while (!P.stop) {
+    while (!flag_get(&P.stop)) {
         if (!P.head) { pthread_cond_wait(&P.cv, &P.mu); continue; }
         job_t *j = P.head;
         P.head = j->next;
@@ -779,7 +783,7 @@ int podsync_start(const char *dir)
         P.left = 0;
     }
     snprintf(P.dir, sizeof P.dir, "%s", dir);
-    P.stop = 0;
+    flag_set(&P.stop, 0);
     P.done = 0;
     if (pthread_create(&P.th, NULL, worker, NULL)) return -1;
     P.started = 1;
@@ -790,9 +794,9 @@ void podsync_stop_ask(void)
 {
     if (!P.started) return;
     pthread_mutex_lock(&P.mu);
-    P.stop = 1;
-    P.abort = 1;
-    P.img_abort = 1;
+    flag_set(&P.stop, 1);
+    flag_set(&P.abort, 1);
+    flag_set(&P.img_abort, 1);
     pthread_cond_signal(&P.cv);
     pthread_mutex_unlock(&P.mu);
 }
@@ -921,7 +925,7 @@ int podsync_unsubscribe(const char *url)
     }
     P.tail = NULL;
     for (job_t *q = P.head; q; q = q->next) P.tail = q;
-    if (P.cur && P.cur->kind == J_DOWNLOAD && !strcmp(P.cur->id, id)) P.abort = 1;
+    if (P.cur && P.cur->kind == J_DOWNLOAD && !strcmp(P.cur->id, id)) flag_set(&P.abort, 1);
     int r = enqueue_first_locked(j);
     pthread_mutex_unlock(&P.mu);
     if (r) free(j);
@@ -945,7 +949,7 @@ int podsync_search(const char *term)
         }
     }
     if (!P.tail) for (job_t *q = P.head; q; q = q->next) P.tail = q;
-    if (P.cur && P.cur->kind == J_SEARCH) P.abort = 1;
+    if (P.cur && P.cur->kind == J_SEARCH) flag_set(&P.abort, 1);
     P.search_gen++;
     P.search_state = 0;
     free(P.found);
@@ -1005,7 +1009,7 @@ void podsync_cancel_download(const char *id, const char *key)
     }
     P.tail = NULL;
     for (job_t *q = P.head; q; q = q->next) P.tail = q;
-    if (P.cur && P.cur->kind == J_DOWNLOAD && !strcmp(P.cur->id, id) && !strcmp(P.cur->ep.key, key)) P.abort = 1;
+    if (P.cur && P.cur->kind == J_DOWNLOAD && !strcmp(P.cur->id, id) && !strcmp(P.cur->ep.key, key)) flag_set(&P.abort, 1);
     pthread_mutex_unlock(&P.mu);
 }
 

@@ -513,11 +513,9 @@ void run_context(ctx_action_t a)
     case CTX_PL_REMOVE: {
         pop_level(1);
         level_t *l = &S.stack[S.depth - 1];
-        if (l->kind == L_PLAYLIST_TRACKS && library_playlist_remove(S.lib, l->parent, S.ctx_plpos) == 0) {
-            library_list_free(&l->items);
-            level_load(l);
-            if (l->sel >= l->items.n) l->sel = l->items.n ? l->items.n - 1 : 0;
-        }
+        int r = l->kind == L_PLAYLIST_TRACKS ? library_playlist_remove_track(S.lib, l->parent, S.ctx_plpos, S.ctx_track) : -1;
+        if (r == 1) ui_toast("The playlist changed: nothing removed", 2000);   /* (a scan read it again under the menu) */
+        if (r >= 0) playlists_changed();          /* (this list, and the count in Playlists under it) */
         break;
     }
     case CTX_PL_MOVE:
@@ -658,11 +656,7 @@ void run_context(ctx_action_t a)
         int64_t victim = S.ctx_playlist;
         pop_level(1);
         if (library_playlist_delete(S.lib, victim) == 0) {
-            level_t *l = &S.stack[S.depth - 1];
-            if (l->kind == L_PLAYLISTS) {
-                playlists_load(l);
-                if (l->sel >= l->items.n) l->sel = l->items.n ? l->items.n - 1 : 0;
-            }
+            playlists_changed();
             ui_toast("Playlist deleted", 1500);
         }
         break;

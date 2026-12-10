@@ -8,6 +8,10 @@ each shows as a band several pixels wide (a dark navy to purple-navy screen, a
 coral to amber selection). With LV_COLOR_DEPTH 16, an opaque one is now drawn
 from lines dithered first: a 4 x 4 ordered pattern of thresholds, under one
 step, added before the bits are dropped (as Fathom's blurred-cover backdrop).
+The colours dithered are worked out from the gradient's stops in sixteenths of
+LVGL's 8 bits, one for each of the pattern's 16 thresholds: LVGL's own map of
+the gradient is in whole 8 bits, which leaves the pattern a quarter (green) to
+a half (red, blue) of its steps, and a slow dark fade still in faint bands.
 A colour whose dropped bits are 0 stays exactly that. The pattern is placed by
 the rectangle, so a moving fill keeps its dots. Corners, edges and opacity are
 LVGL's as before (the lines are blended through the same masks). A vertical
@@ -16,10 +20,10 @@ horizontal one's 4 lines (one for each row of the pattern) once per fill:
 a few hundred bytes to 2.5 KB while it is drawn, nothing held.
 
 diff --git a/src/draw/sw/lv_draw_sw_fill.c b/src/draw/sw/lv_draw_sw_fill.c
-index 0aeb5599..567e5c5d 100644
+index 0aeb559..5723c9c 100644
 --- a/src/draw/sw/lv_draw_sw_fill.c
 +++ b/src/draw/sw/lv_draw_sw_fill.c
-@@ -37,6 +37,60 @@
+@@ -37,6 +37,97 @@
   *  STATIC VARIABLES
   **********************/
  
@@ -33,41 +37,78 @@ index 0aeb5599..567e5c5d 100644
 + * goes with the rectangle (not the screen), so a fill that moves keeps its dots. */
 +static const uint8_t fathom_bayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
 +
-+static inline uint16_t fathom_dither_565(lv_color_t c, uint32_t d)
++/* A colour of the gradient g, i of size along it (its stops placed as LVGL's
++ * lv_gradient_color_calculate places them), in sixteenths of LVGL's 8 bits: worked out
++ * from the stops, not read from LVGL's map, whose 8 bits leave the pattern only a
++ * quarter to a half of its steps (bands a few pixels wide on a slow dark fade) */
++static void fathom_grad_c16(const lv_grad_dsc_t * g, int32_t size, int32_t i, uint32_t c[3])
 +{
-+    /* floor(v / 8 + (d + 0.5) / 16) for 5 bits, floor(v / 4 + (d + 0.5) / 16) for 6 */
-+    uint32_t r = ((uint32_t)c.red * 4 + d * 2 + 1) >> 5;
-+    uint32_t g = ((uint32_t)c.green * 8 + d * 2 + 1) >> 5;
-+    uint32_t b = ((uint32_t)c.blue * 4 + d * 2 + 1) >> 5;
++    const lv_gradient_stop_t * one = &g->stops[0], * two = &g->stops[g->stops_count - 1];
++    int32_t min = (one->frac * size) >> 8, max = (two->frac * size) >> 8;
++    uint32_t s;
++    if(i <= min) two = one;
++    else if(i < max) {
++        for(s = 1; s < g->stops_count; s++) {
++            max = (g->stops[s].frac * size) >> 8;
++            if(i <= max) break;
++        }
++        one = &g->stops[s - 1];
++        two = &g->stops[s];
++        min = (one->frac * size) >> 8;
++    }
++    if(one == two || max <= min) {
++        c[0] = two->color.red * 16u;
++        c[1] = two->color.green * 16u;
++        c[2] = two->color.blue * 16u;
++        return;
++    }
++    uint32_t d = (uint32_t)(max - min), f = (uint32_t)(i - min);
++    c[0] = (one->color.red * 16u * (d - f) + two->color.red * 16u * f + d / 2) / d;
++    c[1] = (one->color.green * 16u * (d - f) + two->color.green * 16u * f + d / 2) / d;
++    c[2] = (one->color.blue * 16u * (d - f) + two->color.blue * 16u * f + d / 2) / d;
++}
++
++static inline uint16_t fathom_dither_565(const uint32_t c[3], uint32_t d)
++{
++    /* floor(v / 8 + (d + 0.5) / 16) for 5 bits, floor(v / 4 + (d + 0.5) / 16) for 6 (v = c / 16) */
++    uint32_t r = (c[0] + d * 8 + 4) >> 7;
++    uint32_t g = (c[1] + d * 4 + 2) >> 6;
++    uint32_t b = (c[2] + d * 8 + 4) >> 7;
 +    return (uint16_t)((r > 31 ? 31 : r) << 11 | (g > 63 ? 63 : g) << 5 | (b > 31 ? 31 : b));
 +}
 +
 +/* One line of w pixels from x across, at row y (both in the rectangle): a vertical
-+ * gradient's colour of that row, or a horizontal one's colours from x on */
-+static void fathom_grad_line(uint16_t * out, const lv_grad_t * grad, lv_grad_dir_t dir, int32_t x, int32_t y,
-+                             int32_t w)
++ * gradient's colour of that row, or a horizontal one's colours from x on (size: the
++ * gradient's length, the rectangle's height or width) */
++static void fathom_grad_line(uint16_t * out, const lv_grad_dsc_t * g, int32_t size, lv_grad_dir_t dir, int32_t x,
++                             int32_t y, int32_t w)
 +{
 +    const uint8_t * d = fathom_bayer[y & 3];
++    uint32_t c[3];
 +    int32_t i;
 +    if(dir == LV_GRAD_DIR_VER) {
 +        /* the line is its first 4 pixels over and over: stored 4 at a time */
 +        uint16_t p[4];
-+        for(i = 0; i < 4; i++) p[i] = fathom_dither_565(grad->color_map[y], d[(x + i) & 3]);
++        fathom_grad_c16(g, size, y, c);
++        for(i = 0; i < 4; i++) p[i] = fathom_dither_565(c, d[(x + i) & 3]);
 +        for(i = 0; i + 4 <= w; i += 4) memcpy(out + i, p, sizeof p);
 +        if(i < w) memcpy(out + i, p, (size_t)(w - i) * sizeof p[0]);
 +    }
 +    else {
-+        for(i = 0; i < w; i++) out[i] = fathom_dither_565(grad->color_map[x + i], d[(x + i) & 3]);
++        for(i = 0; i < w; i++) {
++            fathom_grad_c16(g, size, x + i, c);
++            out[i] = fathom_dither_565(c, d[(x + i) & 3]);
++        }
 +    }
 +}
 +
 +/* The line to blend at row y: a vertical gradient's made now, a horizontal one's
 + * one of the four made before it (one for each row of the pattern) */
-+static inline void fathom_line(lv_draw_sw_blend_dsc_t * b, uint16_t * dith, const lv_grad_t * grad,
-+                               lv_grad_dir_t dir, int32_t x, int32_t y, int32_t w)
++static inline void fathom_line(lv_draw_sw_blend_dsc_t * b, uint16_t * dith, const lv_grad_dsc_t * g,
++                               int32_t size, lv_grad_dir_t dir, int32_t x, int32_t y, int32_t w)
 +{
 +    if(dir == LV_GRAD_DIR_VER) {
-+        fathom_grad_line(dith, grad, dir, x, y, w);
++        fathom_grad_line(dith, g, size, dir, x, y, w);
 +        b->src_buf = dith;
 +    }
 +    else b->src_buf = dith + (y & 3) * w;
@@ -80,7 +121,7 @@ index 0aeb5599..567e5c5d 100644
  /**********************
   *      MACROS
   **********************/
-@@ -148,6 +202,26 @@ void lv_draw_sw_fill(lv_draw_unit_t * draw_unit, lv_draw_fill_dsc_t * dsc, const
+@@ -148,6 +239,26 @@ void lv_draw_sw_fill(lv_draw_unit_t * draw_unit, lv_draw_fill_dsc_t * dsc, const
      }
  #endif
  
@@ -96,7 +137,7 @@ index 0aeb5599..567e5c5d 100644
 +            if(grad_dir == LV_GRAD_DIR_HOR) {
 +                int32_t k;
 +                for(k = 0; k < 4; k++)
-+                    fathom_grad_line(dith + k * clipped_w, grad, grad_dir, clipped_coords.x1 - bg_coords.x1, k, clipped_w);
++                    fathom_grad_line(dith + k * clipped_w, &dsc->grad, grad->size, grad_dir, clipped_coords.x1 - bg_coords.x1, k, clipped_w);
 +            }
 +            blend_dsc.src_area = &blend_area;
 +            blend_dsc.src_color_format = LV_COLOR_FORMAT_RGB565;
@@ -107,38 +148,38 @@ index 0aeb5599..567e5c5d 100644
      /* Draw the top of the rectangle line by line and mirror it to the bottom. */
      for(h = 0; h < rout; h++) {
          int32_t top_y = bg_coords.y1 + h;
-@@ -193,6 +267,9 @@ void lv_draw_sw_fill(lv_draw_unit_t * draw_unit, lv_draw_fill_dsc_t * dsc, const
+@@ -193,6 +304,9 @@ void lv_draw_sw_fill(lv_draw_unit_t * draw_unit, lv_draw_fill_dsc_t * dsc, const
                  default:
                      break;
              }
 +#if FATHOM_DITHER
-+            if(dith) fathom_line(&blend_dsc, dith, grad, grad_dir, clipped_coords.x1 - bg_coords.x1, top_y - bg_coords.y1, clipped_w);
++            if(dith) fathom_line(&blend_dsc, dith, &dsc->grad, grad->size, grad_dir, clipped_coords.x1 - bg_coords.x1, top_y - bg_coords.y1, clipped_w);
 +#endif
              /* pre-blend the mask */
              if(preblend) {
                  int32_t i;
-@@ -233,6 +310,10 @@ void lv_draw_sw_fill(lv_draw_unit_t * draw_unit, lv_draw_fill_dsc_t * dsc, const
+@@ -233,6 +347,10 @@ void lv_draw_sw_fill(lv_draw_unit_t * draw_unit, lv_draw_fill_dsc_t * dsc, const
                  default:
                      break;
              }
 +#if FATHOM_DITHER
-+            if(dith) fathom_line(&blend_dsc, dith, grad, grad_dir, clipped_coords.x1 - bg_coords.x1, bottom_y - bg_coords.y1,
++            if(dith) fathom_line(&blend_dsc, dith, &dsc->grad, grad->size, grad_dir, clipped_coords.x1 - bg_coords.x1, bottom_y - bg_coords.y1,
 +                                     clipped_w);
 +#endif
              /* pre-blend the mask */
              if(preblend) {
                  int32_t i;
-@@ -307,6 +388,9 @@ void lv_draw_sw_fill(lv_draw_unit_t * draw_unit, lv_draw_fill_dsc_t * dsc, const
+@@ -307,6 +425,9 @@ void lv_draw_sw_fill(lv_draw_unit_t * draw_unit, lv_draw_fill_dsc_t * dsc, const
                  default:
                      break;
              }
 +#if FATHOM_DITHER
-+            if(dith) fathom_line(&blend_dsc, dith, grad, grad_dir, clipped_coords.x1 - bg_coords.x1, h - bg_coords.y1, clipped_w);
++            if(dith) fathom_line(&blend_dsc, dith, &dsc->grad, grad->size, grad_dir, clipped_coords.x1 - bg_coords.x1, h - bg_coords.y1, clipped_w);
 +#endif
              lv_draw_sw_blend(draw_unit, &blend_dsc);
          }
      }
-@@ -318,6 +402,9 @@ void lv_draw_sw_fill(lv_draw_unit_t * draw_unit, lv_draw_fill_dsc_t * dsc, const
+@@ -318,6 +439,9 @@ void lv_draw_sw_fill(lv_draw_unit_t * draw_unit, lv_draw_fill_dsc_t * dsc, const
      if(grad) {
          lv_gradient_cleanup(grad);
      }

@@ -127,7 +127,7 @@ int theme_parse(const char *text, theme_t *t, char *err, size_t errcap)
     t->dark = 1;
     t->radius = 10;
     strcpy(t->font, "atkinson");
-    t->popup.role_bg = t->popup.role_color = t->popup.role_border_color = -1;
+    t->popup.role_bg = t->popup.role_color = t->popup.role_border_color = t->popup.role_bar_color = t->popup.role_bar_bg = -1;
     t->popup.border = 2;
     t->popup.radius = -1;
     t->popup.pad = 14;
@@ -290,7 +290,15 @@ int theme_parse(const char *text, theme_t *t, char *err, size_t errcap)
             static const char *const faces[] = {"main", "extra"}, *const places[] = {"bottom", "middle", "top"};
             int n;
             t->popup.any = 1;
-            if (!strcmp(k, "bg") || !strcmp(k, "color") || !strcmp(k, "border_color")) {
+            if (!strcmp(k, "bar_color") || !strcmp(k, "bar_bg")) {
+                int lit = k[4] == 'c';
+                int *has = lit ? &t->popup.has_bar_color : &t->popup.has_bar_bg, *role = lit ? &t->popup.role_bar_color : &t->popup.role_bar_bg;
+                uint32_t *rgb = lit ? &t->popup.bar_color : &t->popup.bar_bg;
+                int r = pick(v, THEME_COLOR_NAMES, 16);
+                if (r >= 0) { *role = r; *has = 1; }
+                else if (!parse_color(v, rgb)) { *role = -1; *has = 1; }
+                else { errf(err, errcap, "line %d: [popup] %s = %s: #RRGGBB or a colour of [color]\n", lineno, k, v); bad++; }
+            } else if (!strcmp(k, "bg") || !strcmp(k, "color") || !strcmp(k, "border_color")) {
                 int *has = k[0] == 'b' && k[1] == 'g' ? &t->popup.has_bg : k[0] == 'c' ? &t->popup.has_color : &t->popup.has_border_color;
                 int *role = k[0] == 'b' && k[1] == 'g' ? &t->popup.role_bg : k[0] == 'c' ? &t->popup.role_color : &t->popup.role_border_color;
                 uint32_t *rgb = k[0] == 'b' && k[1] == 'g' ? &t->popup.bg : k[0] == 'c' ? &t->popup.color : &t->popup.border_color;
@@ -375,6 +383,8 @@ int theme_parse(const char *text, theme_t *t, char *err, size_t errcap)
     if (t->popup.role_bg >= 0) t->popup.bg = theme_color(t, t->popup.role_bg);
     if (t->popup.role_color >= 0) t->popup.color = theme_color(t, t->popup.role_color);
     if (t->popup.role_border_color >= 0) t->popup.border_color = theme_color(t, t->popup.role_border_color);
+    if (t->popup.role_bar_color >= 0) t->popup.bar_color = theme_color(t, t->popup.role_bar_color);
+    if (t->popup.role_bar_bg >= 0) t->popup.bar_bg = theme_color(t, t->popup.role_bar_bg);
     return bad ? -1 : 0;
 }
 
@@ -585,8 +595,10 @@ int theme_format(const theme_t *t, char *out, size_t cap)
         put(&o, "\n[popup]\n");
         const struct { const char *k; int has, role; uint32_t rgb; } c[] = {
             {"bg", t->popup.has_bg, t->popup.role_bg, t->popup.bg}, {"color", t->popup.has_color, t->popup.role_color, t->popup.color},
-            {"border_color", t->popup.has_border_color, t->popup.role_border_color, t->popup.border_color}};
-        for (int i = 0; i < 3; i++) {
+            {"border_color", t->popup.has_border_color, t->popup.role_border_color, t->popup.border_color},
+            {"bar_color", t->popup.has_bar_color, t->popup.role_bar_color, t->popup.bar_color},
+            {"bar_bg", t->popup.has_bar_bg, t->popup.role_bar_bg, t->popup.bar_bg}};
+        for (int i = 0; i < 5; i++) {
             if (!c[i].has) continue;
             if (c[i].role >= 0) put(&o, "%-12s = %s\n", c[i].k, THEME_COLOR_NAMES[c[i].role]);
             else put(&o, "%-12s = #%06X\n", c[i].k, (unsigned)(c[i].rgb & 0xFFFFFF));

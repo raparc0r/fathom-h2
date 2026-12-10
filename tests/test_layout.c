@@ -602,5 +602,37 @@ int main(void)
     /* a strip that follows a value: its frames spread over 0 to max; the first with no max */
     CHECK(layout_follow_frame(8, 0, 100) == 0 && layout_follow_frame(8, 50, 100) == 4 && layout_follow_frame(8, 99, 100) == 7 &&
           layout_follow_frame(8, 100, 100) == 7 && layout_follow_frame(8, 140, 100) == 7 && layout_follow_frame(8, 40, 0) == 0);
+    /* the cover's colours: art is one art_text reads on at 7:1. A colour neither white nor near-black
+     * reads on is moved the shorter way (a red darkened for white, a blue of the sky lightened for
+     * near-black); one that reads is the cover's as it is; art_dim is 30 % of the cover's own */
+    {
+        static const struct { uint32_t cover, art, text; } arts[] = {
+            {0xFF0000, 0xB60000, 0xFFFFFF}, {0x1E90FF, 0x3BA0FF, 0x111111}, {0x00AA44, 0x20B65C, 0x111111},
+            {0xFFD700, 0xFFD700, 0x111111}, {0x5B2A86, 0x5B2A86, 0xFFFFFF},
+        };
+        theme_t th = {0};
+        layout_color_t art = {0}, dim = {0}, text = {0};
+        art.role = LCOL_ART; dim.role = LCOL_ART_DIM; text.role = LCOL_ART_TEXT;
+        for (size_t i = 0; i < sizeof arts / sizeof arts[0]; i++) {
+            layout_set_art(1, arts[i].cover);
+            CHECK(layout_rgb(art, &th) == arts[i].art && layout_rgb(text, &th) == arts[i].text);
+            CHECK(theme_contrast(layout_rgb(text, &th), layout_rgb(art, &th)) >= 7.0);
+            CHECK(layout_rgb(dim, &th) == (((arts[i].cover >> 16 & 255) * 30 / 100) << 16 | ((arts[i].cover >> 8 & 255) * 30 / 100) << 8 |
+                                           ((arts[i].cover & 255) * 30 / 100)));
+        }
+        CHECK(layout_set_art(1, 0x5B2A86) == 0 && layout_set_art(1, 0xFF0000) == 1);   /* (the same: nothing to draw again) */
+        th.signal = 0xFF0000;                         /* no cover: the theme's accent, as it is */
+        layout_set_art(0, 0);
+        CHECK(layout_rgb(art, &th) == 0xFF0000);
+    }
+    /* [list] cover_radius: the rows' pictures' corners, px or pill; unsaid, the theme's */
+    {
+        layout_t LR;
+        char er[200];
+        CHECK(layout_parse(HEAD "[list]\nrows = 4\n", LAYOUT_LIST, &LR, er, sizeof er) == 0 && LR.list.cover_radius == 0);
+        CHECK(layout_parse(HEAD "[list]\nrows = 4\ncover_radius = 0\n", LAYOUT_LIST, &LR, er, sizeof er) == 0 && LR.list.cover_radius == 1);
+        CHECK(layout_parse(HEAD "[list]\nrows = 4\ncover_radius = 12\n", LAYOUT_LIST, &LR, er, sizeof er) == 0 && LR.list.cover_radius == 13);
+        CHECK(layout_parse(HEAD "[list]\nrows = 4\ncover_radius = pill\n", LAYOUT_LIST, &LR, er, sizeof er) == 0 && LR.list.cover_radius == 255);
+    }
     return t_result();
 }

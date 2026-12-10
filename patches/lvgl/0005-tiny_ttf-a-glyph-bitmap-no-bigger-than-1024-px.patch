@@ -1,0 +1,53 @@
+From: Fathom
+Subject: [PATCH] tiny_ttf: a glyph's bitmap no bigger than 1024 px a side
+
+A glyph's bitmap box is its box in the font (up to 65535 units across)
+times the size over the font's units per em, which the font says. At
+16 units per em (the smallest the spec allows) and 60 px, a glyph of the
+widest box is 245,000 px a side: box_w (16 bits) came round to a small
+width, and the bitmap's w * h bytes, counted in 32 bits, to a small
+buffer that stb_truetype then drew the whole glyph into. A box past
+1024 px a side, or empty, now has no bitmap (box_w 0, so LVGL draws
+nothing) and keeps its advance; the bitmap callback refuses it too.
+
+Found by fathom's font fuzzer (tools/fuzz, the "font" target).
+
+--- a/src/libs/tiny_ttf/lv_tiny_ttf.c
++++ b/src/libs/tiny_ttf/lv_tiny_ttf.c
+@@ -445,6 +445,17 @@
+ /*-----------------
+  * Cache Callbacks
+  *----------------*/
++
++/* A glyph's bitmap no bigger than TINY_TTF_BOX_MAX px a side. A font's box (up to
++ * 65535 units across, at a size over its units per em) can be far bigger, and
++ * its w * h bytes, counted in 32 bits, can come round to a small buffer that the
++ * glyph is then drawn past. */
++#define TINY_TTF_BOX_MAX 1024
++static bool tiny_ttf_box_ok(int x1, int y1, int x2, int y2)
++{
++    int64_t w = (int64_t)x2 - x1 + 1, h = (int64_t)y2 - y1 + 1;
++    return w >= 1 && h >= 1 && w <= TINY_TTF_BOX_MAX && h <= TINY_TTF_BOX_MAX;
++}
+ 
+ static bool tiny_ttf_glyph_cache_create_cb(tiny_ttf_glyph_cache_data_t * node, void * user_data)
+ {
+@@ -475,6 +486,10 @@
+     }
+     /* precalculate no kerning value */
+     node->adv_w = advw;
++    if(!tiny_ttf_box_ok(x1, y1, x2, y2)) {  /* drawn as nothing (no bitmap), its advance kept */
++        x1 = y1 = y2 = 0;
++        x2 = -1;
++    }
+     dsc_out->box_w = (x2 - x1 + 1);         /*width of the bitmap in [px]*/
+     dsc_out->box_h = (y2 - y1 + 1);         /*height of the bitmap in [px]*/
+     dsc_out->ofs_x = x1;                    /*X offset of the bitmap in [pf]*/
+@@ -515,6 +530,7 @@
+     const stbtt_fontinfo * info = (const stbtt_fontinfo *)&dsc->info;
+     int x1, y1, x2, y2;
+     stbtt_GetGlyphBitmapBox(info, g1, dsc->scale, dsc->scale, &x1, &y1, &x2, &y2);
++    if(!tiny_ttf_box_ok(x1, y1, x2, y2)) return false;
+     int w, h;
+     w = x2 - x1 + 1;
+     h = y2 - y1 + 1;

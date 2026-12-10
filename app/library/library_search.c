@@ -197,17 +197,60 @@ typedef struct { int64_t id; int tier, len; char ord[56]; } found_t;
 typedef struct {
     const char *words[8];
     int nw, last_whole, n;
+    int max_tier;                  /* (0: any) */
+    const unsigned *stop;          /* (library_search_stop_on) */
+    unsigned gen;
+    int stopped, failed;           /* (failed: a step's error, not the stop) */
     found_t top[LIB_SEARCH_MAX];
 } search_run_t;
+
+static int g_ranges = 1;
+void library_test_search_ranges(int on) { g_ranges = on; }
+
+/* (tests) a search stopped at its nth name (-1: not); and how many searches
+ * the closest songs answered, or were stopped in */
+static int g_stop_after = -1, g_by_ranges, g_stopped_in_ranges;
+void library_test_search_stop_after(int n) { g_stop_after = n; }
+/* (tests) a pass fails at its nth name, as a busy or short-of-memory library's
+ * would, `times` times (n counted again after each) */
+static int g_fail_at = -1, g_fail_left = -1, g_fail_times;
+void library_test_search_fail(int at, int times)
+{
+    g_fail_at = at;
+    g_fail_left = times > 0 ? at : -1;
+    g_fail_times = times;
+}
+void library_test_search_counts(int *by_ranges, int *stopped_in_ranges)
+{
+    *by_ranges = __atomic_load_n(&g_by_ranges, __ATOMIC_RELAXED);
+    *stopped_in_ranges = __atomic_load_n(&g_stopped_in_ranges, __ATOMIC_RELAXED);
+}
+
+void library_search_stop_on(library_t *lib, const unsigned *now, unsigned gen)
+{
+    lib->search_stop = now;
+    lib->search_gen = gen;
+}
 
 /* SQL search_keep(id, key): the search under way (the library's), told of a
  * name. */
 static void sql_search_keep(sqlite3_context *ctx, int argc, sqlite3_value **argv)
 {
     search_run_t *r = *(search_run_t **)sqlite3_user_data(ctx);
+    if (r && ((r->stop && __atomic_load_n(r->stop, __ATOMIC_RELAXED) != r->gen) ||   /* (typed on: the pass ends here) */
+              (g_stop_after >= 0 && g_stop_after-- == 0))) {
+        r->stopped = 1;
+        sqlite3_result_error(ctx, "search stopped", -1);
+        return;
+    }
+    if (g_fail_left >= 0 && g_fail_left-- == 0) {
+        g_fail_left = --g_fail_times > 0 ? g_fail_at : -1;
+        sqlite3_result_error_nomem(ctx);
+        return;
+    }
     const char *key = argc == 2 ? (const char *)sqlite3_value_text(argv[1]) : NULL;
     int tier = r ? tier_of_key(key, r->words, r->nw, r->last_whole) : 0;
-    if (!tier) return;
+    if (!tier || (r->max_tier && tier > r->max_tier)) return;
     const char *e = strchr(key, SKEY_SEP);
     if (!e) e = key + strlen(key);
     if (e - key > 4 && !memcmp(key, "the ", 4)) key += 4;
@@ -232,28 +275,91 @@ static void sql_search_keep(sqlite3_context *ctx, int argc, sqlite3_value **argv
     memcpy(r->top[at].ord, key, (size_t)len);
 }
 
+/* A run of search_keep for what was typed (NULL: no memory). */
+static search_run_t *run_new(library_t *lib, char words[][64], int nw, int last_whole)
+{
+    search_run_t *r = calloc(1, sizeof *r);
+    if (!r) return NULL;
+    for (int i = 0; i < nw; i++) r->words[i] = words[i];
+    r->nw = nw;
+    r->last_whole = last_whole;
+    r->stop = lib->search_stop;
+    r->gen = lib->search_gen;
+    return r;
+}
+
+/* The run's names into hits (from n on); it's freed. -1: it was stopped;
+ * -2: a step failed (busy, short of memory), so its names aren't all there */
+static int run_end(search_run_t *r, int kind, lib_hit_t *hits, int n)
+{
+    int end = r->stopped ? -1 : r->failed ? -2 : 0;
+    if (!end)
+        for (int i = 0; i < r->n && n < 3 * LIB_SEARCH_MAX; i++) hits[n++] = (lib_hit_t){kind, r->top[i].id, r->top[i].tier};
+    free(r);
+    return end ? end : n;
+}
+
+static void run_step(library_t *lib, search_run_t *r, sqlite3_stmt *s)
+{
+    lib->search_run = r;
+    int rc = sqlite3_step(s);
+    lib->search_run = NULL;
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE && !r->stopped) r->failed = 1;
+}
+
 static int search_kind_rows(library_t *lib, int kind, const char *table, const char *where, char words[][64], int nw,
                             int last_whole, lib_hit_t *hits, int n)
 {
     char sql[160];
-    search_run_t *r = calloc(1, sizeof *r);
+    search_run_t *r = run_new(lib, words, nw, last_whole);
     sqlite3_stmt *s = r ? prep(lib->db, search_sql(table, where, sql, sizeof sql)) : NULL;
-    if (!s) { free(r); return n; }
-    for (int i = 0; i < nw; i++) r->words[i] = words[i];
-    r->nw = nw;
-    r->last_whole = last_whole;
-    lib->search_run = r;
-    sqlite3_step(s);
-    lib->search_run = NULL;
+    if (!s) { free(r); return -2; }                  /* (not read: not all there) */
+    run_step(lib, r, s);
     sqlite3_finalize(s);
-    for (int i = 0; i < r->n && n < 3 * LIB_SEARCH_MAX; i++) hits[n++] = (lib_hit_t){kind, r->top[i].id, r->top[i].tier};
-    free(r);
-    return n;
+    return run_end(r, kind, hits, n);
 }
 
-int library_search(library_t *lib, const char *query, lib_search_t *out)
+/* The closest songs alone (tiers 1 and 2): each one's name begins with the
+ * words typed, a space apart, or with "the " and them (tier_of_key; keys are
+ * folded a space apart, none at the start), so their keys are in one range
+ * of tracks_search or two, read here in its order: the order the full pass
+ * reads them in, so the same ones are kept when they're more than it keeps,
+ * in the same order. */
+static int search_song_ranges(library_t *lib, char words[][64], int nw, int last_whole, lib_hit_t *hits, int n)
 {
-    memset(out, 0, sizeof *out);
+    char typed[8 * 64], the[sizeof typed + 4];       /* (8 words of up to 63 bytes, a space apart) */
+    const char *q[2] = {typed, the};
+    size_t l = 0;
+    for (int i = 0; i < nw; i++) l += (size_t)snprintf(typed + l, sizeof typed - l, "%s%s", i ? " " : "", words[i]);
+    snprintf(the, sizeof the, "the %s", typed);
+    /* (two prefixes' ranges are one inside the other or apart: "t" holds "the t"'s) */
+    int nq = strncmp(q[1], q[0], l) ? 2 : 1;
+    int lo = nq == 2 && strcmp(q[1], q[0]) < 0;     /* (read in key order) */
+    search_run_t *r = run_new(lib, words, nw, last_whole);
+    sqlite3_stmt *s = r ? prep(lib->db, SEARCH_RANGE_SQL) : NULL;
+    if (!s) { free(r); return -2; }                  /* (not read: the full pass instead) */
+    r->max_tier = 2;
+    for (int k = 0; k < nq && !r->stopped && !r->failed; k++) {   /* (a failed range: the full pass instead) */
+        const char *p = q[nq == 2 ? (k ^ lo) : 0];
+        size_t pl = strlen(p);
+        char hi[sizeof the];
+        memcpy(hi, p, pl);
+        hi[pl - 1]++;                                /* (a letter or digit: never 0xff) */
+        sqlite3_bind_text(s, 1, p, (int)pl, SQLITE_STATIC);
+        sqlite3_bind_text(s, 2, hi, (int)pl, SQLITE_TRANSIENT);
+        run_step(lib, r, s);
+        sqlite3_reset(s);
+    }
+    sqlite3_finalize(s);
+    /* (a range not read whole, busy or short of memory: its songs could be
+     * missing, so not enough to leave the full pass out) */
+    if (r->failed && !r->stopped) { free(r); return -2; }
+    return run_end(r, LIB_HIT_SONG, hits, n);
+}
+
+/* One search (library_search): how many found; -1 stopped, -2 a pass failed */
+static int search_once(library_t *lib, const char *query, lib_search_t *out)
+{
     char folded[256], words[8][64];
     text_search_fold(query, folded, sizeof folded);
     int nw = 0;
@@ -263,17 +369,30 @@ int library_search(library_t *lib, const char *query, lib_search_t *out)
     size_t ql = strlen(query);
     int last_whole = ql > 0 && query[ql - 1] == ' ';         /* (a space after it: the word is finished) */
     lib_hit_t *all = malloc(3 * LIB_SEARCH_MAX * sizeof *all);
-    if (!all) return 0;
+    if (!all) return -2;
     int n = 0;
     n = search_kind_rows(lib, LIB_HIT_ARTIST, "artists", "(nalbums>0 OR ncredit_albums>0)", words, nw, last_whole, all, n);
-    n = search_kind_rows(lib, LIB_HIT_ALBUM, "albums", "1", words, nw, last_whole, all, n);
-    n = search_kind_rows(lib, LIB_HIT_SONG, "tracks", "1", words, nw, last_whole, all, n);
+    if (n >= 0) n = search_kind_rows(lib, LIB_HIT_ALBUM, "albums", "1", words, nw, last_whole, all, n);
+    /* The songs: the closest first, from their keys' ranges. When they and the
+     * artists and albums as close are enough for the whole list, the others
+     * would never be shown: then not looked for, where a full pass reads every
+     * song's key (most of the 0.4 s a letter took with 50,000 songs on the H2:
+     * "the" 0.40 s to 0.04, "s" 0.40 to 0.11; the same list, test_search). */
+    int done = 0;
+    if (n >= 0 && g_ranges) {
+        int m = search_song_ranges(lib, words, nw, last_whole, all, n), close2 = 0;
+        for (int i = 0; i < m; i++) close2 += all[i].tier <= 2;
+        if (m == -1 || close2 >= LIB_SEARCH_MAX) n = m, done = 1;
+        if (done) __atomic_fetch_add(m == -1 ? &g_stopped_in_ranges : &g_by_ranges, 1, __ATOMIC_RELAXED);
+    }
+    if (n >= 0 && !done) n = search_kind_rows(lib, LIB_HIT_SONG, "tracks", "1", words, nw, last_whole, all, n);
+    if (n < 0) { free(all); return n; }              /* (stopped: a newer search asked; or failed) */
     int close = 0;
     for (int i = 0; i < n; i++) close += all[i].tier <= 4;
     int top = close >= LIB_SEARCH_FEW ? 4 : 6;               /* the looser ones only when few are close */
     out->hits = malloc(LIB_SEARCH_MAX * sizeof *out->hits);
     out->songs = malloc(LIB_SEARCH_MAX * sizeof *out->songs);
-    if (!out->hits || !out->songs) { free(all); library_search_free(out); return 0; }
+    if (!out->hits || !out->songs) { free(all); library_search_free(out); return -2; }
     /* by tier, then artists, albums, songs, each in the order it came (its list's) */
     for (int tier = 1; tier <= top && out->n < LIB_SEARCH_MAX; tier++)
         for (int i = 0; i < n && out->n < LIB_SEARCH_MAX; i++) {
@@ -285,6 +404,25 @@ int library_search(library_t *lib, const char *query, lib_search_t *out)
         }
     free(all);
     return out->n;
+}
+
+int library_search(library_t *lib, const char *query, lib_search_t *out)
+{
+    memset(out, 0, sizeof *out);
+    int n = search_once(lib, query, out);
+    /* (a pass can fail before it reads a row, where the stop is looked at: busy, after the reader's whole
+     * wait. Typed on or told to stop meanwhile, it isn't tried again for an answer nobody takes) */
+    if (n == -2 && lib->search_stop && __atomic_load_n(lib->search_stop, __ATOMIC_RELAXED) != lib->search_gen) n = -1;
+    if (n == -2) {                                   /* (busy or short of memory a moment: once more) */
+        library_search_free(out);
+        n = search_once(lib, query, out);
+    }
+    if (n == -2) {                                   /* (a short list isn't shown as if it were all) */
+        library_search_free(out);
+        out->failed = 1;
+        fprintf(stderr, "library: a search failed twice: %s\n", sqlite3_errmsg(lib->db));
+    }
+    return n > 0 ? n : 0;
 }
 
 void library_search_free(lib_search_t *r)

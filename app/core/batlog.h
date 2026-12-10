@@ -9,7 +9,10 @@
  * 8-byte record is kept whenever the percentage or the state (charging, the
  * screen, playing, the output, Wi-Fi, Bluetooth) changes, held in RAM and
  * written every 10 minutes, when charging starts or stops, and at power-off.
- * About 3 KB a day; 60 days are kept (up to 256 KB: a heavy user keeps less).
+ * The battery's voltage goes in records of its own (BL_VOLT), as it moves,
+ * to see how the percentage keeps to the charge (it holds 100 % a long time
+ * after a full charge). About 3-4 KB a day; 60 days are kept (up to 256 KB:
+ * a heavy user keeps less).
  *
  * Times: records carry the wall clock as this start of the H2 had it (its
  * base: the clock at CLOCK_MONOTONIC 0, plus the monotonic seconds). The H2's
@@ -30,12 +33,16 @@
 #define BL_OUT_SHIFT 5       /* the output, 2 bits: */
 enum { BL_OUT_WIRED, BL_OUT_LINE, BL_OUT_BT, BL_OUT_USB };
 
-enum { BL_SAMPLE, BL_BOOT, BL_OFF, BL_CLOCK };   /* a record's kind */
+/* A record's kind. VOLT: the charge and state as a SAMPLE's, and the voltage
+ * in its last byte (0 in all others); only in the file, loaded as a SAMPLE
+ * with mv. (Players before it skip VOLT records and read the rest as ever.) */
+enum { BL_SAMPLE, BL_BOOT, BL_OFF, BL_CLOCK, BL_VOLT };
 
 typedef struct {
     int64_t t;               /* wall seconds (in the file: 32 bits) */
     uint8_t pct, flags, kind;
     uint8_t known;           /* BOOT, after loading: why the time before it is known (BL_KNOWN_*), 0: not */
+    uint16_t mv;             /* the battery's voltage (a VOLT's; 6 mV steps from 3006 to 4530), 0: not noted */
 } batrec_t;
 enum { BL_KNOWN_RESTART = 1, BL_KNOWN_CLOCK = 2 };   /* the player again, the H2 on; the clock set by Wi-Fi */
 
@@ -52,6 +59,10 @@ typedef struct {
     int64_t mono;            /* the last note's monotonic seconds */
     int64_t flushed;         /* when it was last written (monotonic) */
     int off;                 /* switched off (batlog_off): nothing more is noted in this start */
+    int mv16;                /* the voltage, averaged over about a minute (mV x 16), 0: none yet */
+    int mv_reads;            /* readings averaged so far (counted to 6) */
+    int mv_noted;            /* the last VOLT's (mV), 0: none in this start */
+    int64_t mv_at;           /* and when (monotonic) */
 } batlog_t;
 
 /* At start (the clock as good as it gets: restored or set): trims the file if
@@ -61,6 +72,11 @@ void batlog_open(batlog_t *b, const char *path, int64_t wall_now, int64_t mono_n
  * Recorded if either changed; written every 10 minutes, and at once when
  * charging starts or stops. */
 void batlog_note(batlog_t *b, int64_t mono_now, int pct, int flags);
+/* Every few seconds, after batlog_note: the battery's voltage (mV). Noted
+ * (with batlog_note's charge and state) a minute in, then when its average
+ * has moved 12 mV or more and 2 minutes have gone since the last: some 80 a
+ * full discharge, and never more than 30 an hour. */
+void batlog_volt(batlog_t *b, int64_t mono_now, int mv);
 /* The wall clock was just set (NTP): this start's records move to it. */
 void batlog_clock_set(batlog_t *b, int64_t wall_now, int64_t mono_now);
 /* Switching off: noted and written, and the log closed: nothing is noted

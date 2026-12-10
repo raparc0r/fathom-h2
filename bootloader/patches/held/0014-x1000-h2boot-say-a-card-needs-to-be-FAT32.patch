@@ -1,0 +1,53 @@
+From: Fathom <fathom@localhost>
+Subject: [PATCH] x1000: h2boot: say a card needs to be FAT32
+
+Rockbox reads FAT only: a card formatted exFAT (as cards over 32 GB come)
+or NTFS mounted nothing, and the boot failed to load /uImage with no word
+of why. When a card is in and /uImage can't be opened, its first sectors
+are read (cardfs.c, from bootloader/fathom): an exFAT or NTFS boot sector, at
+sector 0 or at the first partition (MBR or GPT), or an MBR partition of
+type 0x07, and the boot says "SD card needs to be FAT32" for 10 s, then the
+menu as before.
+---
+--- a/bootloader/SOURCES
++++ b/bootloader/SOURCES
+@@ -87,6 +87,7 @@
+ x1000/fwcopy-h2boot.c
+ x1000/bootpick.c
+ x1000/bootlight.c
++x1000/cardfs.c
+ #endif
+ #elif defined(HIBY_R1_NATIVE)
+ ingenic/gui-ingenic.c
+--- a/bootloader/x1000/boot.c
++++ b/bootloader/x1000/boot.c
+@@ -7,7 +7,7 @@
+  *                     \/            \/     \/    \/            \/
+  *
+  * Copyright (C) 2021-2022 Aidan MacDonald
+- * Changed for Fathom by m11n/raparc0r (2026-11-15 to 2026-11-21): see bootloader/patches/
++ * Changed for Fathom by m11n/raparc0r (2026-11-15 to 2026-12-07): see bootloader/patches/
+  * at https://github.com/raparc0r/fathom-h2
+  *
+  * This program is free software; you can redistribute it and/or
+@@ -32,6 +32,7 @@
+ #if defined(EROS_QN)
+ #include "bootpick.h"
+ #include "bootlight.h"
++#include "cardfs.h"
+ #endif
+ #include <ctype.h>
+ #include <sys/types.h>
+@@ -136,6 +137,12 @@
+ void boot_linux(void)
+ {
+ #if defined(EROS_QN)
++    /* Fathom: a card Rockbox can't read because it's exFAT or NTFS (cards
++     * over 32 GB come exFAT) said so, not left to fail at /uImage (cardfs.c) */
++    if(fathom_card_not_fat()) {
++        splashf(10*HZ, "SD card needs to be FAT32");
++        return;
++    }
+     /* Fathom: first, the Bluetooth and Wi-Fi firmware onto the card, from
+      * the stock system in the flash, if it isn't there yet */
+     fathom_copy_firmware(false);

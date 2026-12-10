@@ -1,0 +1,72 @@
+From: Fathom <fathom@localhost>
+Subject: [PATCH] prediction filter: the sum in HI/LO on 32-bit MIPS
+
+aptx_prediction_filtering's loop (24 taps for the low band, 12 for the
+others; the encoder and the decoder run it for every sample of every
+band) adds 64-bit products. GCC moved the sum out of HI/LO and back at
+every step, waiting each time for the multiply to finish, and srd*srd0
+was a multiply too. On 32-bit MIPS the loop is now inline asm with the
+sum in HI/LO all through it, and srd*srd0 (srd is -1 or 1) a negation or
+not. Elsewhere the C loop is unchanged.
+
+On an Ingenic X1000 (XBurst, 1 GHz): encoding 44.1 kHz stereo 11.1 % of
+the CPU to 9.7 % (at -O3). The encoder's and the decoder's output are the
+same to the bit (six kinds of signal: silence, full-scale noise and
+squares, a sawtooth, anti-phase noise, bursts).
+---
+--- a/freeaptx.c
++++ b/freeaptx.c
+@@ -875,11 +875,53 @@
+ 
+     reconstructed_differences = aptx_reconstructed_differences_update(prediction, reconstructed_difference, order);
+     srd0 = (int32_t)DIFFSIGN(reconstructed_difference, 0) * ((int32_t)1 << 23);
++#if defined(__mips__) && !defined(__mips64) && defined(__mips_isa_rev) && __mips_isa_rev >= 1
++    /* The loop below, with the sum in HI/LO all through it: GCC moved it out
++     * and back at every step and waited for each multiply. srd*srd0 (srd -1
++     * or 1) is srd0 negated or not; rshift32(v, 8) is
++     * ((v + 128) >> 8) - ((v & 511) == 128). The same results to the bit. */
++    if (order > 0) {
++        const int32_t *rp = reconstructed_differences;
++        int32_t *wp = prediction->d_weight, *wend = wp + order;
++        uint32_t lo, hi, t0, t1, t2, t3, t4;
++        __asm__ volatile(
++            ".set push\n\t.set noreorder\n\t"
++            "mthi $zero\n\tmtlo $zero\n"
++            "1:\tlw %[t0], -4(%[rp])\n\t"          /* rd[-i-1] */
++            "lw %[t1], 0(%[wp])\n\t"                /* d_weight[i] */
++            "lw %[t4], 0(%[rp])\n\t"                /* rd[-i] */
++            "sra %[t0], %[t0], 31\n\t"
++            "xor %[t2], %[s0], %[t0]\n\t"
++            "subu %[t2], %[t2], %[t0]\n\t"          /* srd*srd0 */
++            "subu %[t2], %[t1], %[t2]\n\t"          /* v */
++            "addiu %[t3], %[t2], 128\n\t"
++            "andi %[t2], %[t2], 0x1ff\n\t"
++            "sra %[t3], %[t3], 8\n\t"
++            "xori %[t2], %[t2], 0x80\n\t"
++            "sltiu %[t2], %[t2], 1\n\t"
++            "subu %[t3], %[t3], %[t2]\n\t"          /* rshift32(v, 8) */
++            "subu %[t1], %[t1], %[t3]\n\t"
++            "sw %[t1], 0(%[wp])\n\t"
++            "madd %[t4], %[t1]\n\t"
++            "addiu %[wp], %[wp], 4\n\t"
++            "bne %[wp], %[we], 1b\n\t"
++            "addiu %[rp], %[rp], -4\n\t"            /* (the branch's delay slot) */
++            "mflo %[lo]\n\tmfhi %[hi]\n\t"
++            ".set pop"
++            : [lo] "=r"(lo), [hi] "=r"(hi), [rp] "+r"(rp), [wp] "+r"(wp),
++              [t0] "=&r"(t0), [t1] "=&r"(t1), [t2] "=&r"(t2), [t3] "=&r"(t3), [t4] "=&r"(t4)
++            : [s0] "r"(srd0), [we] "r"(wend)
++            : "hi", "lo", "memory");
++        predicted_difference = (int64_t)((uint64_t)hi << 32 | lo);
++    }
++    (void)srd, (void)i;
++#else
+     for (i = 0; i < order; i++) {
+         srd = (reconstructed_differences[-i-1] >> 31) | 1;
+         prediction->d_weight[i] -= rshift32(prediction->d_weight[i] - srd*srd0, 8);
+         predicted_difference += (int64_t)reconstructed_differences[-i] * (int64_t)prediction->d_weight[i];
+     }
++#endif
+ 
+     prediction->predicted_difference = clip_intp2((int32_t)(predicted_difference >> 22), 23);
+     prediction->predicted_sample = clip_intp2(predictor + prediction->predicted_difference, 23);

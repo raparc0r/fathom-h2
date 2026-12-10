@@ -20,6 +20,7 @@
 #ifdef FATHOM_HAVE_FFMPEG
 #include "audio/ff_util.h"
 #endif
+#include "audio/mp3_guess.h"
 #include "library/cue.h"
 #include "library/text.h"
 #include "audio/vorbis.h"
@@ -767,6 +768,8 @@ static int read_mp3(const char *path, tags_t *t)
             if (g_exact_mp3) mpg123_scan(mh);   /* walk the frame headers: exact length, no decoding */
             off_t len = mpg123_length(mh);
             if (len > 0 && rate > 0) t->duration_ms = (uint32_t)((int64_t)len * 1000 / rate);
+            /* (not walked, and nothing in the file to say it: mpg123's guess, as the decoder knows it) */
+            if (!g_exact_mp3) t->duration_guess = mp3_length_guessed(mh);
         }
         mpg123_close(mh);
     }

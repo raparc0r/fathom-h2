@@ -1,0 +1,27 @@
+From: Fathom <fathom@localhost>
+Subject: [PATCH] ASoC: es9018k2m: write register 21 at probe
+
+"DAC Filter" starts at Fast roll-off (es->filter 0) and its put does
+nothing when asked for the filter it thinks is set. At probe, register 7's
+filter-shape bits are written (with the mute), but register 21, whose
+oversampling bit Bypass sets, is not: if the chip kept its power through
+a restart after Bypass was chosen, the control would say Fast roll-off
+while the chip bypassed its oversampling filter, and choosing Fast
+roll-off again would change nothing. Write it with the rest.
+---
+--- a/sound/soc/codecs/es9018k2m.c
++++ b/sound/soc/codecs/es9018k2m.c
+@@ -204,6 +204,13 @@
+ 	regmap_write(es->regmap, ES_VOL_R, 80);
+ 	/* Muted until the first stream (es_mute_stream) */
+ 	regmap_update_bits(es->regmap, ES_GENERAL, ES_GENERAL_MUTE, ES_GENERAL_MUTE);
++	/*
++	 * The filter "DAC Filter" starts at (Fast roll-off, es->filter 0):
++	 * register 7's shape bits were written with the mute above; register
++	 * 21 (Bypass's oversampling bit) is written here, in case the chip
++	 * kept power since another filter was chosen.
++	 */
++	regmap_write(es->regmap, ES_GPIO_INPUT, 0x00);
+ 
+ 	return devm_snd_soc_register_component(dev, &es9018k2m_component, &es9018k2m_dai, 1);
+ }

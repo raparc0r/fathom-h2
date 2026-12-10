@@ -93,11 +93,11 @@ typedef struct { char ssid[33]; int dbm, secured, saved, connected; } ui_wifi_ne
 enum { UI_WIFI_TOGGLE, UI_WIFI_SCAN, UI_WIFI_CONNECT, UI_WIFI_FORGET };
 /* The network drive (Settings > Network drive): the music folder over Wi-Fi */
 enum { UI_SHARE_OFF, UI_SHARE_WAITING, UI_SHARE_STARTING, UI_SHARE_ON, UI_SHARE_FAILED };
-typedef struct { int state; char host[32]; char ip[16]; char user[16]; char password[32]; char cert[24]; } ui_share_t;
+typedef struct { int state; char host[32]; char ip[16]; char user[16]; char password[65]; char cert[24]; } ui_share_t;
 enum { UI_SHARE_TOGGLE, UI_SHARE_NEW_PASSWORD };
 /* SSH (Settings > SSH): root's login over the USB link and Wi-Fi, and SFTP */
 enum { UI_SSH_OFF, UI_SSH_STARTING, UI_SSH_ON, UI_SSH_FAILED };
-typedef struct { int state; char usb_ip[16]; char wifi_ip[16]; char password[32]; } ui_ssh_t;
+typedef struct { int state; char usb_ip[16]; char wifi_ip[16]; char password[65]; } ui_ssh_t;
 
 /* How far a scan has got (ui_hooks_t.scan_progress): its step; songs read or
  * albums looked at, done of total; the file it's reading (a song's name) */
@@ -145,7 +145,7 @@ typedef struct {
     char id[12];            /* "ja", "zh-hans": which it is, whatever its name reads */
     char name[32];          /* "Japanese" (English: the UI translates it) */
     int state;
-    int percent;            /* UI_PACK_GETTING */
+    int percent;            /* UI_PACK_GETTING: 0..100; under 0 while nothing of it has come yet ("Connecting...") */
     int64_t bytes;          /* the download's size */
     char message[64];       /* UI_PACK_FAILED: why (English: the UI translates it) */
     int han;                /* it has the characters Chinese and Japanese share */
@@ -427,6 +427,7 @@ void ui_level(const char *label, int value, int max, const char *text);
 void ui_volume(int value, int max, int cdb, const char *text, int shown);
 #define UI_VOLUME_NO_DB (-2147483647 - 1)   /* cdb: the output has no dB scale (Bluetooth), or it isn't known */
 int ui_test_level_shown(void);   /* (the checks: the volume or brightness pop-up shows) */
+int ui_test_uninstall_screen(void);   /* (Uninstall's own screen is up, over everything) */
 int ui_test_np_text(const char *text);   /* (and a text of Now Playing's layout says this) */
 int ui_test_np_part(int i, int *x, int *w);   /* (Now Playing's part i: -1 none, 0 hidden, 1 shown; where, how wide) */
 int ui_test_np_y(int i);                      /* (...and where it is down the screen) */
@@ -502,6 +503,7 @@ int ui_test_pane(const char **key, int *cover, unsigned *middle);
 int ui_test_theme_list_preview(int *x, int *y, int *w, int *h);
 /* The shown list's rows (tests): how many a screen, and their pitch and covers' size in px */
 int ui_test_rows(int *pitch, int *cover);
+int ui_test_cover_slots(void);   /* (the rows' pictures: how many were made room for; 0: none held) */
 int ui_test_footer(void);      /* the footer: -1 not shown, 0 behind the list, 1 in front of it, 2 that under Now Playing */
 /* The header's title as it is now (tests). */
 const char *ui_test_title(void);
@@ -518,6 +520,7 @@ int ui_test_top(void);         /* (the checks: the open list's first row shown) 
 int ui_test_ctx_row(const char *label);
 /* The open list's row that reads `text` (a setting's name, a network's);
  * -1: none does (tests). */
+const char *ui_test_empty(void);   /* (the open list's message when it has no rows; NULL: none shows) */
 int ui_test_row(const char *text);
 /* What the open list's row i shows on its right (its meta: "On", "Connected"); "" none (tests). */
 const char *ui_test_row_meta(int i);
@@ -558,10 +561,16 @@ const char *ui_test_cf_title(int *fits, int *small);
  * thread), and stopped before the library is closed */
 void ui_covers_reader_start(void);
 void ui_covers_reader_stop(void);
+/* Search on a thread of its own (the H2), with a read-only connection to the
+ * library's file while Search is open; stopped before the library is closed */
+void ui_search_worker_start(void);
+void ui_search_worker_stop(void);
+int ui_test_search_asked(void);   /* (the checks: a search is asked of the worker and not answered yet) */
 int ui_test_covers_pending(void);  /* covers asked of the reader and not in their rows yet */
 int ui_test_covers_read(void);     /* covers the reader brought to their rows */
 int ui_test_previews(void);        /* rows that showed a cover's preview while the wheel spun */
 int ui_test_rows_moved(void);      /* how many times rows moved with what they show (rows_move) */
+unsigned ui_test_words_kept(void);   /* how many fills took a row's words as kept ([selection] bold's) */
 void ui_test_at_rest(void);        /* what every OK and Back does first: any slide put at its end, the layers at rest */
 int ui_test_rows_reused(void);     /* row sets shown again for their layout, not made again */
 int ui_test_rows_made_ahead(void); /* row sets made ahead while nothing was pressed */

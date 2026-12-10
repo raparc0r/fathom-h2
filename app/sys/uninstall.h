@@ -6,11 +6,12 @@
  * and name it update.upt, where HiBy's recovery looks; or put everything back.
  *
  * The file: update.upt if that's HiBy's, else the one other *.upt that is
- * (as downloaded: "H2-Firmware-V2.3.upt"), at the card's top or at the top of
- * the Music folder (all a phone reaches through the network drive), moved to
- * the card's top. An update.upt in the way that isn't (Fathom's own
- * installer) is renamed fathom-install.upt. Its name is given relative to the
- * card ("Music/H2-Firmware-V2.3.upt").
+ * (as downloaded: "H2-Firmware-V2.3.upt"), at the card's top only: not in
+ * Music, which the network drive writes (from a phone too). An update.upt in
+ * the way that isn't (Fathom's own installer) is renamed fathom-install.upt.
+ * Its name is given relative to the card. (An Uninstall begun by an older
+ * Fathom with a file in Music is still put back by cancel: the renames
+ * file says where it came from.)
  *
  * What's changed is kept in fathom/uninstall/ until it's done or cancelled:
  *   undo      what hibyupt's patch overwrote
@@ -27,7 +28,6 @@
 #include "sys/hibyupt.h"
 
 #define UNINSTALL_MIN_BATTERY 50        /* %, unless on USB power */
-#define UNINSTALL_MUSIC "Music"         /* also looked in: the network drive's folder */
 #define UNINSTALL_SPARE_MB 16           /* beyond the file's size: HiBy unpacks it to the card */
 
 /* What uninstall_find() and the rest say beyond hibyupt's errors. */

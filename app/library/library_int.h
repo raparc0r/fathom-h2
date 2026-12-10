@@ -14,6 +14,9 @@
 struct library {
     sqlite3 *db;
     void *search_run;       /* the search under way (search_keep) */
+    void *list_run;         /* the list being read in one step (list_put) */
+    const unsigned *search_stop;   /* a search stops once *search_stop isn't search_gen (library_search_stop_on) */
+    unsigned search_gen;
     int no_album_artists;   /* album rows show the year, not the artist (library_set_album_artists) */
     char art_dir[1024];
     sqlite3_stmt *row_album, *row_artist, *row_credited, *row_track, *track_full, *album_name, *artist_name;
@@ -55,7 +58,7 @@ struct library {
  * artists and playlists (favs, in SCHEMA). 14: the paths songs had before a scan
  * found them moved or renamed (moved, in SCHEMA: library_moves.c). 15: MP3s read again
  * (migrate()). */
-#define LIB_SCHEMA_V 15
+#define LIB_SCHEMA_V 16
 /* The log (WAL) cut back to 4 MB once it has been copied into the database:
  * a big write (a first scan's indexes, a full regrouping, an upgrade) left it
  * at its peak, tens of MB, on the card and in every connection's -shm index,
@@ -64,6 +67,13 @@ struct library {
  * and grow the file again; only what a big write left over goes. Every
  * connection's (the plays' own too): the one that starts the log over cuts it. */
 #define LIB_WAL_LIMIT_PRAGMA "PRAGMA journal_size_limit=4194304;"
+/* A side connection's lookaside (the reader's, the plays'): 10 slots of 1200
+ * bytes (12 KB) where SQLite's default sets aside 40 (48 KB, every slot written
+ * at the open, so in RAM while the connection lives). On the H2, a 42 MB
+ * library's Shuffle all rows, a search and the albums' list took the same time
+ * with either (0.22, 0.15, 0.16 s); with none, the albums' list was 12 % slower.
+ * Before the connection's first statement (afterwards SQLite refuses it). */
+#define LIB_SIDE_LOOKASIDE(db) sqlite3_db_config((db), SQLITE_DBCONFIG_LOOKASIDE, NULL, 1200, 10)
 
 #define LIB_STR_(x) #x
 #define LIB_STR(x) LIB_STR_(x)
@@ -130,7 +140,12 @@ void plays_release(const library_t *lib);      /* (a library being closed: its p
 #define SKEY_ARTIST "skey(name, NULL, NULL)"
 void search_register(library_t *lib);
 void index_search(library_t *lib, int only_missing);
+/* The SQL functions browsing reads lists through, on a connection (library_open, library_open_reader) */
+void browse_register(library_t *lib);
+const char *list_sql_one(lib_view_t view, int64_t parent);   /* (library_browse.c) */
 const char *search_sql(const char *table, const char *where, char *sql, size_t cap);
+/* The songs whose keys begin with ?1 (?2: it with its last byte one higher), from tracks_search in its order */
+#define SEARCH_RANGE_SQL "SELECT count(search_keep(id, search)) FROM tracks WHERE search >= ?1 AND search < ?2"
 
 /* ---- library_trying.c ---- */
 int trying_left(const char *what, char *out, size_t cap);

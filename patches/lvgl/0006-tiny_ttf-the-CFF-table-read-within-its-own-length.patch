@@ -1,0 +1,69 @@
+From: Fathom
+Subject: [PATCH] tiny_ttf: the CFF table read within its own length
+
+stb_truetype gave a font's CFF table (OpenType outlines) a buffer of
+512 MB from its start (its own "@TODO this should use size from table"),
+so every count and offset in it was bounded by that, not by the file: an
+11-byte CFF table whose name INDEX counts 65535 entries made
+stbtt_InitFont read 256 KB past the font, a crash (a bus error on the
+Mac). A theme's font is anyone's. Now the buffer is the table's length
+from the font's table directory (Fathom's font check keeps every table
+inside the file), and every read of the table stays in it.
+---
+diff --git a/src/libs/tiny_ttf/stb_truetype_htcw.h b/src/libs/tiny_ttf/stb_truetype_htcw.h
+--- a/src/libs/tiny_ttf/stb_truetype_htcw.h
++++ b/src/libs/tiny_ttf/stb_truetype_htcw.h
+@@ -1471,6 +1471,31 @@
+ #else
+         if(stbtt_tag(data + loc + 0, tag))
+             return ttULONG(data, loc + 8);
++#endif
++    }
++    return 0;
++}
++// Fathom: a table's length, as stbtt__find_table its place (0: none)
++#ifdef STBTT_STREAM_TYPE
++    static stbtt_uint32 stbtt__find_table_len(STBTT_STREAM_TYPE data, stbtt_uint32 fontstart, const char * tag)
++#else
++    static stbtt_uint32 stbtt__find_table_len(stbtt_uint8 * data, stbtt_uint32 fontstart, const char * tag)
++#endif
++{
++    stbtt_int32 num_tables = ttUSHORT(data, fontstart + 4);
++    stbtt_uint32 tabledir = fontstart + 12;
++    stbtt_int32 i;
++    for(i = 0; i < num_tables; ++i) {
++        stbtt_uint32 loc = tabledir + 16 * i;
++#ifdef STBTT_STREAM_TYPE
++        stbtt_uint8 buf[4];
++        STBTT_STREAM_SEEK(data, loc + 0);
++        STBTT_STREAM_READ(data, buf, 4);
++        if(stbtt_tag(buf, tag))
++            return ttULONG(data, loc + 12);
++#else
++        if(stbtt_tag(data + loc + 0, tag))
++            return ttULONG(data, loc + 12);
+ #endif
+     }
+     return 0;
+@@ -1600,13 +1625,18 @@
+         info->fontdicts = stbtt__new_buf(NULL, 0);
+         info->fdselect = stbtt__new_buf(NULL, 0);
+ 
+-        // @TODO this should use size from table (not 512MB)
++        // Fathom: the table's own length, not 512 MB: every read of it is
++        // bounded by its buffer's size, and a count or offset in a font's CFF
++        // (a theme's, not trusted) ran past the file. (A table past 1 GB:
++        // none; Fathom's check keeps every table inside the file.)
++        stbtt_uint32 cff_len = stbtt__find_table_len(data, fontstart, "CFF ");
++        if(cff_len >= 0x40000000) return 0;
+ 
+ #ifdef STBTT_STREAM_TYPE
+-        info->cff = stbtt__new_buf(info->data, 512 * 1024 * 1024);
++        info->cff = stbtt__new_buf(info->data, cff_len);
+         info->cff.offset = cff;
+ #else
+-        info->cff = stbtt__new_buf(info->data + cff, 512 * 1024 * 1024);
++        info->cff = stbtt__new_buf(info->data + cff, cff_len);
+ #endif
+         b = info->cff;
+ 

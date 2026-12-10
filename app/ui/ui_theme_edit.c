@@ -131,7 +131,7 @@ void the_row(int i, char *main, size_t mn, char *meta, size_t tn)
     case TE_CURSOR: snprintf(main, mn, "Cursor"); snprintf(v, sizeof v, "%s", tr(t->cursor_arrow ? "Arrow" : "None")); break;
     case TE_SHADOW: snprintf(main, mn, "Shadow"); snprintf(v, sizeof v, "%s", tr(t->shadow_hard ? "Hard" : "None")); break;
     case TE_MOTION: snprintf(main, mn, "Motion"); snprintf(v, sizeof v, "%s", tr(t->motion_stepped ? "Stepped" : "Smooth")); break;
-    case TE_SAVE: snprintf(main, mn, "Save"); if (S.the_dirty) snprintf(v, sizeof v, "%s", tr("Not saved")); break;
+    case TE_SAVE: snprintf(main, mn, "Save"); if (the_changed()) snprintf(v, sizeof v, "%s", tr("Not saved")); break;
     default: snprintf(main, mn, "Delete this theme"); return;
     }
     snprintf(meta, tn, ed ? "< %s >" : "%s", v);
@@ -414,7 +414,15 @@ void the_open(int i)
         S.the.builtin = 0;
         S.the_dirty = 1;
     }
+    memcpy(&S.the_saved, &S.the, sizeof S.the);
     push(L_THEME_EDIT, S.the.name, 0);
+}
+
+/* Changed since it was opened or saved: a new theme or a copy until it's saved; one
+ * changed and changed back (Selection: Bar, Pill, Bar) isn't (it asked to be left unsaved) */
+int the_changed(void)
+{
+    return S.the_dirty && (!S.the_file[0] || memcmp(&S.the, &S.the_saved, sizeof S.the));
 }
 
 /* The themes' folders read again (Settings > Interface > Theme opened): a theme copied to the card
@@ -471,6 +479,7 @@ static void the_save(void)
     if (S.hooks.theme_save(&S.the, S.the_file, saved, sizeof saved)) { ui_toast("Couldn't save the theme", 2500); return; }
     snprintf(S.the_file, sizeof S.the_file, "%s", saved);
     S.the_dirty = 0;
+    memcpy(&S.the_saved, &S.the, sizeof S.the);
     the_reload(saved);
     ui_toast("Saved, and in use", 1500);
 }

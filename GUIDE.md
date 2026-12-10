@@ -413,8 +413,9 @@ time. To go back to it for good, its bootloader included, Fathom can do it from 
    [H2 firmware guide](https://hifiwalker.com/blogs/hifi-walker-h2/h2-firmware-update-guide)
    leads to it): the version your H2 came with, or a newer one (an older one can leave
    the screen blank). HiBy's firmware shows its version in System Settings → About.
-2. Put its `.upt` file at the top of the card, or in the `Music` folder (where the network
-   drive puts files, from a phone too). There's no need to rename it.
+2. Put its `.upt` file at the top of the card, from a computer (the card in a card reader,
+   or the H2 as a USB drive). Not in the `Music` folder: Fathom doesn't look there, since
+   the network drive can write to it. There's no need to rename it.
 3. Settings → About → **Uninstall Fathom**. Fathom checks the file (a few seconds) and
    shows its date. Choose **Uninstall Fathom** and press **Play** twice. The H2 needs half
    its battery, or to be plugged in.

@@ -15,6 +15,8 @@
 #
 # Writes for make-release.sh (build/legal-info/):
 #   sources.list   NAME SHA256 BYTES PACKAGE VERSION, one per archive
+#   patches.list   SHA256 PACKAGE-VERSION/PATCH, each patch the archives hold
+#                  (make-release.sh: every patch of the tag's is among them)
 #   manifest.csv   Buildroot's: each package's licence
 #   licenses/      each shipped package's licence files, and LVGL's
 set -eu
@@ -30,6 +32,7 @@ rm -rf "$out"
 mkdir -p "$out/licenses"
 cp "$li/manifest.csv" "$out/"
 : > "$out/sources.list"
+: > "$out/patches.list"
 
 # Built with, not shipped: the compiler (its runtime is under the GCC exception),
 # the kernel's headers (the kernel itself is listed), util-linux (only BusyBox's
@@ -51,6 +54,11 @@ tail -n +2 "$li/manifest.csv" | while IFS= read -r line; do
     skip "$d" && continue
     [ -d "$li/sources/$d" ] || { echo "collect-sources: no source for $d" >&2; exit 1; }
     [ -d "$li/licenses/$d" ] && cp -r "$li/licenses/$d" "$out/licenses/"
+    # (the patches as Buildroot applied them: .applied_patches_list. A package
+    # not built again since its patches changed shows here, and make-release stops)
+    for f in "$li/sources/$d"/*.patch; do
+        [ -f "$f" ] && echo "$(sha256sum "$f" | cut -c1-64) $d/${f##*/}" >> "$out/patches.list"
+    done
     tmp=$store/.part.tar
     tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --format=gnu \
         -C "$li/sources" -cf "$tmp" "$d"
@@ -73,6 +81,23 @@ add "$name" "$store/$name" rockbox "$rb"
 # LVGL, built into the player (fetched by device/CMakeLists.txt; MIT: its notice)
 lv=/cache/dl/fathom-fetch/lvgl-src
 lvver=$(git -c safe.directory='*' -C "$lv" describe --tags --exact-match 2>/dev/null || echo unknown)
+# (the fetch cache is every branch's: it must be the version this tree pins)
+lvwant=$(sed -n 's/^ *GIT_TAG *\(v[0-9.]*\).*/\1/p' /work/device/CMakeLists.txt | head -1)
+[ -n "$lvwant" ] && [ "$lvver" = "$lvwant" ] ||
+    { echo "collect-sources: the fetched LVGL is $lvver, device/CMakeLists.txt pins ${lvwant:-nothing}: build the player again" >&2; exit 1; }
+# ...exactly as patches/lvgl leaves it: the fetch step applies them only when
+# it fetches, so a cache from before a new patch lacks it (0004-0006 are
+# fixes for fonts a theme brings), and one a branch patched keeps that
+t=$(mktemp -d)
+git -c safe.directory='*' -C "$lv" archive HEAD | tar -x -C "$t"
+for p in /work/patches/lvgl/*.patch; do
+    patch -s -d "$t" -p1 < "$p" ||
+        { rm -rf "$t"; echo "collect-sources: $(basename "$p") doesn't apply to LVGL $lvver" >&2; exit 1; }
+done
+odd=$(git -c safe.directory='*' -C "$lv" ls-files | while read -r f; do cmp -s "$t/$f" "$lv/$f" || echo "$f"; done)
+rm -rf "$t"
+[ -z "$odd" ] ||
+    { echo "collect-sources: the fetched LVGL isn't $lvver with patches/lvgl ($(echo $odd)): sh /work/patches/lvgl/apply.sh in $lv (or fetch it again), then build the player again" >&2; exit 1; }
 mkdir -p "$out/licenses/lvgl-${lvver#v}"
 cp "$lv/LICENCE.txt" "$out/licenses/lvgl-${lvver#v}/"
 

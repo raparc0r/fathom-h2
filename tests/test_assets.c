@@ -9,7 +9,9 @@
 #include <unistd.h>
 #include <zlib.h>
 
+#include "core/bytes.h"
 #include "ui/assets.h"
+#include "ui/fontcov.h"
 #include "ui/fonts.h"
 #include "test_util.h"
 
@@ -155,6 +157,7 @@ static void put16(unsigned char *p, unsigned v) { p[0] = (unsigned char)(v >> 8)
 static unsigned char *bare_font(unsigned char *f, size_t sub)
 {
     memset(f, 0, 40 + sub);
+    put32(f, 0x00010000);                             /* a TrueType font, */
     put16(f + 4, 1);                                  /* one table */
     memcpy(f + 12, "cmap", 4);
     put32(f + 20, 28);                                /* at 28, */
@@ -222,13 +225,202 @@ static void test_cmap(void)
     put32(odd + 28 + 8, 0xFFFFFFFFu);
     CHECKF(font_cov_new(odd, 40 + 28) == NULL, "a subtable 4 GB away");
 }
+/* ---- a font's outlines, as stb_truetype reads them through a bare pointer ---- */
+static size_t font_table(const unsigned char *f, const char *tag, size_t *len)
+{
+    int n = f[4] << 8 | f[5];
+    for (int i = 0; i < n; i++) {
+        const unsigned char *e = f + 12 + 16 * i;
+        if (memcmp(e, tag, 4)) continue;
+        *len = (size_t)e[12] << 24 | (size_t)e[13] << 16 | (size_t)e[14] << 8 | e[15];
+        return (size_t)e[8] << 24 | (size_t)e[9] << 16 | (size_t)e[10] << 8 | e[11];
+    }
+    return 0;
+}
+
+static void test_outlines(void)
+{
+    FILE *fp = fopen(FATHOM_ASSETS_DIR "/fonts/VT323-Regular.ttf", "rb");
+    CHECK(fp != NULL);
+    if (!fp) return;
+    static unsigned char f[256 * 1024], g[sizeof f];
+    size_t len = fread(f, 1, sizeof f, fp);
+    fclose(fp);
+    CHECK(len > 1000 && len < sizeof f);
+    font_cov_t *c = font_cov_new(f, len);
+    CHECKF(c != NULL, "a good font refused");
+    font_cov_free(c);
+    /* cut short in a copy: its cmap is whole, the tables after it aren't */
+    CHECKF(font_cov_new(f, len * 2 / 3) == NULL, "a font cut short taken");
+    size_t head_l, loca_l, glyf_l, maxp_l;
+    size_t head = font_table(f, "head", &head_l), loca = font_table(f, "loca", &loca_l),
+           glyf = font_table(f, "glyf", &glyf_l), maxp = font_table(f, "maxp", &maxp_l);
+    CHECK(head && loca && glyf && maxp);
+    if (!head || !loca || !glyf || !maxp) return;
+    int lng = f[head + 51], n = f[maxp + 4] << 8 | f[maxp + 5];
+    /* a glyph of 16 bytes or more, made a composite of itself: stb follows it for ever */
+    int k = -1;
+    size_t a = 0;
+    for (int i = 0; i < n && k < 0; i++) {
+        size_t x = lng ? be32(f + loca + 4 * (size_t)i) : be16(f + loca + 2 * (size_t)i) * 2,
+               y = lng ? be32(f + loca + 4 * (size_t)i + 4) : be16(f + loca + 2 * (size_t)i + 2) * 2;
+        if (y >= x + 16) { k = i; a = x; }
+    }
+    CHECK(k > 0);
+    if (k <= 0) return;
+    unsigned char *q = g + glyf + a;
+    memcpy(g, f, len);
+    put16(q, 0xFFFF);                                  /* contours -1: a composite, */
+    put16(q + 10, 0), put16(q + 12, (unsigned)k);      /* one component: itself */
+    CHECKF(font_cov_new(g, len) == NULL, "a glyph made of itself taken");
+    memcpy(g, f, len);
+    put16(q, 0xFFFF);
+    put16(q + 10, 0), put16(q + 12, (unsigned)n);      /* a glyph the font hasn't */
+    CHECKF(font_cov_new(g, len) == NULL, "a component past the glyphs taken");
+    memcpy(g, f, len);                                 /* the last glyph's end past glyf */
+    if (lng) put32(g + loca + 4 * (size_t)n, (uint32_t)glyf_l + 4);
+    else put16(g + loca + 2 * (size_t)n, (unsigned)(glyf_l / 2 + 2));
+    CHECKF(font_cov_new(g, len) == NULL, "a glyph past glyf taken");
+    memcpy(g, f, len);                                 /* an outline with more points than its bytes */
+    q = g + glyf + a;
+    put16(q, 1), put16(q + 10, 0xFFF0), put16(q + 12, 0);
+    CHECKF(font_cov_new(g, len) == NULL, "an outline past its bytes taken");
+}
+
+/* ---- the rest of what stb_truetype reads: the cmap as it picks and searches
+ * one, the widths of the glyphs it gives, GPOS's kerning ---- */
+static size_t read_font(const char *name, unsigned char *f, size_t cap)
+{
+    char p[PATH_MAX];
+    snprintf(p, sizeof p, FATHOM_ASSETS_DIR "/fonts/%s", name);
+    FILE *fp = fopen(p, "rb");
+    if (!fp) return 0;
+    size_t len = fread(f, 1, cap, fp);
+    fclose(fp);
+    return len < cap ? len : 0;
+}
+
+/* the subtable stb takes: the last encoding record for Unicode */
+static size_t stb_subtable(const unsigned char *f)
+{
+    size_t l, c = font_table(f, "cmap", &l), at = 0;
+    for (unsigned i = 0; i < be16(f + c + 2); i++) {
+        const unsigned char *e = f + c + 4 + 8 * i;
+        if ((be16(e) == 3 && (be16(e + 2) == 1 || be16(e + 2) == 10)) || be16(e) == 0) at = c + be32(e + 4);
+    }
+    return at;
+}
+
+static void test_stb_reads(void)
+{
+    static unsigned char f[256 * 1024], g[sizeof f];
+    size_t len = read_font("AtkinsonHyperlegibleNext-Regular.ttf", f, sizeof f);
+    CHECK(len > 1000);
+    if (!len) return;
+    font_cov_t *c = font_cov_new(f, len);
+    CHECKF(c != NULL, "a good font (with GPOS kerning) refused");
+    font_cov_free(c);
+
+    /* format 4's binary search, sent past the font by its range shift (stb uses the field as given) */
+    size_t im = stb_subtable(f);
+    CHECK(im && be16(f + im) == 4);
+    memcpy(g, f, len);
+    put16(g + im + 12, 0xFFFE);
+    CHECKF(font_cov_new(g, len) == NULL, "a cmap search past the font taken");
+
+    /* a character's glyph number past the widths: stb reads its side bearing from hmtx with no limit */
+    size_t vlen = read_font("VT323-Regular.ttf", g, sizeof g);
+    CHECK(vlen > 1000);
+    im = stb_subtable(g);
+    CHECK(im && be16(g + im) == 4);
+    if (vlen && im) {
+        unsigned seg = be16(g + im + 6) / 2;
+        size_t endc = im + 14;
+        unsigned end0 = be16(g + endc);
+        put16(g + endc + 6 * seg + 2, 0);                          /* segment 0 by delta, */
+        put16(g + endc + 4 * seg + 2, (0xFFFF - end0) & 0xFFFF);   /* its last character glyph 65,535 */
+        CHECKF(font_cov_new(g, vlen) == NULL, "a glyph number past hmtx taken");
+    }
+
+    /* GPOS: a pair set picked by a coverage index past the pair sets' count
+     * (stb reads the offset before it compares), and class records past the
+     * font. The font's first lookup: pairs (format 1) then classes (format 2). */
+    size_t gl, gp = font_table(f, "GPOS", &gl);
+    size_t list = gp + be16(f + gp + 8), lk = list + be16(f + list + 2);
+    CHECK(be16(f + lk) == 2 && be16(f + lk + 4) >= 2);
+    size_t pairs = lk + be16(f + lk + 6), classes = lk + be16(f + lk + 8);
+    CHECK(be16(f + pairs) == 1 && be16(f + classes) == 2);
+    unsigned sets = be16(f + pairs + 8), cov = be16(f + pairs + be16(f + pairs + 2) + 2);
+    CHECK(be16(f + pairs + be16(f + pairs + 2)) == 1 && cov == sets);
+    memcpy(g, f, len);
+    put16(g + pairs + 8, sets - 1);
+    CHECKF(font_cov_new(g, len) == NULL, "a coverage index past the pair sets taken");
+    memcpy(g, f, len);
+    put16(g + classes + 12, 0xFFFF), put16(g + classes + 14, 0xFFFF);
+    CHECKF(font_cov_new(g, len) == NULL, "class records past the font taken");
+
+    /* a version tag stb doesn't know: it reads the tables from offset -1 */
+    memcpy(g, f, len);
+    memcpy(g, "\0\1\0\x9b", 4);
+    CHECKF(font_cov_new(g, len) == NULL, "a font of an unknown version taken");
+    memcpy(g, "ttcf", 4);
+    CHECKF(font_cov_new(g, len) == NULL, "a collection's header taken as a font's");
+    memcpy(g, "true", 4);
+    c = font_cov_new(g, len);
+    CHECKF(c != NULL, "a TrueType font tagged \"true\" refused");
+    font_cov_free(c);
+
+    /* units per em: stb's scale is the size over it (0, infinite), and a glyph's box in px with it */
+    size_t hl, head = font_table(f, "head", &hl);
+    CHECK(head && hl >= 54 && be16(f + head + 18) == 1000);
+    memcpy(g, f, len);
+    put16(g + head + 18, 0);
+    CHECKF(font_cov_new(g, len) == NULL, "a font of 0 units per em taken");
+    put16(g + head + 18, 15);
+    CHECKF(font_cov_new(g, len) == NULL, "a font of 15 units per em taken");
+    put16(g + head + 18, 16);
+    c = font_cov_new(g, len);
+    CHECKF(c != NULL, "a font of 16 units per em refused");
+    font_cov_free(c);
+}
+
 static theme_t g_themes[UI_MAX_THEMES];
+
+/* Fonts made to get past the check (tests/fixtures/fonts, a review of
+ * 2026-12-07): each crashed or blew up stb_truetype once taken */
+static void test_crafted(void)
+{
+    static const struct { const char *name; int taken; } fonts[] = {
+        {"ok.ttf", 1},          /* (the same tables, made right) */
+        {"comp_self.ttf", 0},   /* a component with no x/y offsets: stb reads on from them, and finds the glyph itself */
+        {"bomb.ttf", 0},        /* 3 levels of 40 components: 12.8 M points for 'A' (4.5 GB in stb) */
+        {"kern_eof.ttf", 0},    /* a kern table of 0 bytes at the file's end: stb reads its count past it */
+        {"kern_eof2.ttf", 0},   /* ...of 2 bytes */
+        {"cff_oob.otf", 1},     /* CFF counts past the file: taken, stb reads it inside the table (LVGL 0006) */
+    };
+    for (size_t i = 0; i < sizeof fonts / sizeof *fonts; i++) {
+        char path[PATH_MAX];
+        snprintf(path, sizeof path, "%s/../tests/fixtures/fonts/%s", FATHOM_ASSETS_DIR, fonts[i].name);
+        FILE *fp = fopen(path, "rb");
+        CHECKF(fp != NULL, "%s missing", fonts[i].name);
+        if (!fp) continue;
+        static unsigned char f[16 * 1024];
+        size_t len = fread(f, 1, sizeof f, fp);
+        fclose(fp);
+        font_cov_t *c = font_cov_new(f, len);
+        CHECKF(!c == !fonts[i].taken, "%s %s", fonts[i].name, c ? "taken" : "refused");
+        font_cov_free(c);
+    }
+}
 
 int main(void)
 {
     char tmpl[PATH_MAX];
     t_mkdtemp(tmpl, sizeof tmpl, "fathom-assets");
     snprintf(g_dir, sizeof g_dir, "%s", tmpl);
+    test_outlines();
+    test_stb_reads();
+    test_crafted();
 
     /* ---- a theme's icons: only a picture of an icon's size is ever decoded ---- */
     write_theme("Good", "[icons]\nplay = play.png\n");
@@ -371,6 +563,78 @@ int main(void)
     CHECKF(t_peak_kb() - before < 700, "the same font in eleven themes took %ld KB", t_peak_kb() - before);
     t = find(g_themes, n, "Own1");
     CHECKF(t && ui_theme_fonts(t), "and those loaded stay");
+
+    /* ---- a glyph's bitmap no more than 4 em a side (LVGL 0007): the caches count
+     * glyphs, not bytes, so a font's glyphs of a megabyte each filled the memory
+     * 192 at a time. wide.ttf's 'B' is 10 em wide: drawn as nothing, its advance
+     * kept; its 'A' as ever ---- */
+    {
+        char path[PATH_MAX];
+        snprintf(path, sizeof path, "%s/../tests/fixtures/fonts/wide.ttf", FATHOM_ASSETS_DIR);
+        FILE *fp = fopen(path, "rb");
+        static unsigned char wide[1024];
+        size_t len = fp ? fread(wide, 1, sizeof wide, fp) : 0;
+        if (fp) fclose(fp);
+        lv_font_t *wf = len ? lv_tiny_ttf_create_data(wide, len, 20) : NULL;
+        CHECKF(wf != NULL, "wide.ttf loads");
+        if (wf) {
+            lv_font_glyph_dsc_t ga, gb;
+            int has_a = lv_font_get_glyph_dsc(wf, &ga, 'A', 0), has_b = lv_font_get_glyph_dsc(wf, &gb, 'B', 0);
+            CHECKF(has_a && ga.box_w > 0 && ga.box_w <= 4 && ga.box_h > 0, "its 'A': %d x %d px", ga.box_w, ga.box_h);
+            CHECKF(has_b && gb.box_w == 0 && gb.adv_w == 10, "its 'B', 10 em wide: %d x %d px, advance %d", gb.box_w,
+                   gb.box_h, gb.adv_w);
+            lv_tiny_ttf_destroy(wf);
+        }
+    }
+
+    /* ---- the glyphs kept drawn no more than 3 MB over every font (LVGL 0008): within
+     * 4 em a glyph is 230 KB at 120 px, and a font's 128 were 29 MB. Atkinson at
+     * 300 px, 90 letters of some 40 KB: they'd be more than the 3 MB, and are held
+     * under it (and one glyph over, while it's drawn); a second font's glyphs count
+     * with them; each letter is still drawn; nothing is counted once they're gone ---- */
+    {
+        char path[PATH_MAX];
+        snprintf(path, sizeof path, "%s/fonts/AtkinsonHyperlegibleNext-Medium.ttf", FATHOM_ASSETS_DIR);
+        FILE *fp = fopen(path, "rb");
+        static unsigned char atk[256 * 1024];
+        size_t len = fp ? fread(atk, 1, sizeof atk, fp) : 0;
+        if (fp) fclose(fp);
+        uint32_t peak = 0, was = lv_tiny_ttf_drawn_bytes(NULL);
+        lv_font_t *big = len ? lv_tiny_ttf_create_data_ex(atk, len, 300, LV_FONT_KERNING_NONE, 128) : NULL;
+        lv_font_t *big2 = len ? lv_tiny_ttf_create_data_ex(atk, len, 280, LV_FONT_KERNING_NONE, 128) : NULL;
+        CHECKF(big && big2, "Atkinson at 300 and 280 px loads");
+        if (big && big2) {
+            const uint32_t max = 3u * 1024 * 1024;
+            uint64_t all = 0;
+            uint32_t one = 0, most = 0;
+            int drawn = 0, blank = 0;
+            for (int pass = 0; pass < 2; pass++)
+                for (uint32_t cp = '!'; cp <= 'z'; cp++) {
+                    lv_font_glyph_dsc_t g;
+                    if (!lv_font_get_glyph_dsc(pass ? big2 : big, &g, cp, 0) || !g.box_w) continue;
+                    const lv_draw_buf_t *b = lv_font_get_glyph_bitmap(&g, NULL);
+                    if (!b) { blank++; continue; }
+                    drawn++;
+                    all += b->data_size;
+                    if (b->data_size > one) one = b->data_size;
+                    int ink = 0;                          /* (drawn: not a buffer left empty) */
+                    for (uint32_t i = 0; i < b->data_size && !ink; i += 97) ink = b->data[i] != 0;
+                    if (!ink) blank++;
+                    uint32_t now = lv_tiny_ttf_drawn_bytes(NULL) - was;
+                    if (now > most) most = now;
+                    lv_font_glyph_release_draw_data(&g);
+                }
+            lv_tiny_ttf_drawn_bytes(&peak);
+            CHECKF(drawn >= 170 && !blank, "its letters are drawn: %d, %d of them blank", drawn, blank);
+            CHECKF(all > max + max / 4, "they'd be %llu KB kept", (unsigned long long)(all / 1024));
+            CHECKF(most > max / 2 && most <= max + one && peak - was <= max + one,
+                   "the glyphs kept drawn: %u KB at most (a glyph: %u KB)", most / 1024, one / 1024);
+            lv_tiny_ttf_destroy(big);
+            lv_tiny_ttf_destroy(big2);
+            CHECKF(lv_tiny_ttf_drawn_bytes(NULL) == was, "none counted once the fonts are gone: %u bytes",
+                   lv_tiny_ttf_drawn_bytes(NULL) - was);
+        }
+    }
 
     /* ---- a theme's layouts: one that can't be used leaves its screen to Fathom's own,
      * and the theme list says why; its pictures are never larger than the screen

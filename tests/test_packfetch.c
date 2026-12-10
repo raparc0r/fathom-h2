@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "core/clock.h"
+#include "core/thread.h"
 #include "net/http.h"
 #include "net/packfetch.h"
 #include "net/sha256.h"
@@ -73,7 +74,7 @@ static int64_t fake_download(const char *url, const char *path, http_progress_fn
     snprintf(g_asked, sizeof g_asked, "%s", url);
     g_calls++;
     for (int waited = 0; waited < g_slow_ms; waited += 20) {     /* a slow server */
-        if (!g_deaf && abort && *abort) return -1;
+        if (!g_deaf && flag_get(abort)) return -1;
         usleep(20000);
     }
     if (g_cancel) { g_abort = 1; return -1; }
@@ -98,10 +99,11 @@ static int64_t fake_download(const char *url, const char *path, http_progress_fn
 
 static long ms_now(void) { return (long)clock_ms(); }
 
-static int g_last_pct, g_backwards, g_steps;
+static int g_last_pct, g_backwards, g_steps, g_first_pct;
 static void on_progress(int pct, void *ctx)
 {
     (void)ctx;
+    if (!g_steps) g_first_pct = pct;
     if (pct < g_last_pct) g_backwards = 1;
     g_last_pct = pct;
     g_steps++;
@@ -128,7 +130,8 @@ static int fetch(const pack_info_t *p)
 {
     g_calls = 0;
     g_abort = 0;
-    g_last_pct = -1;
+    g_last_pct = PACK_CONNECTING - 1;
+    g_first_pct = 999;
     g_backwards = g_steps = 0;
     return pack_fetch(g_dir, p, on_progress, NULL, &g_abort);
 }
@@ -177,6 +180,7 @@ int main(void)
     CHECK(pack_installed(g_dir, &P) && file_is_pack());
     CHECK(!strcmp(listing(), "glyphs-xx.bin"));
     CHECK(g_last_pct == 100 && !g_backwards && g_steps > 3 && g_calls == 1);
+    CHECK(g_first_pct == PACK_CONNECTING);           /* before its first bytes: connecting, not "0%" */
     CHECK(!strcmp(g_asked, "https://example.invalid/glyphs-xx.zip"));
 
     /* ---- from another place (a pack tried before it is published): the same file's name there ---- */
@@ -263,7 +267,7 @@ int main(void)
     CHECK(packs_get(0) == -1);                       /* one at a time */
     CHECK(packs_busy());
     packs_status(0, &st);
-    CHECK(st.state == PACK_GETTING);
+    CHECK(st.state == PACK_GETTING && st.percent == PACK_CONNECTING);   /* (the server hasn't sent anything yet) */
     CHECK(packs_delete(0) == -1);                    /* not while it is being fetched */
     CHECK(packs_stop_wait(5000) == 1);
     packs_status(0, &st);

@@ -116,6 +116,7 @@ struct player {
     int      pod;          /* on: the engine plays ep */
     player_episode_t ep;
     uint32_t ep_pos;       /* where it was last seen (playing), or cued */
+    uint32_t ep_from;      /* where its last start was to be (pod_start) */
     int      ep_ended;     /* it played to its end: said once */
     int      ep_failed;    /* a streamed one couldn't be started: why (PLAYER_STREAM_*), until it's tried again */
     unsigned ep_fail_seq;  /* ...+1 each time */
@@ -426,7 +427,11 @@ static void *warm_thread(void *arg)
     uint32_t t0 = clock_ms32();
     int fd = open(w->file, O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
-        posix_fadvise(fd, 0, (off_t)w->bytes, POSIX_FADV_WILLNEED);
+        /* (in pieces: the kernel reads at most max(read-ahead, the card's largest
+         * request) for one WILLNEED -- 256 KB since S02sysctl set max_sectors_kb,
+         * so one call for 512 KB brought in half) */
+        for (off_t at = 0; at < (off_t)w->bytes; at += 128 * 1024)
+            posix_fadvise(fd, at, 128 * 1024, POSIX_FADV_WILLNEED);
         close(fd);
     }
     LAT("player: next file asked for ahead, %ld KB in %u ms: %s", w->bytes / 1024, clock_ms32() - t0, w->file);
@@ -643,8 +648,16 @@ static int64_t shuffle_first(player_t *p, int albums)
     int n = 0;
     uint64_t r = rng_os_seed() | 1;
     for (int i = 0; i < TRIES; i++) {
-        r ^= r << 13; r ^= r >> 7; r ^= r << 17;      /* (xorshift: which dozen, nothing more) */
-        int64_t id = library_track_from(p->lib, 1 + (int64_t)(r % (uint64_t)top));
+        /* An id drawn that is a song's: each song as likely. (The first song from
+         * the id drawn on, taken at once, made a song after a gap of g deleted
+         * ids g + 1 times as likely.) A few draws, then the next song as before. */
+        int64_t id = 0;
+        for (int d = 0; d < 8; d++) {
+            r ^= r << 13; r ^= r >> 7; r ^= r << 17;  /* (xorshift: which dozen, nothing more) */
+            int64_t want = 1 + (int64_t)(r % (uint64_t)top);
+            id = library_track_from(p->lib, want);
+            if (id == want) break;
+        }
         if (id > 0) ids[n++] = id;
     }
     if (n == 0 || library_shuffle_tracks_for(p->lib, ids, n, t) != n) return 0;
@@ -1120,7 +1133,6 @@ static void seek_cued(player_t *p, int delta_ms)
 {
     uint32_t *at, len;
     if (p->pod) {
-        if (is_http(p->ep.path)) return;   /* (a stream starts at its start) */
         at = &p->ep_pos;
         len = p->ep.len_ms;
     } else {
@@ -1143,8 +1155,11 @@ void player_seek_by(player_t *p, int delta_ms)
     engine_status(p->eng, &st);
     if (st.starting) return;            /* (the position and length are still the last track's: no jump worked out from those) */
     if (st.state == ENG_STOPPED) { seek_cued(p, delta_ms); return; }
-    if (!st.len_ms || (p->pod && st.stream)) return;
-    engine_seek_ms(p->eng, seek_target(st.pos_ms, delta_ms, st.len_ms));
+    /* (a streamed episode too, its server asked for the file from there: its
+     * length is the feed's, the stream says none) */
+    uint32_t len = st.len_ms ? st.len_ms : p->pod ? p->ep.len_ms : 0;
+    if (!len) return;
+    engine_seek_ms(p->eng, seek_target(st.pos_ms, delta_ms, len));
 }
 
 void player_set_shuffle_prefs(player_t *p, const player_shuffle_prefs_t *prefs)
@@ -2076,12 +2091,12 @@ static void radio_tick(player_t *p, const eng_status_t *st)
 
 static void pod_start(player_t *p)
 {
-    int stream = is_http(p->ep.path);
     engine_set_speed(p->eng, p->speed ? p->speed : 100);
     p->own_start = 1;
     p->ep_ended = 0;
     p->ep_failed = 0;
-    engine_play_at(p->eng, p->ep.path, POD_ENGINE_ID, 1.0f, stream ? 0 : p->ep_pos, 0);   /* (from there: nothing before it heard) */
+    p->ep_from = p->ep_pos;
+    engine_play_at(p->eng, p->ep.path, POD_ENGINE_ID, 1.0f, p->ep_pos, 0);   /* (from there: nothing before it heard; streamed too) */
     p->seq++;
 }
 
@@ -2130,6 +2145,14 @@ void player_set_speed(player_t *p, int pct)
 
 int player_speed(const player_t *p) { return p->speed ? p->speed : 100; }
 
+uint32_t player_episode_start_missed(player_t *p)
+{
+    if (!p->pod || !is_http(p->ep.path)) return 0;
+    eng_status_t st;
+    engine_status(p->eng, &st);
+    return st.track_id == POD_ENGINE_ID && st.start_missed ? p->ep_from : 0;
+}
+
 int player_episode_ended(player_t *p)
 {
     if (!p->pod || !p->ep_ended) return 0;
@@ -2143,6 +2166,11 @@ int player_stream_why(int net_down, int decoder_why)
     if (decoder_why == DECODER_WHY_NET) return PLAYER_STREAM_UNREACHABLE;
     if (decoder_why == DECODER_WHY_REFUSED) return PLAYER_STREAM_REFUSED;
     return PLAYER_STREAM_FAILED;
+}
+
+int player_stream_waiting(int playing, int starting, int connecting)
+{
+    return starting || (playing && connecting);
 }
 
 static void pod_tick(player_t *p, const eng_status_t *st)
@@ -2167,6 +2195,18 @@ static void pod_tick(player_t *p, const eng_status_t *st)
     p->eng_stop = st->stop_seq;
     if (st->track_id != POD_ENGINE_ID) return;    /* (what played before it) */
     if (st->error) { p->seq++; return; }          /* (it couldn't be played: it stays cued) */
+    /* Not its end: the connection went (Wi-Fi gone past FFmpeg's reconnects),
+     * or a start that couldn't jump ended before its place (a failed jump can
+     * leave FFmpeg at the end). It was marked played and its place lost; it
+     * stays cued where it was, and says why. */
+    int short_of = st->start_missed && p->ep_pos < p->ep_from;
+    if (st->net_lost || short_of) {
+        if (short_of) p->ep_pos = p->ep_from;
+        p->ep_failed = player_stream_why(p->r_down, DECODER_WHY_NET);
+        p->ep_fail_seq++;
+        p->seq++;
+        return;
+    }
     p->ep_pos = 0;                                /* played to its end */
     p->ep_ended = 1;
     p->seq++;
@@ -2425,6 +2465,10 @@ void player_now(player_t *p, player_now_t *now)
         snprintf(t->album, sizeof t->album, "%s", p->ep.show);
         now->podcast = 1;
         now->podcast_stream = is_http(p->ep.path);
+        /* (it showed "Streaming" all through a Wi-Fi gap: it waits and goes on
+         * by itself, and said nothing meanwhile) */
+        now->podcast_waiting = now->podcast_stream && !p->ep_failed &&
+                               player_stream_waiting(st.state == ENG_PLAYING, st.starting, st.connecting);
         now->podcast_failed = p->ep_failed;
         now->podcast_fail_seq = p->ep_fail_seq;
         now->stopped = st.state == ENG_STOPPED && !st.starting;

@@ -39,17 +39,21 @@ static void scroll_report(void)
     g_scroll.watch = NULL;
     g_scroll.on = 0;
     long span = (g_scroll.last - g_scroll.t0) / 1000;
+    unsigned hits, asks;
+    ui_font_pair_stats(&hits, &asks);
     fprintf(stderr, "scroll: %d steps, %d frames in %ld ms (%.1f a second); a frame made in %ld ms on average, "
                     "%ld at most; longest gap while turning %ld ms (before frame %d); a step's own work %ld ms on average, %ld at most; "
                     "longest on the UI's thread: %s %ld ms; a step's rows: %ld ms (their words %ld, pictures %ld); "
-                    "rows filled %d times, moved %d; waited for the screen %ld ms, asleep %ld ms\n",
+                    "rows filled %d times, moved %d; waited for the screen %ld ms, asleep %ld ms; "
+                    "characters asked %u, %u %% of them kept\n",
             g_scroll.keys, g_scroll.frames, span, span > 0 ? g_scroll.frames * 1000.0 / span : 0.0,
             g_scroll.frames ? g_scroll.frame_sum / g_scroll.frames / 1000 : 0, g_scroll.frame_max / 1000,
             g_scroll.gap / 1000, g_scroll.gap_at, g_scroll.keys ? g_scroll.key_sum / g_scroll.keys / 1000 : 0, g_scroll.key_max / 1000,
             g_scroll.took_what ? g_scroll.took_what : "-", g_scroll.took_us / 1000,
             g_scroll.keys ? g_scroll.fill_us / g_scroll.keys / 1000 : 0, g_scroll.keys ? g_scroll.words_us / g_scroll.keys / 1000 : 0,
             g_scroll.keys ? g_scroll.pics_us / g_scroll.keys / 1000 : 0,
-            g_scroll.refills, g_scroll.shifts, g_scroll.screen_us / 1000, g_scroll.sleep_us / 1000);
+            g_scroll.refills, g_scroll.shifts, g_scroll.screen_us / 1000, g_scroll.sleep_us / 1000,
+            asks - g_scroll.asks0, asks > g_scroll.asks0 ? (unsigned)((hits - g_scroll.hits0) * 100ull / (asks - g_scroll.asks0)) : 0);
 }
 
 void ui_waited(int what, long us)
@@ -76,6 +80,7 @@ void scroll_timing_key(long us)
         lv_timer_t *w = lv_timer_create(scroll_watch, 100, NULL);
         if (!d || !w) { if (w) lv_timer_delete(w); return; }
         memset(&g_scroll, 0, sizeof g_scroll);
+        ui_font_pair_stats(&g_scroll.hits0, &g_scroll.asks0);
         g_scroll.on = 1;
         g_scroll.watch = w;
         g_scroll.t0 = t - us;

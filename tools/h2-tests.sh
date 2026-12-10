@@ -7,6 +7,10 @@
 # from musl's ftell() in append mode).
 #
 #     tools/h2-tests.sh [TEST...]      (default: every test that builds for the H2)
+#     tools/h2-tests.sh short          every test but the four long ones: about ten
+#                                      minutes there instead of over an hour (2026-12-09:
+#                                      test_eq 584 s, test_dsd 143 s, test_engine 129 s,
+#                                      test_batlog 120 s; the whole run before a release)
 #
 # Builds with Buildroot's toolchain in the build container (build/h2-tests),
 # sends the tests, the shared libraries they need (the player has them built
@@ -26,6 +30,13 @@ H2SSH=${H2SSH:-ssh root@10.42.0.1}
 DIR=/mnt/sd/fathom/test/unit
 VERBOSE=${H2_TESTS_VERBOSE:-0}   # 1: every test's output, not only a failure's
 TAIL=${H2_TESTS_TAIL:-40}         # how many of a test's last lines are shown
+LONG="test_eq test_dsd test_engine test_batlog"
+skip=
+if [ "${1:-}" = short ]; then
+    [ $# -eq 1 ] || { echo "usage: $0 [TEST...] | short" >&2; exit 2; }
+    skip=$LONG
+    shift
+fi
 want=$(for t in "$@"; do printf ' test_%s' "${t#test_}"; done)
 
 echo "== building for the H2, and copying to it ($DIR)"
@@ -47,6 +58,8 @@ docker/run.sh sh -c '
     # than the H2 has (the decoder it tests keeps to the H2s limits, as the
     # Mac run checks)
     all=$(echo $all | tr " " "\n" | grep -vx test_art)
+    # (short: without the long ones)
+    for s in $2; do all=$(echo $all | tr " " "\n" | grep -vx $s); done
     tests=${1:-$all}
     stage=$(mktemp -d)
     mkdir -p $stage/lib $stage/assets $stage/tests
@@ -70,7 +83,7 @@ docker/run.sh sh -c '
     done
     echo $tests > $stage/run-list.txt
     tar -C $stage -cf - .
-' sh "$want" | $H2SSH "rm -rf $DIR && mkdir -p $DIR/t && tar -xf - -C $DIR && test -s $DIR/run-list.txt"
+' sh "$want" "$skip" | $H2SSH "rm -rf $DIR && mkdir -p $DIR/t && tar -xf - -C $DIR && test -s $DIR/run-list.txt"
 
 echo "== running"
 $H2SSH "cd $DIR && fails=0 && for t in \$(cat run-list.txt); do

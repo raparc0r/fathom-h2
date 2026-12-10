@@ -114,6 +114,9 @@ int eq_parse(const char *text, eq_profile_t *p, char *err, size_t cap)
     }
     if (!filters && !preamp) { snprintf(err, cap, "no Preamp or Filter lines"); return -1; }
     if (fabs(p->preamp_db) > 30) { snprintf(err, cap, "preamp beyond 30 dB"); return -1; }
+    /* (a boost at most +6 dB, as the EQ's editor offers: the gain is held in Q2.30,
+     * which stops at +6.02 dB, so a file's +10 played as +6 while its curve showed +10) */
+    if (p->preamp_db > 6) p->preamp_db = 6;
     return 0;
 }
 
@@ -182,9 +185,14 @@ eq_t *eq_create(const eq_profile_t *p, unsigned rate, int channels)
          * b1 is about -2A^2, past it from about +15 dB (it was clipped there,
          * and a +16 dB shelf at 192 kHz gave +8.3 dB instead of +12.7). Such a
          * band's b0..b2 are kept over a power of two, and its sum shifted back
-         * up (eq_run). (a1, a2 fit: |a1| < 2, |a2| < 1 for a stable filter.) */
+         * up (eq_run). (a1, a2 fit: |a1| < 2, |a2| < 1 for a stable filter.)
+         * Kept under 4, not 8: then the 64-bit sum can't wrap, whatever the
+         * samples (b0..b2 under 2^30 times samples under 2^31: three terms
+         * under 1.5 x 2^62; a1, a2 under 2^60 + 2^59). Under 8, a +12 dB
+         * shelf fed full-scale treble could pass 2^63: a wrong full-scale
+         * sample where the output should have clipped. */
         int sh = 0;
-        while (sh < 8 && (fabs(c[0]) >= 7.99 * (1 << sh) || fabs(c[1]) >= 7.99 * (1 << sh) || fabs(c[2]) >= 7.99 * (1 << sh)))
+        while (sh < 8 && (fabs(c[0]) >= 3.99 * (1 << sh) || fabs(c[1]) >= 3.99 * (1 << sh) || fabs(c[2]) >= 3.99 * (1 << sh)))
             sh++;
         e->c[e->n++] = (coef_t){q28(c[0] / (1 << sh)), q28(c[1] / (1 << sh)), q28(c[2] / (1 << sh)), q28(c[3]), q28(c[4]), sh};
     }
@@ -196,67 +204,178 @@ void eq_reset(eq_t *e) { if (e) memset(e->s, 0, sizeof e->s); }
 unsigned eq_rate(const eq_t *e) { return e->rate; }
 int eq_channels(const eq_t *e) { return e->channels; }
 
+#if defined(__mips__) && !defined(__mips64) && !defined(EQ_PLAIN_C)   /* (EQ_PLAIN_C: the C below, the reference a bench checks these against) */
+#define EQ_ASM 1
+#endif
+
+#ifdef EQ_ASM
+/* One sample of a band. The sum stays in HI/LO (madd/msub; the order of the
+ * terms doesn't matter: HI/LO adds exactly), the remainder loaded first. The
+ * sample is loaded into X2 once x2's term is in, and the result goes into Y2:
+ * the two oldest values replaced by the newest, so the next step, with the
+ * roles swapped, needs no moves. */
+#define EQ_STEP(P, X1, X2, Y1, Y2)                                                                       \
+    do {                                                                                                 \
+        uint32_t lo, hi;                                                                                 \
+        __asm__(".set push\n\t.set reorder\n\t"                                                         \
+                "mthi $zero\n\tmtlo %[e]\n\t"                                                            \
+                "madd %[b2], %[x2]\n\t"                                                                  \
+                "lw %[x2], %[in]\n\t"                                                                    \
+                "madd %[b1], %[x1]\n\t"                                                                  \
+                "msub %[a1], %[y1]\n\t"                                                                  \
+                "msub %[a2], %[y2]\n\t"                                                                  \
+                "madd %[b0], %[x2]\n\t"                                                                  \
+                "mflo %[lo]\n\tmfhi %[hi]\n\t"                                                           \
+                ".set pop"                                                                               \
+                : [lo] "=r"(lo), [hi] "=r"(hi), [x2] "+r"(X2)                                            \
+                : [in] "m"(*(P)), [e] "r"(err), [b0] "r"(b0), [b1] "r"(b1), [x1] "r"(X1), [b2] "r"(b2),    \
+                  [a1] "r"(a1), [y1] "r"(Y1), [a2] "r"(a2), [y2] "r"(Y2)                                 \
+                : "hi", "lo");                                                                           \
+        err = lo & ((1u << FRAC) - 1);                                                                   \
+        int32_t top = (int32_t)hi >> (31 - (32 - FRAC)); /* the bits above the result: all sign? */       \
+        if (top != 0 && top != -1) Y2 = (int32_t)hi < 0 ? INT32_MIN : INT32_MAX;                         \
+        else Y2 = (int32_t)((hi << (32 - FRAC)) | (lo >> FRAC));                                         \
+        *(P) = Y2;                                                                                       \
+    } while (0)
+
+static void band(const coef_t *k, state_t *stp, int32_t *x, const int ch, long n)
+{
+    const int32_t b0 = k->b0, b1 = k->b1, b2 = k->b2, a1 = k->a1, a2 = k->a2;
+    int32_t x1 = stp->x1, x2 = stp->x2, y1 = stp->y1, y2 = stp->y2;
+    uint32_t err = (uint32_t)stp->err;
+    int32_t *end = x + (n & ~1L) * ch;
+    for (; x != end; x += 2 * ch) {
+        EQ_STEP(x, x1, x2, y1, y2);           /* the new values into x2, y2 */
+        EQ_STEP(x + ch, x2, x1, y2, y1);      /* and back */
+    }
+    if (n & 1) {
+        EQ_STEP(x, x1, x2, y1, y2);
+        int32_t t;
+        t = x1; x1 = x2; x2 = t;
+        t = y1; y1 = y2; y2 = t;
+    }
+    stp->x1 = x1; stp->x2 = x2; stp->y1 = y1; stp->y2 = y2;
+    stp->err = err;
+}
+
+/* A big boost's band: its b0..b2 over 2^sh, so the sum is the result's over
+ * 2^sh and the feedback's terms are brought to that scale first (the C
+ * version below says it plainly). The feedback's sum
+ * is made negated, from 2^sh - 1: shifted down (floor) that is exactly
+ * -((a1 y1 + a2 y2) >> sh). The remainder added, then the b terms. */
+#define EQ_STEP_SH(P, X1, X2, Y1, Y2)                                                                    \
+    do {                                                                                                 \
+        uint32_t lo, hi;                                                                                 \
+        __asm__(".set push\n\t.set reorder\n\t"                                                         \
+                "mthi $zero\n\tmtlo %[r]\n\t"                                                            \
+                "msub %[a1], %[y1]\n\tmsub %[a2], %[y2]\n\t"                                             \
+                "mflo %[lo]\n\tmfhi %[hi]\n\t"                                                           \
+                ".set pop"                                                                               \
+                : [lo] "=r"(lo), [hi] "=r"(hi)                                                           \
+                : [r] "r"(rnd), [a1] "r"(a1), [y1] "r"(Y1), [a2] "r"(a2), [y2] "r"(Y2)                   \
+                : "hi", "lo");                                                                           \
+        uint32_t fl = (lo >> sh) | (hi << (32 - sh)), fh = (uint32_t)((int32_t)hi >> sh);              \
+        fl += err;                                                                                       \
+        fh += fl < err;                                                                                  \
+        __asm__(".set push\n\t.set reorder\n\t"                                                         \
+                "mthi %[fh]\n\tmtlo %[fl]\n\t"                                                           \
+                "madd %[b2], %[x2]\n\t"                                                                  \
+                "lw %[x2], %[in]\n\t"                                                                    \
+                "madd %[b1], %[x1]\n\t"                                                                  \
+                "madd %[b0], %[x2]\n\t"                                                                  \
+                "mflo %[lo]\n\tmfhi %[hi]\n\t"                                                           \
+                ".set pop"                                                                               \
+                : [lo] "=r"(lo), [hi] "=r"(hi), [x2] "+r"(X2)                                            \
+                : [in] "m"(*(P)), [fh] "r"(fh), [fl] "r"(fl), [b0] "r"(b0), [b1] "r"(b1), [x1] "r"(X1),  \
+                  [b2] "r"(b2)                                                                           \
+                : "hi", "lo");                                                                           \
+        err = lo & mask;                                                                                 \
+        int32_t top = (int32_t)hi >> (frac - 1);       /* the bits above the result: all sign? */        \
+        if (top != 0 && top != -1) Y2 = (int32_t)hi < 0 ? INT32_MIN : INT32_MAX;                         \
+        else Y2 = (int32_t)((hi << (32 - frac)) | (lo >> frac));                                         \
+        *(P) = Y2;                                                                                       \
+    } while (0)
+
+static void band_shifted(const coef_t *k, state_t *stp, int32_t *x, const int ch, long n)
+{
+    const int32_t b0 = k->b0, b1 = k->b1, b2 = k->b2, a1 = k->a1, a2 = k->a2;
+    const int sh = k->sh, frac = FRAC - k->sh;          /* sh 1..8: frac 20..27 */
+    const uint32_t rnd = (1u << sh) - 1, mask = (1u << frac) - 1;
+    int32_t x1 = stp->x1, x2 = stp->x2, y1 = stp->y1, y2 = stp->y2;
+    uint32_t err = (uint32_t)stp->err;
+    int32_t *end = x + (n & ~1L) * ch;
+    for (; x != end; x += 2 * ch) {
+        EQ_STEP_SH(x, x1, x2, y1, y2);
+        EQ_STEP_SH(x + ch, x2, x1, y2, y1);
+    }
+    if (n & 1) {
+        EQ_STEP_SH(x, x1, x2, y1, y2);
+        int32_t t;
+        t = x1; x1 = x2; x2 = t;
+        t = y1; y1 = y2; y2 = t;
+    }
+    stp->x1 = x1; stp->x2 = x2; stp->y1 = y1; stp->y2 = y2;
+    stp->err = err;
+}
+#else
+static void band(const coef_t *k, state_t *stp, int32_t *x, const int ch, long n)
+{
+    state_t st = *stp;
+    for (long i = 0; i < n; i++) {
+        int32_t in = x[i * ch];
+        int64_t acc = (int64_t)k->b0 * in + (int64_t)k->b1 * st.x1 + (int64_t)k->b2 * st.x2
+                    - (int64_t)k->a1 * st.y1 - (int64_t)k->a2 * st.y2 + st.err;
+        int64_t y = acc >> FRAC;                       /* floor */
+        st.err = acc & ((1LL << FRAC) - 1);           /* the remainder (y is the floor), into the next sum */
+        int32_t out = pcm_sat32(y);
+        st.x2 = st.x1; st.x1 = in;
+        st.y2 = st.y1; st.y1 = out;
+        x[i * ch] = out;
+    }
+    *stp = st;
+}
+
+/* A big boost's band (its b0..b2 over 2^sh: the sum is the result's over
+ * 2^sh, the feedback's terms brought to that scale; then back up, its
+ * remainder fed back as below). */
+static void band_shifted(const coef_t *k, state_t *stp, int32_t *x, const int ch, long n)
+{
+    state_t st = *stp;
+    const int frac = FRAC - k->sh;
+    for (long i = 0; i < n; i++) {
+        int32_t in = x[i * ch];
+        int64_t acc = (int64_t)k->b0 * in + (int64_t)k->b1 * st.x1 + (int64_t)k->b2 * st.x2
+                    - (((int64_t)k->a1 * st.y1 + (int64_t)k->a2 * st.y2) >> k->sh) + st.err;
+        int32_t out = pcm_sat32(acc >> frac);
+        st.err = acc & ((1LL << frac) - 1);
+        st.x2 = st.x1; st.x1 = in;
+        st.y2 = st.y1; st.y1 = out;
+        x[i * ch] = out;
+    }
+    *stp = st;
+}
+#endif
+
+/* Each band runs over a block of 256 frames before the next band does (a
+ * 2,048-frame stereo chunk is 16 KB, all of the X1000's data cache: each band
+ * would read it from L2 again). A band's samples still go through it in order,
+ * so the output is the same as band after band over the whole chunk. */
+#define EQ_BLOCK 256
+
 void eq_run(eq_t *e, int32_t *s, long frames)
 {
     const int ch = e->channels;
     const int unity = e->pre == (1 << 30);
-    for (int c = 0; c < ch; c++) {
-        int32_t *x = s + c;
-        if (!unity)
-            for (long i = 0; i < frames; i++) x[i * ch] = pcm_sat32(((int64_t)x[i * ch] * e->pre) >> 30);
-        for (int b = 0; b < e->n; b++) {
-            const coef_t k = e->c[b];
-            state_t st = e->s[b][c];
-            if (k.sh) {
-                /* (a big boost, its b0..b2 over 2^sh: the sum is the result's over 2^sh,
-                 * the feedback's terms brought to that scale; then back up, its
-                 * remainder fed back as below) */
-                const int frac = FRAC - k.sh;
-                for (long i = 0; i < frames; i++) {
-                    int32_t in = x[i * ch];
-                    int64_t acc = (int64_t)k.b0 * in + (int64_t)k.b1 * st.x1 + (int64_t)k.b2 * st.x2
-                                - (((int64_t)k.a1 * st.y1 + (int64_t)k.a2 * st.y2) >> k.sh) + st.err;
-                    int32_t out = pcm_sat32(acc >> frac);
-                    st.err = acc & ((1LL << frac) - 1);
-                    st.x2 = st.x1; st.x1 = in;
-                    st.y2 = st.y1; st.y1 = out;
-                    x[i * ch] = out;
-                }
-                e->s[b][c] = st;
-                continue;
+    for (long done = 0; done < frames; done += EQ_BLOCK) {
+        const long n = frames - done < EQ_BLOCK ? frames - done : EQ_BLOCK;
+        for (int c = 0; c < ch; c++) {
+            int32_t *x = s + done * ch + c;
+            if (!unity)
+                for (long i = 0; i < n; i++) x[i * ch] = pcm_sat32(((int64_t)x[i * ch] * e->pre) >> 30);
+            for (int b = 0; b < e->n; b++) {
+                if (e->c[b].sh) band_shifted(&e->c[b], &e->s[b][c], x, ch, n);
+                else band(&e->c[b], &e->s[b][c], x, ch, n);
             }
-            for (long i = 0; i < frames; i++) {
-                int32_t in = x[i * ch], out;
-#if defined(__mips__) && !defined(__mips64)
-                /* the sum stays in HI/LO: madd/msub, the remainder loaded first */
-                uint32_t lo, hi;
-                __asm__ volatile(
-                    ".set push\n\t.set reorder\n\t"
-                    "mthi $zero\n\tmtlo %[e]\n\t"
-                    "madd %[b0], %[in]\n\tmadd %[b1], %[x1]\n\tmadd %[b2], %[x2]\n\t"
-                    "msub %[a1], %[y1]\n\tmsub %[a2], %[y2]\n\t"
-                    "mflo %[lo]\n\tmfhi %[hi]\n\t"
-                    ".set pop"
-                    : [lo] "=r"(lo), [hi] "=r"(hi)
-                    : [e] "r"((uint32_t)st.err), [b0] "r"(k.b0), [in] "r"(in), [b1] "r"(k.b1), [x1] "r"(st.x1),
-                      [b2] "r"(k.b2), [x2] "r"(st.x2), [a1] "r"(k.a1), [y1] "r"(st.y1), [a2] "r"(k.a2), [y2] "r"(st.y2)
-                    : "hi", "lo");
-                st.err = lo & ((1u << FRAC) - 1);
-                int32_t top = (int32_t)hi >> (31 - (32 - FRAC));   /* the bits above the result: all sign? */
-                if (top != 0 && top != -1) out = (int32_t)hi < 0 ? INT32_MIN : INT32_MAX;
-                else out = (int32_t)((hi << (32 - FRAC)) | (lo >> FRAC));
-#else
-                int64_t acc = (int64_t)k.b0 * in + (int64_t)k.b1 * st.x1 + (int64_t)k.b2 * st.x2
-                            - (int64_t)k.a1 * st.y1 - (int64_t)k.a2 * st.y2 + st.err;
-                int64_t y = acc >> FRAC;                       /* floor */
-                st.err = acc & ((1LL << FRAC) - 1);           /* the remainder (y is the floor), into the next sum */
-                out = pcm_sat32(y);
-#endif
-                st.x2 = st.x1; st.x1 = in;
-                st.y2 = st.y1; st.y1 = out;
-                x[i * ch] = out;
-            }
-            e->s[b][c] = st;
         }
     }
 }

@@ -125,6 +125,14 @@ static int cover_read_into(int64_t id, struct gcov *e)
     return 1;
 }
 
+/* Album id's entry in the store, if it has one: looked up only, nothing loaded or let go */
+static struct gcov *held_find(int64_t id)
+{
+    for (int k = 0; k < G.n_held; k++)
+        if (G.held[k].used && G.held[k].id == id) return &G.held[k];
+    return NULL;
+}
+
 /* Album id's cover: 1 and *dsc (it has one), 0 (it has none), 2 and *dsc (its preview, the wheel spinning: read =
  * 0), -1 (not read, and no preview: read = 0) */
 static int cover_of(int64_t id, int read, const lv_image_dsc_t **dsc)
@@ -332,13 +340,17 @@ static int grid_covers(int read)
     if (!G.cover || !store_take()) return 0;
     const lv_image_dsc_t *d = NULL;
     int later = 0;
-    for (int k = 0; k < G.n; k++)
-        if (G.shown[k] && G.has[k] != -1 && cover_of(G.id[k], 0, &d) < 0) {
+    for (int k = 0; k < G.n; k++) {
+        if (!G.shown[k] || G.has[k] == -1) continue;
+        struct gcov *e = held_find(G.id[k]);
+        if (!e || (G.has[k] != 0 && lv_image_get_src(G.cov[k]) != (const void *)&e->dsc)) {
             /* (gone from the store while its tile was hidden, at the end of a short list of
-             * albums: its slot holds another album's cover now, read again below) */
+             * albums: its slot holds another album's cover now, read again below. Looked up,
+             * not with cover_of: that would load its preview and say all is well) */
             G.has[k] = -1;
             show(G.cov[k], 0);
         }
+    }
     for (int k = 0; k < G.n; k++) {
         if (!G.shown[k] || G.has[k] >= 0) continue;
         if (G.has[k] == -2 && !read) {             /* (its preview shows: the reader brings it, or it's read at rest) */

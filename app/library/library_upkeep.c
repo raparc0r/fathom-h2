@@ -109,12 +109,33 @@ int library_check_plans(library_t *lib, FILE *report)
         if (sql) bad += plan_bad(lib, V[i].name, sql, V[i].allowed, report);
     }
     bad += plan_bad(lib, "Never played's count", NEVER_PLAYED_COUNT_SQL, 0, report);
+    /* (read in one step: right only in the index's order) */
+    bad += plan_bad(lib, "Songs in one step", list_sql_one(LIB_SONGS, 0), 0, report);
+    bad += plan_bad(lib, "Never played in one step", list_sql_one(LIB_SMART, LIB_SMART_NEVER), 0, report);
     bad += plan_bad(lib, "Shuffle all's songs", SHUFFLE_ALL_SQL, 0, report);
     bad += plan_bad(lib, "Shuffle all's songs in path order", SHUFFLE_PATHS_SQL, 0, report);
     bad += plan_bad(lib, "tags to read again", NEEDS_TAGS_SQL, 0, report);
     bad += plan_bad(lib, "any songs", NO_SONGS_SQL, 0, report);
     char sql[160];                                   /* (every key read, from their index) */
     bad += plan_bad(lib, "a search's songs", search_sql("tracks", "1", sql, sizeof sql), 0, report);
+    bad += plan_bad(lib, "a search's closest songs", SEARCH_RANGE_SQL, 0, report);   /* (and in its order) */
+    /* a list's rows of songs, read by id as the wheel turns: from tracks_row, not the table */
+    sqlite3_stmt *const rows[] = {lib->row_track, lib->row_pl_track, lib->track_album};
+    for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+        char *q = rows[i] ? sqlite3_mprintf("EXPLAIN QUERY PLAN %s", sqlite3_sql(rows[i])) : NULL;
+        sqlite3_stmt *s = q ? prep(lib->db, q) : NULL;
+        sqlite3_free(q);
+        int covered = 0;
+        while (s && sqlite3_step(s) == SQLITE_ROW) {
+            const char *d = (const char *)sqlite3_column_text(s, 3);
+            covered |= d && strstr(d, "COVERING INDEX tracks_row") != NULL;
+        }
+        sqlite3_finalize(s);
+        if (!covered) {
+            bad++;
+            if (report) fprintf(report, "a song's row: %s reads the table\n", rows[i] ? sqlite3_sql(rows[i]) : "(none)");
+        }
+    }
     return bad;
 }
 
@@ -254,7 +275,15 @@ static int import_counts(library_t *lib, const char *old_db, const char *done_ke
         " favourite=MAX(COALESCE(favourite, 0), ?5), resume_ms=CASE WHEN COALESCE(resume_ms, 0)>0 THEN resume_ms ELSE ?6 END"
         " WHERE path=?1");
     sqlite3_stmt *ins = prep(db, "INSERT INTO plays(track_id, at) SELECT id, ?2 FROM tracks WHERE path=?1");
-    sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL);
+    /* (all of it in one transaction, or none: without one each write went in on
+     * its own, the "done" mark with them, and any refused was lost for good) */
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        fprintf(stderr, "library: what was played couldn't be brought over now: %s\n", sqlite3_errmsg(db));
+        sqlite3_finalize(up);
+        sqlite3_finalize(ins);
+        sqlite3_close(o);
+        return -1;
+    }
     for (int64_t from = 0; up && from <= top; from += IMPORT_STEP)
         n += import_stretch(o,
             "SELECT path, play_count, skip_count, last_played, favourite, resume_ms FROM tracks NOT INDEXED"

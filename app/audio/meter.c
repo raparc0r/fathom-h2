@@ -155,7 +155,12 @@ static void edges(meter_t *m, uint32_t rate)
 }
 
 /* In place, radix 2, fixed point: halved at each of its FFT_LOG stages (the
- * result is the transform / FFT_N), so nothing overflows 32 bits */
+ * result is the transform / FFT_N), so nothing overflows 32 bits. The
+ * products too: a point's magnitude starts at most 32,767 (16-bit samples by a
+ * Q15 window) and a halved butterfly doesn't raise it (but for the floors, +2 a
+ * stage), so a rotation by a Q15 twiddle stays under 32,790 * 32,768 < 2^31:
+ * 32-bit products, the same results as 64-bit ones (which took three
+ * multiplies each on the X1000) */
 static void fft(meter_t *m)
 {
     int32_t *re = m->re, *im = m->im;
@@ -173,8 +178,8 @@ static void fft(meter_t *m)
             for (int k = 0; k < len / 2; k++) {
                 int p = i + k, q = p + len / 2;
                 int32_t c = m->cosq[k * step], s = m->sinq[k * step];
-                int32_t tr = (int32_t)(((int64_t)re[q] * c - (int64_t)im[q] * s) >> 15);
-                int32_t ti = (int32_t)(((int64_t)re[q] * s + (int64_t)im[q] * c) >> 15);
+                int32_t tr = (re[q] * c - im[q] * s) >> 15;
+                int32_t ti = (re[q] * s + im[q] * c) >> 15;
                 int32_t pr = re[p], pi = im[p];
                 re[q] = (pr - tr) >> 1; im[q] = (pi - ti) >> 1;
                 re[p] = (pr + tr) >> 1; im[p] = (pi + ti) >> 1;

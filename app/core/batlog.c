@@ -16,17 +16,30 @@ static const char MAGIC[8] = {'F', 'B', 'A', 'T', 'L', 'O', 'G', '1'};
 
 /* ---------- the file: 8 bytes a record, little-endian ---------- */
 
+/* A VOLT's last byte: the voltage in 6 mV steps above 3000 (1: 3006 mV ...
+ * 255: 4530 mV, the ends for anything past them); 0 is no voltage. */
+#define MV_BASE 3000
+#define MV_STEP 6
+
+static int mv_code(int mv)
+{
+    int c = (mv - MV_BASE + MV_STEP / 2) / MV_STEP;
+    return c < 1 ? 1 : c > 255 ? 255 : c;
+}
+
 static void enc(const batrec_t *r, unsigned char *p)
 {
     uint32_t t = (uint32_t)r->t;
     p[0] = (unsigned char)t, p[1] = (unsigned char)(t >> 8), p[2] = (unsigned char)(t >> 16), p[3] = (unsigned char)(t >> 24);
-    p[4] = r->pct, p[5] = r->flags, p[6] = r->kind, p[7] = 0;
+    p[4] = r->pct, p[5] = r->flags, p[6] = r->kind;
+    p[7] = r->kind == BL_VOLT ? (unsigned char)mv_code(r->mv) : 0;
 }
 
 static void dec(const unsigned char *p, batrec_t *r)
 {
     r->t = (int64_t)((uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24);
     r->pct = p[4], r->flags = p[5], r->kind = p[6], r->known = 0;
+    r->mv = p[6] == BL_VOLT ? (uint16_t)(MV_BASE + p[7] * MV_STEP) : 0;
 }
 
 /* A record, not a header written again or anything else: 0.9.0 and before
@@ -34,10 +47,11 @@ static void dec(const unsigned char *p, batrec_t *r)
  * before the first write says 0), and each read back as a sample dated 2014.
  * Such files are read as if they had none, and trimmed without them. Nor a
  * damaged one: a charge is 100 at most (more drew off the graph, or read as
- * "off"), a start and a clock carry no charge or state, the last byte is 0. */
+ * "off"), a start and a clock carry no charge or state, the last byte is a
+ * VOLT's voltage (not 0) and 0 in all others. */
 static int ours(const unsigned char *p)
 {
-    if (!memcmp(p, MAGIC, 8) || p[6] > BL_CLOCK || p[4] > 100 || p[7]) return 0;
+    if (!memcmp(p, MAGIC, 8) || p[6] > BL_VOLT || p[4] > 100 || (p[6] == BL_VOLT) != (p[7] != 0)) return 0;
     return (p[6] != BL_BOOT && p[6] != BL_CLOCK) || (!p[4] && !p[5]);
 }
 
@@ -154,7 +168,7 @@ static void put(batlog_t *b, int64_t t, int pct, int flags, int kind)
         b->n--;
     }
     batrec_t *r = &b->buf[b->n++];
-    r->t = t, r->pct = (uint8_t)pct, r->flags = (uint8_t)flags, r->kind = (uint8_t)kind, r->known = 0;
+    r->t = t, r->pct = (uint8_t)pct, r->flags = (uint8_t)flags, r->kind = (uint8_t)kind, r->known = 0, r->mv = 0;
 }
 
 void batlog_open(batlog_t *b, const char *path, int64_t wall_now, int64_t mono_now)
@@ -179,6 +193,22 @@ void batlog_note(batlog_t *b, int64_t mono_now, int pct, int flags)
     }
     int charging_changed = was >= 0 && ((was ^ flags) & BL_CHARGING);
     if (b->n && (charging_changed || mono_now - b->flushed >= 600)) batlog_flush(b);
+}
+
+void batlog_volt(batlog_t *b, int64_t mono_now, int mv)
+{
+    if (b->off || b->pct < 0 || mv <= 0) return;
+    /* (averaged: a reading is the moment's load, the screen lighting or the
+     * disk read, as much as the charge) */
+    b->mv16 = b->mv16 ? b->mv16 + (mv * 16 - b->mv16) / 6 : mv * 16;
+    if (b->mv_reads < 6) b->mv_reads++;
+    int now = MV_BASE + mv_code((b->mv16 + 8) / 16) * MV_STEP;
+    if (b->mv_reads < 6) return;                      /* (a minute's average first) */
+    if (b->mv_noted && ((now - b->mv_noted < 12 && b->mv_noted - now < 12) || mono_now - b->mv_at < 120)) return;
+    b->mono = mono_now;
+    put(b, b->base + mono_now, b->pct, b->flags, BL_VOLT);
+    b->buf[b->n - 1].mv = (uint16_t)now;
+    b->mv_noted = now, b->mv_at = mono_now;
 }
 
 void batlog_clock_set(batlog_t *b, int64_t wall_now, int64_t mono_now)
@@ -255,7 +285,7 @@ int batlog_load(const char *path, const batlog_t *live, int64_t mono_now, batrec
         if (live->pct >= 0) {                         /* now */
             batrec_t *x = &r[n++];
             x->t = live->base + mono_now, x->pct = (uint8_t)live->pct, x->flags = (uint8_t)live->flags;
-            x->kind = BL_SAMPLE, x->known = 0;
+            x->kind = BL_SAMPLE, x->known = 0, x->mv = 0;
         }
     }
     /* Each start's records, moved to its last known base (a CLOCK's); then
@@ -295,6 +325,8 @@ int batlog_load(const char *path, const batlog_t *live, int64_t mono_now, batrec
         prev_base = final_base;
         i = e;
     }
+    /* a voltage's record is a sample to all that reads the list */
+    for (int k = 0; k < w; k++) if (r[k].kind == BL_VOLT) r[k].kind = BL_SAMPLE;
     /* a start's own record says nothing of the charge: the next one's */
     for (int k = 0; k < w; k++)
         if (r[k].kind == BL_BOOT) {

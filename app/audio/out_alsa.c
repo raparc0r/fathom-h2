@@ -235,15 +235,17 @@ static const void *convert(alsa_out_t *a, const int32_t *in, long frames)
         a->conv = p;
         a->conv_cap = need;
     }
-    if (a->format == SNDRV_PCM_FORMAT_S16_LE && a->fmt.bits && a->fmt.bits <= 16) {
+    if (a->format == SNDRV_PCM_FORMAT_S16_LE) {
+        /* A 16-bit source untouched: bit for bit (pcm_to16_dither passes a sample
+         * with nothing below its 16 bits as it is). Deeper (a 24-bit or lossy file,
+         * or one the gain or the EQ changed) on 16 bits: dithered, not cut off --
+         * a 16-bit file too, when its samples were changed after the output opened
+         * for 16 bits (the sleep timer's fade, out_format doesn't count; a gain
+         * changed mid-song): cut off, its quiet end was distortion. */
         int16_t *o = a->conv;
-        for (size_t i = 0; i < n; i++) o[i] = (int16_t)(in[i] >> 16);   /* a 16-bit source: bit for bit */
-    } else if (a->format == SNDRV_PCM_FORMAT_S16_LE) {
-        /* deeper (a 24-bit or lossy file, or one the gain or the EQ changed) on
-         * a device that takes 16 bits only: dithered, not cut off. (Never the
-         * H2's own DAC, which takes 24.) */
-        int16_t *o = a->conv;
-        for (size_t i = 0; i < n; i++) o[i] = pcm_to16_dither(in[i], &a->rng);
+        uint32_t rng = a->rng;                             /* (in a register, not stored a sample) */
+        for (size_t i = 0; i < n; i++) o[i] = pcm_to16_dither(in[i], &rng);
+        a->rng = rng;
     } else if (a->format == SNDRV_PCM_FORMAT_S24_LE) {
         int32_t *o = a->conv;
         for (size_t i = 0; i < n; i++) o[i] = in[i] >> 8;   /* low 24 bits, sign-extended */

@@ -29,7 +29,10 @@ static inline int16_t pcm_to16_dither(int32_t x, uint32_t *rng)
     r ^= r << 5;
     *rng = r;
     int32_t d = (int32_t)(r & 0xffff) - (int32_t)(r >> 16);    /* (-65536, 65536): +-1 step of 16 bits */
-    int64_t v = ((int64_t)x + d + 0x8000) >> 16;
+    /* (x + d + 0x8000) >> 16 in 32 bits: x's top half, plus its bottom half
+     * with the dither and the rounding (-32767..163838: no overflow) brought
+     * down. The same as the 64-bit sum (floor both ways), a third of the work. */
+    int32_t v = (x >> 16) + (((x & 0xffff) + d + 0x8000) >> 16);
     return (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
 }
 

@@ -9,16 +9,19 @@
 #include <unistd.h>
 
 #include "core/clock.h"
+#include "core/thread.h"
 #include "net/coverfind.h"
 #include "net/podsync.h"
 #include "net/radioicon.h"
 #include "test_util.h"
 
-static int fetches, slow, cut_off;   /* cut_off: the feed arrives cut off (Wi-Fi gone mid-transfer) */
+static _Atomic int fetches;
+static int slow, cut_off;   /* cut_off: the feed arrives cut off (Wi-Fi gone mid-transfer) */
 static char alt_image[6];            /* the feed's image named this instead of "cover" (5 letters) */
 
 static int offline;                  /* no server answers (Wi-Fi up, no internet) */
-static volatile int hold, held;      /* a feed's fetch waits while hold is set (held: one is waiting) */
+static _Atomic int hold;
+static _Atomic int held;      /* a feed's fetch waits while hold is set (held: one is waiting) */
 static char fetched[32][200];        /* the addresses asked for, in order (the first 32) */
 static int in_log(const char *url)
 {
@@ -74,7 +77,7 @@ static int64_t fake_image(const char *url, const char *path, http_progress_fn pr
     if (img_mode == IMG_GONE) return -3;
     if (img_mode == IMG_BIG) {                        /* 9 MB on its way: given up once told so */
         if (progress) progress(64 * 1024, 9 * 1024 * 1024, ctx);
-        return *abort ? -1 : 9 * 1024 * 1024;
+        return flag_get(abort) ? -1 : 9 * 1024 * 1024;
     }
     FILE *in = img_mode == IMG_OK ? fopen("tests/data/covers/cover.jpg", "rb") : NULL, *out = fopen(path, "wb");
     char b[8192];
@@ -106,7 +109,7 @@ static int64_t fake_download(const char *url, const char *path, http_progress_fn
     }
     if (dl_answer < 0) return dl_answer;
     for (int i = 0; i < (slow ? 200 : 2); i++) {
-        if (*abort) return -1;
+        if (flag_get(abort)) return -1;
         if (progress) progress((uint64_t)i * 1000, 200000, ctx);
         usleep(2000);
     }
@@ -120,7 +123,8 @@ static int64_t fake_download(const char *url, const char *path, http_progress_fn
 /* A fetch inside a name lookup the router doesn't answer: 4 s, whatever it's
  * told (the podcasts' worker's and the covers'), and one that ends when told
  * (the station icons') */
-static volatile int stuck_pod, stuck_cf, polite_in;
+static _Atomic int stuck_pod, stuck_cf;
+static _Atomic int polite_in;
 
 static long stuck_fetch(const char *url, char *buf, size_t cap, const volatile int *abort)
 {
@@ -137,7 +141,7 @@ static long polite_fetch(const char *url, char *buf, size_t cap, const volatile 
     (void)url;
     polite_in = 1;
     if (cap) buf[0] = '\0';
-    for (int i = 0; i < 800 && !*abort; i++) usleep(10000);
+    for (int i = 0; i < 800 && !flag_get(abort); i++) usleep(10000);
     return -1;
 }
 
@@ -534,7 +538,7 @@ int main(void)
     /* what a download cut short left: gone when the worker starts again */
     n = pod_shows_load(dir, shows, 4);
     if (n) {
-        char left[6][800], ui_tmp[800];
+        char left[7][800], ui_tmp[800];
         int had_cover = size_of(dir, shows[0].id, "cover.565") > 0;
         drop(dir, shows[0].id, "thumb.565");          /* (a show from before there were thumbnails) */
         snprintf(left[0], sizeof left[0], "%s/%s/0123456789ab.mp3.part", dir, shows[0].id);
@@ -543,8 +547,9 @@ int main(void)
         snprintf(left[3], sizeof left[3], "%s/%s/cover.565.img.part", dir, shows[0].id);
         snprintf(left[4], sizeof left[4], "%s/%s/thumb.565.tmp", dir, shows[0].id);
         snprintf(left[5], sizeof left[5], "%s/%s/cover.url.tmp", dir, shows[0].id);
+        snprintf(left[6], sizeof left[6], "%s/%s/0123456789ab.json.tmp", dir, shows[0].id);   /* (chapters) */
         snprintf(ui_tmp, sizeof ui_tmp, "%s/%s/state.txt.tmp", dir, shows[0].id);   /* (the UI's, maybe being written) */
-        for (int i = 0; i < 6; i++) { FILE *f = fopen(left[i], "wb"); if (f) { fputs("x", f); fclose(f); } }
+        for (int i = 0; i < 7; i++) { FILE *f = fopen(left[i], "wb"); if (f) { fputs("x", f); fclose(f); } }
         FILE *uf = fopen(ui_tmp, "wb");
         if (uf) { fputs("x", uf); fclose(uf); }
         podsync_stop();
@@ -553,11 +558,11 @@ int main(void)
         int gone = 0;
         for (int i = 0; i < 200 && !gone; i++) {
             gone = 1;
-            for (int q = 0; q < 6; q++) gone &= stat(left[q], &sb) != 0;
+            for (int q = 0; q < 7; q++) gone &= stat(left[q], &sb) != 0;
             gone &= size_of(dir, shows[0].id, "thumb.565") == 34 * 34 * 2;
             if (!gone) usleep(10000);
         }
-        CHECKF(gone, "a cut-short download's .part and a cover's leftovers removed at the start");
+        CHECKF(gone, "a cut-short download's .part, chapters' .tmp and a cover's leftovers removed at the start");
         CHECKF(had_cover && size_of(dir, shows[0].id, "thumb.565") == 34 * 34 * 2, "a cover without a thumbnail given one at the start");
         CHECKF(stat(ui_tmp, &sb) == 0, "the UI's state.txt.tmp left alone");
         remove(ui_tmp);

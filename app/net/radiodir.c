@@ -339,7 +339,7 @@ int rdir_lookup_stream(const char *stream, char *site, size_t sn, char *icon, si
     enum { ANSWER = 24 * 1024 };                   /* (an entry is about 1.5 KB) */
     char *buf = malloc(ANSWER);
     int r = -1, s0 = first_server();
-    for (int k = 0; buf && k < N_SERVERS && !(abort && *abort) && r < 0; k++) {
+    for (int k = 0; buf && k < N_SERVERS && !flag_get(abort) && r < 0; k++) {
         int s = (s0 + k) % N_SERVERS;
         char url[1800];
         rdir_stream_url(url, sizeof url, SERVERS[s], stream);
@@ -369,7 +369,7 @@ static void *job_run(void *arg)
     }
     if (buf && (j->stations ? r.st && r.meta : r.countries != NULL)) {
         int s0 = first_server();
-        for (int k = 0; k < N_SERVERS && !j->abort; k++) {
+        for (int k = 0; k < N_SERVERS && !flag_get(&j->abort); k++) {
             int s = (s0 + k) % N_SERVERS;
             char url[512];
             if (j->stations) rdir_stations_url(url, sizeof url, SERVERS[s], &j->q);
@@ -440,7 +440,7 @@ void rdir_cancel(void)
     pthread_mutex_lock(&mu);
     int done = j->done;
     if (!done) {
-        j->abort = 1;
+        flag_set(&j->abort, 1);
         j->orphan = 1;
     }
     pthread_mutex_unlock(&mu);

@@ -98,8 +98,10 @@ void library_set_before_upgrade(void (*fn)(int from));
 /* A second connection to an open library's file, for reading on another
  * thread (a big Shuffle all's order is built on one): read only, and
  * nothing upgraded, built or prepared, as a scan may be filling the file;
- * lists and Shuffle all's songs (library_list, library_shuffle_tracks) can
- * be read through it. Closed with library_close. NULL if it can't open. */
+ * lists, Shuffle all's songs and searches (library_list,
+ * library_shuffle_tracks, library_search) can be read through it. Used by
+ * one thread at a time (it has no lock of its own: SQLITE_OPEN_NOMUTEX).
+ * Closed with library_close. NULL if it can't open. */
 library_t *library_open_reader(const library_t *of);
 void       library_close(library_t *lib);
 /* Hands back the database cache's memory (read again from the card as needed):
@@ -472,6 +474,9 @@ int     library_playlist_writable(library_t *lib, int64_t playlist_id);
 int64_t library_playlist_create(library_t *lib, const char *name);   /* 0 on failure */
 int     library_playlist_add(library_t *lib, int64_t playlist_id, const int64_t *tracks, int n);
 int     library_playlist_remove(library_t *lib, int64_t playlist_id, int pos);
+/* The same, only if `track` is still at pos (a scan that read the file again
+ * meanwhile can move the songs): 1 if it isn't, nothing removed. */
+int     library_playlist_remove_track(library_t *lib, int64_t playlist_id, int pos, int64_t track);
 int     library_playlist_move(library_t *lib, int64_t playlist_id, int pos, int dir);
 /* A move of a song while it is being moved with the wheel: the rows only, the file
  * written by library_playlist_save when the move ends (OK, Back, the screen left).
@@ -483,6 +488,7 @@ int     library_playlist_save(library_t *lib);
 int     library_playlist_delete(library_t *lib, int64_t playlist_id);
 int     library_playlist_rename(library_t *lib, int64_t playlist_id, const char *name);   /* and its file */
 int     library_playlist_count_writable(library_t *lib);
+int     library_playlist_missing(library_t *lib, int64_t playlist_id);   /* its entries not in the library */
 void    library_playlist_new_name(library_t *lib, char *out, size_t cap);   /* "Playlist N": one no playlist has */
 
 /* Search: one list, the names closest to what was typed first, whatever they
@@ -511,8 +517,22 @@ typedef struct {
     int n;
     int64_t *songs;        /* the songs among them, in that order (what choosing one plays) */
     int n_artists, n_albums, n_songs;
+    int failed;            /* the library couldn't be read (busy, short of memory) twice
+                            * running: nothing given, rather than a list short of some */
 } lib_search_t;
 int  library_search(library_t *lib, const char *query, lib_search_t *out);   /* how many */
+/* A search on lib stops, finding nothing, once *now isn't gen (a newer one
+ * asked: read without a lock, from another thread). NULL: never. */
+void library_search_stop_on(library_t *lib, const unsigned *now, unsigned gen);
+/* (tests) 0: a search reads every song's key, as before; 1: the closest songs
+ * from their key's range first, and no more when they're enough */
+void library_test_search_ranges(int on);
+void library_test_search_stop_after(int n);
+void library_test_search_fail(int at, int times);
+void library_test_search_counts(int *by_ranges, int *stopped_in_ranges);
+/* (tests) 0: Songs and Never played read a row a step, as before; 1: their
+ * ids collected in one step */
+int library_test_list_one(int on);   /* (and the lists read in one step so far) */
 void library_search_free(lib_search_t *r);
 /* How close a name is to what was typed: 1..6 as above, 0 not at all. words:
  * folded (text_search_fold), n of them; last_whole: the last one is a whole

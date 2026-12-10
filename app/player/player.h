@@ -46,7 +46,8 @@ typedef struct {
     /* A podcast episode: track.title is the episode, track.artist and
      * .album the show; pos_ms/len_ms its own. */
     int         podcast;
-    int         podcast_stream;   /* ...streamed (not downloaded): no seeking */
+    int         podcast_stream;   /* ...streamed (not downloaded) */
+    int         podcast_waiting;  /* ...and waiting for its server: connecting, or the network has gone quiet */
     int         podcast_failed;   /* ...and it couldn't be started: why (PLAYER_STREAM_*; 0: it didn't fail) */
     unsigned    podcast_fail_seq; /* ...+1 each time */
     /* A song that couldn't be played and was passed over: +1 each time */
@@ -66,6 +67,11 @@ enum { PLAYER_STREAM_FAILED = 1, PLAYER_STREAM_NO_NET, PLAYER_STREAM_UNREACHABLE
 /* Which, from whether the network was down (player_radio_net) and the
  * decoder's why (DECODER_WHY_*, eng_status_t.error_why) */
 int player_stream_why(int net_down, int decoder_why);
+/* A streamed episode is waiting for its server: being opened, or playing with
+ * a read that has waited a while (the engine's `connecting`). Not while paused
+ * (nothing is read then), nor once it has stopped. `playing`: the engine's
+ * state is ENG_PLAYING. */
+int player_stream_waiting(int playing, int starting, int connecting);
 
 player_t *player_new(library_t *lib, engine_t *eng);
 void      player_free(player_t *p);
@@ -184,8 +190,8 @@ void player_radio_test_new_ms(int ms);    /* tests: how long a station not heard
  * art_url: its cover ("" or NULL = none). */
 void player_radio_set_info(player_t *p, const char *artist, const char *title, const char *art_url);
 
-/* Podcasts: play an episode, a file on the card or (path http(s)://) streamed
- * from its start, at start_ms (a file only). As with the radio, the queue is
+/* Podcasts: play an episode, a file on the card or (path http(s)://) streamed,
+ * from start_ms in (a stream whose server can't jump: from its start). As with the radio, the queue is
  * kept, cued where it was left; playing anything from the library, or the
  * radio, leaves the episode. Next and Previous skip forward 30 s and back
  * 15 s; at its end it stops (player_episode_ended says so, once). */
@@ -200,6 +206,11 @@ typedef struct {
 #define PLAYER_SKIP_FWD_MS 30000
 #define PLAYER_SKIP_BACK_MS 15000
 void player_episode_play(player_t *p, const player_episode_t *e);
+/* The episode playing was to start where it was left and couldn't (a stream
+ * whose server can't jump): where it was to start (ms), as it plays from its
+ * start. 0: it started where it was to (or isn't streamed). Each start of it
+ * (picked, or Play while stopped) asks again. */
+uint32_t player_episode_start_missed(player_t *p);
 /* The episode playing or paused (NULL: none): where it is (*pos_ms, *len_ms; may be NULL). */
 const player_episode_t *player_episode(player_t *p, uint32_t *pos_ms, uint32_t *len_ms);
 /* 1 once after the episode played to its end. */

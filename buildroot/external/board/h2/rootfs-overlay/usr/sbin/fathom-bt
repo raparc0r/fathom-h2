@@ -156,7 +156,7 @@ parse_info() {
     /^Device [0-9A-F][0-9A-F]:/ { out(); a = substr($2, 1, 17); n = ic = ""; p = c = au = 0; next }
     a == "" || !/^\t/ { next }
     { sub(/^\t/, "") }
-    /^Alias: / { n = substr($0, 8) }
+    /^Alias: / { if (n == "") n = substr($0, 8); next }   # (the first: a name with a line break in it adds no lines of its own)
     /^Icon: / { ic = substr($0, 7); if (ic ~ /^audio-/) au = 1 }
     /^Paired: yes/ { p = 1 }
     /^Connected: yes/ { c = 1 }

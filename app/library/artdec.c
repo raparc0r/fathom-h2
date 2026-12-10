@@ -439,7 +439,8 @@ static int jpeg_dc(FILE *f, long off, const art_limits_t *lim, unsigned char **r
                 mx = (X + 8 * hmax - 1) / (8 * hmax), my = (Y + 8 * vmax - 1) / (8 * vmax);
             }
             long n = 0;
-            for (int my_ = 0; my_ < my; my_++)
+            for (int my_ = 0; my_ < my; my_++) {
+                if (b.eof) goto out;                   /* (cut short: found out at once, not after every block is written) */
                 for (int mx_ = 0; mx_ < mx; mx_++, n++) {
                     if (ri && n && n % ri == 0) {      /* a restart: the next RSTn */
                         b.nbits = 0, b.bits = 0;
@@ -466,6 +467,7 @@ static int jpeg_dc(FILE *f, long off, const art_limits_t *lim, unsigned char **r
                             }
                     }
                 }
+            }
             if (b.eof) goto out;                       /* cut short: not a whole picture */
             for (int i = 0; i < ns; i++) sc[i]->done = 1;
             int all = 1;

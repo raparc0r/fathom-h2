@@ -83,5 +83,7 @@ int  decoder_is_stream(const char *path);
  * some stations, else ""), and a counter that changes with them. On the
  * thread that reads. */
 unsigned decoder_meta(decoder_t *d, char *out, size_t cap, char *url, size_t ucap);
+/* A stream that ended on a read error (its connection lost), not at its end. */
+int decoder_net_lost(const decoder_t *d);
 
 #endif

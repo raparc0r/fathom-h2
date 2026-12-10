@@ -70,11 +70,20 @@ static inline void t_sleep_ms(int ms)
 #if !defined(T_MEM_FACTOR) && defined(__SANITIZE_ADDRESS__)
 #define T_MEM_FACTOR 3
 #endif
+/* ThreadSanitizer: its shadow is larger still (5 to 10 times, by its own account) */
+#if !defined(T_MEM_FACTOR) && defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define T_MEM_FACTOR 4
+#endif
+#endif
+#if !defined(T_MEM_FACTOR) && defined(__SANITIZE_THREAD__)
+#define T_MEM_FACTOR 4
+#endif
 #ifndef T_MEM_FACTOR
 #define T_MEM_FACTOR 1
 #endif
 
-/* The most memory the process has held, in KB (the real build's, under ASan too). */
+/* The most memory the process has held, in KB (the real build's, under ASan and TSan too). */
 static inline long t_peak_kb(void)
 {
     struct rusage u;

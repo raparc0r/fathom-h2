@@ -76,14 +76,14 @@ static void test_arithmetic(void)
 
 /* ---- through the engine: an output that keeps what it's given ---- */
 
-typedef struct { int32_t first[2]; unsigned long long frames; unsigned bits; int opens; } keep_t;
+typedef struct { int32_t first[2]; _Atomic unsigned long frames; unsigned bits; int opens; } keep_t;
 
 static int k_open(void *c, const audio_format_t *f) { keep_t *k = c; k->bits = f->bits; k->opens++; return 0; }
 static long k_write(void *c, const int32_t *x, long n)
 {
     keep_t *k = c;
     if (!k->frames && n > 0) { k->first[0] = x[0]; k->first[1] = x[1]; }
-    k->frames += (unsigned long long)n;
+    k->frames += (unsigned long)n;
     return n;
 }
 static long k_delay(void *c) { (void)c; return 0; }

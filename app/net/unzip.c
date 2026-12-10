@@ -2,6 +2,7 @@
 /* Additional terms under GPLv3 section 7: see LICENSE. */
 /* Reading a zip file, an entry at a time (unzip.h). */
 #include "net/unzip.h"
+#include "core/thread.h"
 #include "core/bytes.h"
 #include "core/fsafe.h"
 
@@ -113,7 +114,7 @@ int zip_extract(zip_t *z, const zip_entry_t *e, zip_sink_fn sink, void *ctx, con
         if (e->csize != e->usize) goto done;
         while (left) {
             size_t k = left < CHUNK ? (size_t)left : CHUNK;
-            if (fread(in, 1, k, z->f) != k || (abort && *abort)) goto done;
+            if (fread(in, 1, k, z->f) != k || flag_get(abort)) goto done;
             crc = crc32(crc, in, (uInt)k);
             if (sink(in, k, ctx)) goto done;
             left -= k;
@@ -126,7 +127,7 @@ int zip_extract(zip_t *z, const zip_entry_t *e, zip_sink_fn sink, void *ctx, con
         if (inflateInit2(&s, -MAX_WBITS) != Z_OK) goto done;   /* raw deflate, as zip has it */
         int r = Z_OK, refused = 0;
         while (r != Z_STREAM_END) {
-            if (abort && *abort) break;
+            if (flag_get(abort)) break;
             if (s.avail_in == 0) {
                 if (!left) break;                              /* the data ended before the stream */
                 size_t k = left < CHUNK ? (size_t)left : CHUNK;

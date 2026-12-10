@@ -16,6 +16,7 @@
 #include <mpg123.h>
 
 #include "audio/decoder.h"
+#include "library/cue.h"
 #include "test_util.h"
 
 #define FRAME_BYTES 417           /* 144 * 128000 / 44100 */
@@ -188,6 +189,90 @@ static void mono_and_stereo(const char *dir)
     unlink(path);
 }
 
+/* The frames read from a CUE track of `file` (CD frames [cs, ce), ce 0: to
+ * the end), what it said its length was in *says; -1 if it didn't open */
+static long decode_part(const char *file, uint32_t cs, uint32_t ce, uint64_t *says)
+{
+    char p[400];
+    cue_part_path(p, sizeof p, file, 1, cs, ce);
+    audio_format_t f = {0};
+    long n = decode(p, 0, &f, NULL);
+    *says = f.total_frames;
+    return n;
+}
+
+/* A whole album in one MP3 with no Info frame, its frames of different sizes
+ * (an encoder that writes none: mpg123's length is a guess from the first
+ * frame's bitrate): a CUE sheet's tracks are where the sheet says, past the
+ * guess too. They were refused beyond it, and the track across it played on
+ * to the file's end. */
+static void cue_on_a_guessed_length(const char *dir)
+{
+    char path[300];
+    snprintf(path, sizeof path, "%s/album.mp3", dir);
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL);
+    if (!f) return;
+    unsigned char big[1044] = {0xFF, 0xFB, 0xE0, 0x00};   /* 320 kb/s: 144 * 320000 / 44100 */
+    unsigned char small[104] = {0xFF, 0xFB, 0x10, 0x00};  /* 32 kb/s */
+    fwrite(big, 1, sizeof big, f);
+    for (int i = 0; i < 199; i++) fwrite(small, 1, sizeof small, f);
+    CHECK(fclose(f) == 0);
+    const long all = 200L * SPF, at2 = 2 * 44100, at4 = 4 * 44100;   /* 5.2 s; tracks at 2 s and 4 s */
+    uint64_t says;
+    long n = decode_part(path, 0, 2 * CUE_FPS, &says);
+    CHECKF(n == at2 && (long)says == at2, "track 1: %ld frames (says %llu), want %ld", n, (unsigned long long)says, at2);
+    n = decode_part(path, 2 * CUE_FPS, 4 * CUE_FPS, &says);
+    CHECKF(n == at4 - at2 && (long)says == at4 - at2, "track 2: %ld frames (says %llu), want %ld", n,
+           (unsigned long long)says, at4 - at2);
+    n = decode_part(path, 4 * CUE_FPS, 0, &says);
+    /* (its length a guess, from the bitrate of the file before it: near, and not
+     * 0, where the first frame's guess ended before the track began) */
+    long off = (long)says - (all - at4);
+    CHECKF(n == all - at4 && says > 0 && labs(off) * 10 < all - at4, "track 3: %ld frames (says %llu), want %ld", n,
+           (unsigned long long)says, all - at4);
+    unlink(path);
+
+    /* the same album with a cover in front of it (an ID3v2 tag ten times the music) and an ID3v1 tag
+     * after: the last track's length is guessed from the sound's bytes, not the tags' (counted in,
+     * it came out a fraction of itself: shown short, and the wheel couldn't reach its end) */
+    f = fopen(path, "wb");
+    CHECK(f != NULL);
+    if (!f) return;
+    write_id3(f, 200 * 1024);
+    fwrite(big, 1, sizeof big, f);
+    for (int i = 0; i < 199; i++) fwrite(small, 1, sizeof small, f);
+    unsigned char v1[128] = "TAG";
+    fwrite(v1, 1, sizeof v1, f);
+    CHECK(fclose(f) == 0);
+    n = decode_part(path, 4 * CUE_FPS, 0, &says);
+    off = (long)says - (all - at4);
+    CHECKF(n == all - at4 && says > 0 && labs(off) * 10 < all - at4, "track 3 behind a cover: %ld frames (says %llu), want %ld",
+           n, (unsigned long long)says, all - at4);
+    unlink(path);
+
+    /* a Xing header with no LAME part (iTunes', older encoders': no encoder delay in it) says how many
+     * frames there are: the length is exact, and the last track's is the rest of it, not an estimate */
+    f = fopen(path, "wb");
+    CHECK(f != NULL);
+    if (!f) return;
+    unsigned char xing[104] = {0xFF, 0xFB, 0x10, 0x00};
+    memcpy(xing + 4 + 32, "Xing", 4);
+    be32(xing + 4 + 32 + 4, 0x1);                    /* frames */
+    be32(xing + 4 + 32 + 8, 200);
+    fwrite(xing, 1, sizeof xing, f);
+    fwrite(big, 1, sizeof big, f);
+    for (int i = 0; i < 199; i++) fwrite(small, 1, sizeof small, f);
+    CHECK(fclose(f) == 0);
+    n = decode_part(path, 4 * CUE_FPS, 0, &says);
+    /* (mpg123 leaves the decoder's own 529 samples of delay out of such a file) */
+    CHECKF(n == all - 529 - at4 && (long)says == n, "track 3 of a Xing file: %ld frames (says %llu), want %ld", n,
+           (unsigned long long)says, all - 529 - at4);
+    n = decode_part(path, 6 * CUE_FPS, 0, &says);    /* (a track past its end: none, as its length is known) */
+    CHECK(n == -1);
+    unlink(path);
+}
+
 int main(void)
 {
     char dir[200], bare[300], tagged[300];
@@ -224,6 +309,7 @@ int main(void)
     CHECK(nt == want && (long)ft.total_frames == want);
 
     mono_and_stereo(dir);
+    cue_on_a_guessed_length(dir);
 
     unlink(bare);
     unlink(tagged);

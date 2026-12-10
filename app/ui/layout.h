@@ -269,6 +269,7 @@ typedef struct {
     layout_color_t bg;                 /* [screen] bg; not set: none (the header's: what is behind shows) */
     layout_color_t bg_to;              /* [screen] bg_to: it runs from bg to this (not set: one colour) */
     uint8_t  grad_h;                   /* [screen] gradient = horizontal: left to right (else top to bottom) */
+    uint8_t  names_art;                /* a colour of it is the cover's (art, art_dim, art_text) */
     uint16_t image;                    /* [screen] image: a picture behind everything (pool; 0: none) */
     /* a list's (list.layout, home.layout, albums.layout ...): its rows, and what its own parts
      * look like. Its elements are boxes and pictures drawn in every row's cell
@@ -302,7 +303,10 @@ typedef struct {
         uint8_t  sel_size;             /* [selection] size: the selected row's name in px (8-120; 0: as the others) */
         uint16_t mark_image, mark_paused;   /* [list] the playing mark as a picture, and paused (pool; 0: the dot or bars) */
         uint8_t  mark_edge, mark_edge_w;    /* ...or a line at the playing row's edge (LEDGE_*), px wide (3), in mark_color */
-        uint8_t  text_right;           /* [list] px kept free at a row's right: its words and value end before (a lamp drawn there) */
+        int16_t  text_right;           /* [list] px kept free at a row's right: its words and value end before (a lamp drawn there);
+                                        * down to -10: nearer the row's edge than Fathom's own 10 px */
+        uint8_t  plain_left;           /* [list] ...to its words in a row with no number, picture or icon before them
+                                        * (LAYOUT_TEXT_LEFT_STD: as text_left) */
         uint8_t  text_left;            /* [list] px from a row's left edge to what it holds first, its words or icon (LAYOUT_TEXT_LEFT_STD: 10,
                                         * or 24 with the theme's cursor arrow) */
         uint8_t  tile_icon;            /* [list] Home's tiles: their icons' largest size, px (0: as large as the tile allows) */
@@ -312,6 +316,7 @@ typedef struct {
         int8_t   tile_line_space;      /* [list] ...px added between a tile's lines of words (its name's, the song's): -8 to 12 */
         uint8_t  tiles;                /* Home's and albums.layout's: a grid this many tiles across (2, 3; the albums' 4 too), rows of them a screen; 0: rows */
         uint8_t  cover;                /* [list] cover: px of the covers in rows (0: not said, LAYOUT_COVER) */
+        uint8_t  cover_radius;         /* [list] cover_radius: their corners, px + 1 (255: pill, a disc); 0: not said, the theme's */
         uint8_t  number;               /* [list] number = yes: each row's number before it */
         uint8_t  no_covers;            /* [list] cover = no: no covers nor pictures in rows */
         uint8_t  no_icons;             /* [list] icons = no: no icons before rows' names */
@@ -475,6 +480,8 @@ size_t layout_expand(const char *tmpl, const char *const *values, char *out, siz
 /* Whether it names one of Now Playing's calls or states (not those every screen has): a
  * header's is then told what plays, at each change; one that doesn't is cheaper to keep */
 int layout_names_np(const layout_t *l);
+/* ...one of its parts is shown, or looks another way, by the state `flag` (LF_cover) */
+int layout_names_flag(const layout_t *l, int flag);
 /* It shows a line of the lyrics: {lyric} or {lyric_next} in a text (or a state's), or the lyric state */
 int layout_names_lyric(const layout_t *l);
 /* A text in capitals, in place ("case = upper"): Latin (Latin-1 and Extended-A), Greek and

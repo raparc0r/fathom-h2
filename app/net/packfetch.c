@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Additional terms under GPLv3 section 7: see LICENSE. */
 #include "net/packfetch.h"
+#include "core/thread.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -128,9 +129,10 @@ static void say(prog_t *g, int pct)
     g->fn(pct, g->ctx);
 }
 
+/* (its first bytes are here: a percentage from now on, 0 with no length given) */
 static void on_download(uint64_t done, uint64_t total, void *ctx)
 {
-    if (total) say(ctx, (int)(done * 90 / total));
+    say(ctx, total ? (int)(done * 90 / total) : 0);
 }
 
 typedef struct { FILE *f; sha256_t sum; uint64_t done, want; prog_t *g; int failed; } sink_t;
@@ -151,7 +153,7 @@ static int to_file(const void *data, size_t len, void *ctx)
 int pack_fetch(const char *dir, const pack_info_t *p, pack_progress_fn progress, void *ctx, const volatile int *abort)
 {
     char file[700], part[700], zipp[700];
-    prog_t g = {progress, ctx, -1};
+    prog_t g = {progress, ctx, PACK_CONNECTING - 1};
     if (!dir || !p) return PACK_ERR_WRITE;
     if (mkdir(dir, 0755) && errno != EEXIST) return PACK_ERR_WRITE;
     paths(dir, p, file, part, zipp, sizeof file);
@@ -161,13 +163,13 @@ int pack_fetch(const char *dir, const pack_info_t *p, pack_progress_fn progress,
     int64_t space = update_free_space(dir, NULL);
     if (space >= 0 && space < p->zip_size + p->size + (1 << 20)) return PACK_ERR_SPACE;
 
-    say(&g, 0);
+    say(&g, PACK_CONNECTING);
     int err = PACK_OK;
     char url[900];
     url_of(p, url, sizeof url);
     /* (its zip's size is the list's "about": twice it, and a megabyte, at most) */
     int64_t got = http_download_retry_cap(url, zipp, (uint64_t)p->zip_size * 2 + (1 << 20), on_download, &g, abort);
-    if (abort && *abort) err = PACK_ERR_CANCELLED;
+    if (flag_get(abort)) err = PACK_ERR_CANCELLED;
     else if (got == HTTP_ERR_FULL) err = PACK_ERR_SPACE;
     else if (got == HTTP_ERR_WRITE) err = PACK_ERR_WRITE;
     else if (got == HTTP_ERR_TOO_BIG) err = PACK_ERR_DAMAGED;
@@ -199,7 +201,7 @@ int pack_fetch(const char *dir, const pack_info_t *p, pack_progress_fn progress,
             char hex[65];
             sha256_final(&s.sum, digest);
             sha256_hex(digest, hex);
-            if (abort && *abort) err = PACK_ERR_CANCELLED;
+            if (flag_get(abort)) err = PACK_ERR_CANCELLED;
             else if (s.failed) err = PACK_ERR_WRITE;
             else if (!bad && s.done == s.want && !strcmp(hex, p->sha256)) err = PACK_OK;
         }
@@ -301,9 +303,9 @@ int packs_get(int i)
     reap();
     if (J.started || !J.dir[0]) { pthread_mutex_unlock(&J.mu); return -1; }
     J.job = i;
-    J.percent = 0;
+    J.percent = PACK_CONNECTING;
     J.failed = -1;
-    J.abort = 0;
+    flag_set(&J.abort, 0);
     atomic_store(&J.running, 1);
     /* (const away: the thread only reads it) */
     if (pthread_create(&J.th, NULL, job_thread, (void *)(uintptr_t)p)) {
@@ -323,7 +325,7 @@ int packs_get(int i)
 
 void packs_cancel(void)
 {
-    J.abort = 1;
+    flag_set(&J.abort, 1);
 }
 
 int packs_delete(int i)
@@ -356,7 +358,7 @@ unsigned packs_seq(void) { return atomic_load(&J.seq); }
 unsigned packs_gen(void) { return atomic_load(&J.gen); }
 int packs_busy(void) { return atomic_load(&J.running); }
 
-void packs_stop_ask(void) { J.abort = 1; }
+void packs_stop_ask(void) { flag_set(&J.abort, 1); }
 
 int packs_stop_wait(int ms)
 {

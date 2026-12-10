@@ -80,8 +80,9 @@ int main(void)
     CHECK(top && foot);
 
     /* ---- the owner's dark navy to purple-navy screen, down 200 px, in blocks of 4 rows (the
-     * pattern's): each block's colour, on average, the 24-bit colour at its place (within a
-     * fifth of a step; cut without the pattern it was up to a whole step under), and no block
+     * pattern's): each block's colour, on average, the 24-bit colour at its place (within 0.7
+     * of 255: the pattern dithers colours worked out in sixteenths of 8 bits; from LVGL's
+     * whole 8 bits it was 0.87 off, cut without the pattern up to a whole step), and no block
      * one flat colour where its colour falls between two of the panel's steps (a band) ---- */
     fade(0, 0, W, 200, 0, 0x2B1E4F, 0x07080F, LV_GRAD_DIR_VER);
     const int from[3] = {0x2B, 0x1E, 0x4F}, to[3] = {0x07, 0x08, 0x0F}, step[3] = {8, 4, 8};
@@ -108,12 +109,12 @@ int main(void)
             between += mixed;
             flat += mixed && lo == hi;
         }
-    CHECKF(worst <= 1.5, "blocks on average within 1.5 of 255 of their colour (worst %.2f)", worst);
+    CHECKF(worst <= 0.7, "blocks on average within 0.7 of 255 of their colour (worst %.2f)", worst);
     CHECKF(between > 20 && flat == 0, "%d of %d blocks between two steps in one flat colour", flat, between);
 
     /* ---- the coral to amber selection, a pill 300 x 38 across: its corners cut as before
      * (the screen's black outside the curve), its middle column by column on average the
-     * colour at its place ---- */
+     * colour at its place (within 0.8 of 255; from LVGL's 8 bits 0.99) ---- */
     fade(10, 20, 300, 38, LV_RADIUS_CIRCLE, 0xFF7A59, 0xFFC24B, LV_GRAD_DIR_HOR);
     CHECK(px(10, 20) == 0 && px(309, 20) == 0 && px(10, 57) == 0 && px(309, 57) == 0);
     CHECK(px(29, 20) != 0 && px(10, 39) != 0);                    /* (the curve's top and its left end) */
@@ -126,6 +127,6 @@ int main(void)
         double e = sum / 16 - want / 4;
         if (e > worst_h || -e > worst_h) worst_h = e > 0 ? e : -e;
     }
-    CHECKF(worst_h <= 1.5, "columns on average within 1.5 of 255 of their green (worst %.2f)", worst_h);
+    CHECKF(worst_h <= 0.8, "columns on average within 0.8 of 255 of their green (worst %.2f)", worst_h);
     return t_result();
 }

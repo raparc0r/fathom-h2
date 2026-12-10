@@ -24,6 +24,11 @@
 lv_font_t *ui_font_ttf(const void *ttf, size_t len, int px, const lv_font_t *fallback, int cache);
 /* A font ui_font_ttf made, given back (its glyph caches with it); nothing may draw with it any more. */
 void ui_font_ttf_free(const lv_font_t *font);
+/* Every font's table of character pairs given back (made again as each is next asked): at a change of theme */
+void ui_font_pairs_trim(void);
+size_t ui_font_pairs_bytes(void);   /* (the checks: what those tables hold now) */
+/* (the timing: how often a character and the next were answered from those kept, of all asked) */
+void ui_font_pair_stats(unsigned *hits, unsigned *asks);
 
 /* Character packs (ui/glyphpack.h): the characters no built-in font has, drawn
  * beforehand. ui_packs_dir: the folder whose glyphs-*.bin are used (NULL:
