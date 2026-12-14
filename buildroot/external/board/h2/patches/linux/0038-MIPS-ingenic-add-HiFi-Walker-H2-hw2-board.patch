@@ -1,0 +1,477 @@
+From: Fathom <fathom@localhost>
+Subject: [PATCH] MIPS: ingenic: add the HiFi Walker H2 hw2 board
+
+Board option and device tree for the H2 with the AXP192 PMU (hardware
+revision 2; stock firmware V1.4-V1.6). The button pins, the LCD power
+switch, the Bluetooth BT_REG_ON pin and the (sink-only) USB-C wiring
+differ from revision 4; the DAC, amplifier, backlight, SD card and
+scroll wheel are the same. Pin assignments from Rockbox's erosqnative
+port, hw1-hw3 paths.
+
+Signed-off-by: Fathom
+---
+diff -Naur a/arch/mips/boot/dts/ingenic/Makefile b/arch/mips/boot/dts/ingenic/Makefile
+--- a/arch/mips/boot/dts/ingenic/Makefile	2026-12-09 22:45:10.246725960 -0500
++++ b/arch/mips/boot/dts/ingenic/Makefile	2026-12-09 22:45:46.751239271 -0500
+@@ -5,4 +5,5 @@
+ dtb-$(CONFIG_JZ4780_CI20)	+= ci20.dtb
+ dtb-$(CONFIG_X1000_CU1000_NEO)	+= cu1000-neo.dtb
+ dtb-$(CONFIG_X1000_HIFIWALKER_H2)	+= hifiwalker-h2.dtb
++dtb-$(CONFIG_X1000_HIFIWALKER_H2_HW2)	+= hifiwalker-h2-hw2.dtb
+ dtb-$(CONFIG_X1830_CU1830_NEO)	+= cu1830-neo.dtb
+diff -Naur a/arch/mips/boot/dts/ingenic/hifiwalker-h2-hw2.dts b/arch/mips/boot/dts/ingenic/hifiwalker-h2-hw2.dts
+--- a/arch/mips/boot/dts/ingenic/hifiwalker-h2-hw2.dts	1969-12-31 19:00:00.000000000 -0500
++++ b/arch/mips/boot/dts/ingenic/hifiwalker-h2-hw2.dts	2026-12-09 22:45:46.751164728 -0500
+@@ -0,0 +1,438 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * HiFi Walker H2 digital audio player (AIGO Eros Q family, hardware rev 2):
++ * Ingenic X1000, 32 MiB RAM, AXP192 PMIC, ES9018K2M DAC.
++ *
++ * Hardware revision 2 is the H2 sold with stock firmware V1.4 to V1.6
++ * (V1.5 tested). It differs from revision 4 in the PMU (AXP192 at the same
++ * address), two button pins (Power PB7, Back PD5), the LCD power switch
++ * (PB14, which revision 4 uses for headphone detect), the Bluetooth
++ * BT_REG_ON pin (PC19) and the USB-C controller wiring (TCS1421 CFG1 only,
++ * so the port is a sink; no USB host). The DAC, amplifier, backlight, SD
++ * card and scroll wheel are wired as on revision 4.
++ *
++ * Pin assignments: from Rockbox's erosqnative port (hw1-hw3 paths).
++ */
++/dts-v1/;
++
++#include "x1000.dtsi"
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/input.h>
++#include <dt-bindings/clock/ingenic,sysost.h>
++#include <dt-bindings/clock/ingenic,x1000-cgu.h>
++
++/ {
++	compatible = "hifiwalker,h2-hw2", "ingenic,x1000";
++	model = "HiFi Walker H2 (hw2)";
++
++	/* the microSD card always mmc0 (mmcblk0), Wi-Fi mmc1 */
++	aliases {
++		mmc0 = &msc0;
++		mmc1 = &msc1;
++	};
++
++	memory {
++		device_type = "memory";
++		reg = <0x0 0x02000000>;
++	};
++
++	/* Kernel log and oops records that survive a reset (pstore) */
++	reserved-memory {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		ramoops@1f00000 {
++			compatible = "ramoops";
++			reg = <0x01f00000 0x18000>;
++			record-size = <0x8000>;
++			console-size = <0x8000>;
++		};
++	};
++
++	/*
++	 * Buttons: plain GPIOs, active low (Rockbox button-erosqnative.c,
++	 * hw1-hw3 pins). There is no blue LED: PB7 is the Power key here.
++	 */
++	keys {
++		compatible = "gpio-keys";
++
++		key-power {
++			label = "Power";
++			gpios = <&gpb 7 GPIO_ACTIVE_LOW>;
++			linux,code = <KEY_POWER>;
++			debounce-interval = <10>;
++			wakeup-source;
++		};
++		key-menu {
++			label = "Menu";
++			gpios = <&gpb 28 GPIO_ACTIVE_LOW>;
++			linux,code = <KEY_MENU>;
++			debounce-interval = <10>;
++		};
++		key-back {
++			label = "Back";
++			gpios = <&gpd 5 GPIO_ACTIVE_LOW>;
++			linux,code = <KEY_BACK>;
++			debounce-interval = <10>;
++		};
++		key-play {
++			label = "Play";
++			gpios = <&gpa 16 GPIO_ACTIVE_LOW>;
++			linux,code = <KEY_PLAYPAUSE>;
++			debounce-interval = <10>;
++		};
++		key-prev {
++			label = "Previous";
++			gpios = <&gpd 4 GPIO_ACTIVE_LOW>;
++			linux,code = <KEY_PREVIOUSSONG>;
++			debounce-interval = <10>;
++		};
++		key-next {
++			label = "Next";
++			gpios = <&gpc 24 GPIO_ACTIVE_LOW>;
++			linux,code = <KEY_NEXTSONG>;
++			debounce-interval = <10>;
++		};
++		key-volume-up {
++			label = "Volume up";
++			gpios = <&gpa 17 GPIO_ACTIVE_LOW>;
++			linux,code = <KEY_VOLUMEUP>;
++			debounce-interval = <10>;
++		};
++		key-volume-down {
++			label = "Volume down";
++			gpios = <&gpa 19 GPIO_ACTIVE_LOW>;
++			linux,code = <KEY_VOLUMEDOWN>;
++			debounce-interval = <10>;
++		};
++	};
++
++	/* Scroll wheel: quadrature on PB24 (A) / PB23 (B), as on hw4 */
++	wheel {
++		compatible = "rotary-encoder";
++		gpios = <&gpb 23 GPIO_ACTIVE_LOW>, <&gpb 24 GPIO_ACTIVE_HIGH>;
++		linux,axis = <REL_WHEEL>;
++		rotary-encoder,relative-axis;
++		rotary-encoder,steps-per-period = <2>;
++	};
++
++	/* Display and backlight */
++	backlight: backlight {
++		compatible = "pwm-backlight";
++		pwms = <&pwm 0 5000 0>;
++		brightness-levels = <0 255>;
++		num-interpolated-steps = <255>;
++		default-brightness-level = <58>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&pins_pwm0>;
++		status = "okay";
++	};
++
++	display@13050000 {
++		compatible = "ingenic,x1000-slcd";
++		reg = <0x13050000 0x100>;
++		interrupt-parent = <&intc>;
++		interrupts = <31>;	/* end of frame */
++		clocks = <&cgu X1000_CLK_LCD>;
++		clock-names = "lcd";
++		pinctrl-names = "default";
++		pinctrl-0 = <&pins_lcd>;
++		reset-gpios = <&gpb 13 GPIO_ACTIVE_HIGH>;	/* mipi_dbi: high = running */
++		cs-gpios = <&gpb 18 GPIO_ACTIVE_LOW>;
++		rd-gpios = <&gpb 16 GPIO_ACTIVE_LOW>;
++		backlight = <&backlight>;
++		ingenic,panel = "ili9342c";	/* hw2's panel; the driver reads its ID too */
++		status = "okay";
++	};
++
++	/*
++	 * Audio: X1000 I2S (clock provider, MCLK = 256 fs) -> ES9018K2M ->
++	 * headphone amplifier -> output switch -> headphone jack. The pins are
++	 * the same as hw4's (Rockbox gpio-target.h).
++	 */
++	hp_amp_vcc: regulator-hp-amp {
++		compatible = "regulator-fixed";
++		regulator-name = "hp-amp";
++		gpios = <&gpb 6 GPIO_ACTIVE_HIGH>;		/* HPAMP_POWER */
++		enable-active-high;
++		startup-delay-us = <10000>;
++	};
++
++	hp_amp: audio-amplifier-hp {
++		compatible = "simple-audio-amplifier";
++		enable-gpios = <&gpb 8 GPIO_ACTIVE_HIGH>;	/* HPAMP_SHDN: 1 = play */
++		VCC-supply = <&hp_amp_vcc>;
++		sound-name-prefix = "HP Amp";
++	};
++
++	out_switch: audio-amplifier-switch {
++		compatible = "simple-audio-amplifier";
++		enable-gpios = <&gpb 15 GPIO_ACTIVE_LOW>;	/* STEREOSW_MUTE: 1 = muted */
++		sound-name-prefix = "Out Switch";
++	};
++
++	sound {
++		compatible = "simple-audio-card";
++		simple-audio-card,name = "H2";
++		simple-audio-card,format = "i2s";
++		simple-audio-card,bitclock-master = <&cpu_dai>;
++		simple-audio-card,frame-master = <&cpu_dai>;
++		simple-audio-card,mclk-fs = <256>;
++		simple-audio-card,aux-devs = <&hp_amp>, <&out_switch>;
++		simple-audio-card,widgets = "Headphone", "Headphones";
++		simple-audio-card,routing =
++			"HP Amp INL", "OUTL",
++			"HP Amp INR", "OUTR",
++			"Out Switch INL", "HP Amp OUTL",
++			"Out Switch INR", "HP Amp OUTR",
++			"Headphones", "Out Switch OUTL",
++			"Headphones", "Out Switch OUTR";
++		status = "okay";
++
++		cpu_dai: simple-audio-card,cpu {
++			sound-dai = <&aic>;
++			system-clock-direction-out;
++		};
++
++		simple-audio-card,codec {
++			sound-dai = <&dac>;
++		};
++	};
++
++	/* microSD power switch; the bootloader already leaves it on */
++	vmmc: regulator-sd {
++		compatible = "regulator-fixed";
++		regulator-name = "sd-vcc";
++		regulator-min-microvolt = <3300000>;
++		regulator-max-microvolt = <3300000>;
++		gpio = <&gpb 10 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		regulator-always-on;
++	};
++
++	/* Bluetooth module power (stock BT_PWR), on only while Bluetooth is */
++	bt_vbat: regulator-bt {
++		compatible = "regulator-fixed";
++		regulator-name = "bt-vbat";
++		regulator-min-microvolt = <3300000>;
++		regulator-max-microvolt = <3300000>;
++		gpio = <&gpc 22 GPIO_ACTIVE_HIGH>;	/* BT_PWR */
++		enable-active-high;
++		startup-delay-us = <10000>;
++	};
++
++	/*
++	 * Wi-Fi: the hw4 board has WL_REG_ON on PC17 and BT_REG_ON on PC18;
++	 * hw2's BT_REG_ON is PC19 (Rockbox), so WL_REG_ON is probably PC18.
++	 * Unverified: keep MSC1 disabled until the pin is confirmed on the
++	 * player. (The rest of the module, 32 kHz clock on PB26 and BT_PWR,
++	 * is the same.)
++	 */
++	wifi_pwrseq: wifi-pwrseq {
++		compatible = "mmc-pwrseq-simple";
++		reset-gpios = <&gpc 18 GPIO_ACTIVE_LOW>;	/* WL_REG_ON (guess) */
++		clocks = <&rtc>;
++		clock-names = "ext_clock";
++		post-power-on-delay-ms = <200>;
++	};
++};
++
++&exclk {
++	clock-frequency = <24000000>;
++};
++
++&tcu {
++	/* TCU channel 0 to PWM for the backlight, as on hw4 */
++	ingenic,pwm-channels-mask = <0x0d>;
++};
++
++&pwm {
++	status = "okay";
++};
++
++&ost {
++	assigned-clocks = <&ost OST_CLK_EVENT_TIMER>, <&ost OST_CLK_GLOBAL_TIMER>;
++	assigned-clock-rates = <1500000>, <1500000>;
++};
++
++&msc0 {
++	status = "okay";
++
++	bus-width = <4>;
++	max-frequency = <50000000>;
++
++	pinctrl-names = "default";
++	pinctrl-0 = <&pins_msc0>;
++
++	cd-gpios = <&gpb 11 GPIO_ACTIVE_LOW>;
++	vmmc-supply = <&vmmc>;
++};
++
++&msc1 {
++	status = "disabled";		/* WL_REG_ON unconfirmed (see wifi_pwrseq) */
++
++	bus-width = <4>;
++	max-frequency = <25000000>;
++	non-removable;
++
++	pinctrl-names = "default";
++	pinctrl-0 = <&pins_msc1>;
++
++	vmmc-supply = <&bt_vbat>;
++	mmc-pwrseq = <&wifi_pwrseq>;
++};
++
++&otg_phy {
++	status = "okay";
++};
++
++/*
++ * hw2's TCS1421 has only CFG1 (PB30), left low by the bootloader: the port
++ * is a sink. No USB host (no USB DAC, no 5 V out), so peripheral only. The
++ * USB gadget (drive, network, serial, DAC) works as on hw4.
++ */
++&otg {
++	status = "okay";
++	dr_mode = "peripheral";
++};
++
++/* Hardware RNG */
++&rng {
++	status = "okay";
++};
++
++/*
++ * Bluetooth: the BCM4343A1 core on UART0 with flow control. hw2's BT_REG_ON
++ * is PC19 (Rockbox gpio-target.h); BT_PWR (PC22) and the 32 kHz sleep clock
++ * (PB26) are the same as hw4.
++ */
++&uart0 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&pins_uart0>;
++	uart-has-rtscts;
++	status = "okay";
++
++	bluetooth {
++		compatible = "brcm,bcm43438-bt";
++		max-speed = <1500000>;
++		shutdown-gpios = <&gpc 19 GPIO_ACTIVE_HIGH>;	/* BT_REG_ON (hw2) */
++		vbat-supply = <&bt_vbat>;
++		clocks = <&rtc>;
++		clock-names = "lpo";
++	};
++};
++
++&rtc {
++	#clock-cells = <0>;
++	pinctrl-names = "default";
++	pinctrl-0 = <&pins_rtc32k>;
++};
++
++/* AXP192 PMIC: battery, charger and jack detect (hw2) */
++&i2c2 {
++	clock-frequency = <400000>;
++	pinctrl-names = "default";
++	pinctrl-0 = <&pins_i2c2>;
++	status = "okay";
++
++	pmic@34 {
++		compatible = "x-powers,axp192-battery-ro";
++		reg = <0x34>;
++	};
++};
++
++/* AIC: I2S master for the external DAC */
++&aic {
++	pinctrl-names = "default";
++	pinctrl-0 = <&pins_i2s>;
++	ingenic,external-codec;
++	assigned-clocks = <&cgu X1000_CLK_I2SPLLMUX>, <&cgu X1000_CLK_I2S>;
++	assigned-clock-parents = <&cgu X1000_CLK_SCLKA>, <&cgu X1000_CLK_I2SPLL>;
++	status = "okay";
++};
++
++/* ES9018K2M DAC */
++&i2c1 {
++	clock-frequency = <400000>;
++	pinctrl-names = "default";
++	pinctrl-0 = <&pins_i2c1>;
++	status = "okay";
++
++	dac: dac@48 {
++		compatible = "ess,es9018k2m";
++		reg = <0x48>;
++		#sound-dai-cells = <0>;
++		power-gpios = <&gpb 12 GPIO_ACTIVE_HIGH>;
++		analog-power-gpios = <&gpb 9 GPIO_ACTIVE_HIGH>;
++	};
++};
++
++/*
++ * hw2 switches the LCD on with PB14 (hw4 uses that pin for headphone
++ * detect). Keep it on for the kernel's lifetime; the panel's reset is PB13.
++ */
++&gpb {
++	lcd-power-hog {
++		gpio-hog;
++		gpios = <14 GPIO_ACTIVE_HIGH>;
++		output-high;
++		line-name = "lcd-power";
++	};
++};
++
++&pinctrl {
++	pins_lcd: lcd {
++		function = "lcd";
++		groups = "lcd-8bit";
++		bias-disable;
++	};
++
++	pins_pwm0: pwm0 {
++		function = "pwm0";
++		groups = "pwm0";
++		bias-disable;
++	};
++
++	pins_i2c1: i2c1 {
++		function = "i2c1";
++		groups = "i2c1-data-c";
++		bias-pull-up;
++	};
++
++	pins_i2c2: i2c2 {
++		function = "i2c2";
++		groups = "i2c2-data";
++		bias-pull-up;
++	};
++
++	pins_i2s: i2s {
++		function = "i2s";
++		groups = "i2s-data-tx", "i2s-clk-txrx", "i2s-sysclk";
++		bias-disable;
++	};
++
++	pins_rtc32k: rtc32k {
++		function = "rtc32k";
++		groups = "rtc32k";
++		bias-disable;
++	};
++
++	pins_uart0: uart0 {
++		function = "uart0";
++		groups = "uart0-data", "uart0-hwflow";
++		bias-disable;
++	};
++
++	pins_msc0: msc0 {
++		function = "mmc0";
++		groups = "mmc0-1bit", "mmc0-4bit";
++		bias-disable;
++	};
++
++	pins_msc1: msc1 {
++		function = "mmc1";
++		groups = "mmc1-1bit", "mmc1-4bit";
++		bias-pull-up;
++	};
++};
+diff -Naur a/arch/mips/ingenic/Kconfig b/arch/mips/ingenic/Kconfig
+--- a/arch/mips/ingenic/Kconfig	2026-12-09 22:45:10.246725960 -0500
++++ b/arch/mips/ingenic/Kconfig	2026-12-09 22:45:46.751323994 -0500
+@@ -43,6 +43,10 @@
+ 	bool "HiFi Walker H2 (AIGO Eros Q, hw4) digital audio player"
+ 	select MACH_X1000
+ 
++config X1000_HIFIWALKER_H2_HW2
++	bool "HiFi Walker H2 (AIGO Eros Q, hw2) digital audio player"
++	select MACH_X1000
++
+ config X1830_CU1830_NEO
+ 	bool "YSH & ATIL CU1830 Module with Neo backplane"
+ 	select MACH_X1830

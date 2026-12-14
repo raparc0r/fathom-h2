@@ -35,3 +35,6 @@ uboot.bin
 /library-export/
 docker/.built
 __pycache__/
+
+# Local hw2 bring-up artifacts (bootloader, installer, jztool, SD image)
+/hw2-port/
