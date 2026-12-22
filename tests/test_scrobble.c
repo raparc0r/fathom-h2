@@ -401,9 +401,10 @@ int main(void)
     g_mode = M_OK;
     int unsaved_before = g_sent;
     pthread_mutex_unlock(&g_mu);
+    /* (the trap first: the scrobbler, woken every 100 ms here, would send the play before it on the H2) */
+    CHECK(t_db_exec(db, "CREATE TRIGGER no_done BEFORE UPDATE ON scrobbles BEGIN SELECT RAISE(FAIL, 'card'); END") == 0);
     library_played_heard(lib, 1, 0, (int64_t)time(NULL), 200000);
     library_plays_wait();
-    CHECK(t_db_exec(db, "CREATE TRIGGER no_done BEFORE UPDATE ON scrobbles BEGIN SELECT RAISE(FAIL, 'card'); END") == 0);
     scrob_send_now();
     WAIT_FOR((scrob_status(SCROB_LIBREFM, &st), !strcmp(st.problem, "Couldn't save on the card")));
     CHECK_STR(st.problem, "Couldn't save on the card");

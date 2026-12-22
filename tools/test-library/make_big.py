@@ -3,7 +3,7 @@
 # Additional terms under GPLv3 section 7: see LICENSE.
 """A big made-up library, for testing Fathom at sizes far beyond the owner's.
 
-    python3 tools/test-library/make_big.py DIR [SONGS]      # default 50000
+    python3 tools/test-library/make_big.py DIR [SONGS] [--long] [--empty]   # default 50000
 
 Writes DIR/Music/<Album artist>/<Album>/NN - Title.flac and a cover.jpg per
 album: about 11 songs an album, 3 albums an artist; some compilations (Various
@@ -12,6 +12,14 @@ genres, years, names with accents. Each song is one second of silence whose
 header gives it a realistic length (2 to 7 minutes), so the files are tiny but
 the library looks real; a cover is a 600x600 JPEG, as a scan meets them.
 Made the same each time (a fixed seed). Needs flac and sips (macOS).
+
+--long: names as long as real ones get (artists and albums of 40 to 80
+characters, songs of 40 to 60), and the other files rips leave beside the
+music: an EAC-style .cue (one FILE a song) and a .log for some albums, a
+booklet .pdf, a folder.jpg and an Artwork folder of scans for a few, lyrics
+(.lrc) beside some albums' songs. All made-up names.
+--empty: every file empty (only the names count: for measuring a listing;
+no flac or sips needed, and quick). The songs then can't be read.
 """
 import os
 import random
@@ -49,6 +57,17 @@ def artist(r):
 def title(r):
     n = r.randint(1, 4)
     return ' '.join(r.choice(WORDS) for _ in range(n))
+
+
+def long_name(r, lo, hi, words=None):
+    """Words until the name is lo to hi characters long."""
+    out = ''
+    while len(out) < lo:
+        w = r.choice(words or WORDS) if r.random() < 0.7 else name(r, 2, 4)
+        out = (out + ' ' + w).strip()
+        if r.random() < 0.08:
+            out += r.choice([' &', ',', ' and the', ' of the', ' -', ' feat.'])
+    return out[:hi].rstrip(' ,&-.')
 
 
 def safe(s):
@@ -137,22 +156,36 @@ def covers(tmp, n):
     return out
 
 
+def write(path, data):
+    with open(path, 'wb') as f:
+        f.write(data)
+
+
 def main():
-    root = sys.argv[1]
-    want = int(sys.argv[2]) if len(sys.argv) > 2 else 50000
+    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+    longn = '--long' in sys.argv
+    empty = '--empty' in sys.argv
+    root = args[0]
+    want = int(args[1]) if len(args) > 1 else 50000
     r = random.Random(42)
     music = os.path.join(root, 'Music')
     os.makedirs(music, exist_ok=True)
-    with tempfile.TemporaryDirectory() as tmp:
-        si, frames = base_frames(tmp)
-        jpgs = covers(tmp, 40)
-    songs = albums = 0
-    artists = [artist(r) for _ in range(max(1, want // 33))]
+    if empty:
+        si = frames = None
+        jpgs = [b'']
+    else:
+        with tempfile.TemporaryDirectory() as tmp:
+            si, frames = base_frames(tmp)
+            jpgs = covers(tmp, 40)
+    songs = albums = others = 0
+    make_artist = (lambda: long_name(r, 40, 80)) if longn else (lambda: artist(r))
+    make_title = (lambda lo, hi: long_name(r, lo, hi)) if longn else (lambda lo, hi: title(r))
+    artists = [make_artist() for _ in range(max(1, want // 33))]
     guests = [artist(r) for _ in range(300)]
     while songs < want:
         comp = r.random() < 0.08
         aa = 'Various Artists' if comp else r.choice(artists)
-        album = title(r)
+        album = make_title(40, 80)
         year = str(r.randint(1960, 2025))
         genre = r.choice(GENRES)
         discs = 2 if r.random() < 0.06 else 1
@@ -160,13 +193,29 @@ def main():
         if os.path.exists(d):
             continue
         os.makedirs(d)
-        open(os.path.join(d, 'cover.jpg'), 'wb').write(jpgs[albums % len(jpgs)])
+        write(os.path.join(d, 'cover.jpg'), jpgs[albums % len(jpgs)])
         albums += 1
+        # (what rips leave beside the music, by chance, the same each time)
+        sheet = longn and r.random() < 0.25
+        log = longn and r.random() < 0.3
+        lyrics = longn and r.random() < 0.15
+        if longn and r.random() < 0.1:
+            write(os.path.join(d, 'Booklet.pdf'), b'' if empty else b'%PDF-1.4\n% made-up booklet\n%%EOF\n')
+            others += 1
+        if longn and r.random() < 0.15:
+            write(os.path.join(d, 'folder.jpg'), jpgs[(albums + 7) % len(jpgs)])
+            others += 1
+        if longn and r.random() < 0.08:
+            os.makedirs(os.path.join(d, 'Artwork'))
+            for scan in ('Front.jpg', 'Back.jpg', 'Disc.jpg', 'Inlay.jpg'):
+                write(os.path.join(d, 'Artwork', scan), jpgs[(albums + len(scan)) % len(jpgs)])
+                others += 1
+        names = []
         for disc in range(1, discs + 1):
             for n in range(1, r.randint(6, 16) + 1):
                 if songs >= want:
                     break
-                t = title(r)
+                t = make_title(40, 60)
                 a = r.choice(artists) if comp else aa
                 if not comp and r.random() < 0.05:
                     a += ' feat. ' + r.choice(guests)
@@ -175,9 +224,24 @@ def main():
                 if discs > 1:
                     tags.append(('DISCNUMBER', str(disc)))
                 fn = ('%d-%02d' % (disc, n) if discs > 1 else '%02d' % n) + ' - ' + safe(t) + '.flac'
-                open(os.path.join(d, fn), 'wb').write(flac(si, frames, r.randint(120, 420), tags))
+                seconds = r.randint(120, 420)          # (drawn either way: --empty names the same files)
+                write(os.path.join(d, fn), b'' if empty else flac(si, frames, seconds, tags))
+                names.append((fn, t))
                 songs += 1
-    print('%d songs, %d albums, %d album artists in %s' % (songs, albums, len(artists), music))
+                if lyrics:
+                    write(os.path.join(d, fn[:-5] + '.lrc'), ('[00:01.00]%s\n' % t).encode('utf-8'))
+                    others += 1
+        stem = safe(aa + ' - ' + album)
+        if sheet and names:
+            cue = 'PERFORMER "%s"\nTITLE "%s"\n' % (aa, album)
+            for k, (fn, t) in enumerate(names):
+                cue += 'FILE "%s" WAVE\n  TRACK %02d AUDIO\n    TITLE "%s"\n    INDEX 01 00:00:00\n' % (fn, k + 1, t)
+            write(os.path.join(d, stem + '.cue'), cue.encode('utf-8'))
+            others += 1
+        if log:
+            write(os.path.join(d, stem + '.log'), b'' if empty else b'Made-up rip log\n')
+            others += 1
+    print('%d songs, %d albums, %d album artists, %d other files in %s' % (songs, albums, len(artists), others, music))
 
 
 main()

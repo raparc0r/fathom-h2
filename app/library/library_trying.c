@@ -193,6 +193,30 @@ void library_trying(const char *what, int *fd, const char *text)
     }
 }
 
+void library_trying_pause(const char *what, int *fd)
+{
+    char p[400];
+    if (g_trying_dir[0]) {
+        if (*fd >= 0) close(*fd);
+        *fd = -1;
+        note_path(g_trying_dir, RAM_PRE, what, "", p, sizeof p);
+        unlink(p);
+    }
+    /* The run's mark on the card goes too, made again by the next item: the
+     * player killed now (a scan's next listing, short of memory) or the H2
+     * going down isn't a file read; left, the next start took it for the H2
+     * going down while reading, and noted every file on the card first (40
+     * minutes for 30,000 songs on the H2, where 44,000 take 8). A careful run
+     * stays careful (k->careful), its "once" (.1) kept. */
+    struct keep *k = keep_slot(what);
+    if (!k || !k->marked) return;
+    if (k->fd >= 0) close(k->fd);
+    k->fd = -1;
+    note_path(g_keep_dir, KEEP_PRE, what, "", p, sizeof p);
+    if (unlink(p) == 0) dir_sync(g_keep_dir);
+    k->marked = 0;
+}
+
 void library_trying_done(const char *what, int *fd)
 {
     char p[400];

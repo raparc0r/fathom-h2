@@ -94,6 +94,21 @@ start)
                 continue
             fi
             echo "fathom-player exited ($rc), restarting" >> $log
+            # Killed (128 and the signal's number: 137 is the kernel's
+            # out-of-memory killer, which says nothing in the log itself): the
+            # log's end kept on the card at once, the first time only while
+            # this loop runs (an H2's start, or a card put back), so a player
+            # killed over and over writes it once. It was kept only after five
+            # exits within 20 s, and a player killed later in each run (a
+            # library scan, minutes in) was started again for ever with
+            # nothing on the card to say why. (Noted as kept once it is: with
+            # the card's folder not there, the next kill tries again.)
+            if [ $rc -gt 128 ] && [ -z "${killed:-}" ]; then
+                if tail -c 16384 $log > /mnt/sd/fathom/player-crash.log 2>/dev/null; then
+                    killed=1
+                    sync
+                fi
+            fi
             trim_logs
             # It can't start (gone within 20 s, five times running): its log is
             # kept on the card for whoever looks, once, and it's tried every

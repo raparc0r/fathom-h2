@@ -15,7 +15,8 @@
 #               player's to cut while it runs), and cuts them at each exit;
 #               an update's new player that can't start (fathom/player-new)
 #               replaced by the one before, unless it has begun bringing the
-#               library up to date
+#               library up to date; a player killed (the kernel out of
+#               memory) has its log kept on the card at once, once
 #   sh tests/test_startup.sh           (under dash too, when there is one)
 set -u
 . "$(dirname "$0")/lib.sh"
@@ -267,6 +268,41 @@ touch $T/st/minute
 echo 1 > $T/st/player.exit
 until_ '[ -f $T/st/poweroff ]'
 check "on battery, 10 minutes of tries: switched off" '[ -f $T/st/poweroff ] && [ $(runs) -eq 25 ] && [ ! -e $CO ]'
+
+# 19b. Killed (137: the kernel out of memory), after a long run each time: the log kept on the card
+# at once, and only the first time (a player killed again and again writes it once); an exit
+# of its own keeps nothing
+CRASH=$R/mnt/sd/fathom/player-crash.log
+fresh; player; started
+echo "150.00 90.00" > $R/proc/uptime
+exits 1 2
+check "an exit of its own: nothing kept on the card" '[ ! -e $CRASH ]'
+echo "300.00 90.00" > $R/proc/uptime
+kill -9 "$(cat $T/st/player.pid)"
+until_ '[ $(runs) -eq 3 ]'
+check "killed: the log kept on the card at once" '[ $(runs) -eq 3 ] && grep -q "exited (137)" $CRASH && [ -f $T/st/syncs ]'
+echo seen > $CRASH
+echo "450.00 90.00" > $R/proc/uptime
+kill -9 "$(cat $T/st/player.pid)"
+until_ '[ $(runs) -eq 4 ]'
+check "...killed again: kept the first time only" '[ $(runs) -eq 4 ] && [ "$(cat $CRASH)" = seen ] && [ $(grep -c "exited (137)" $LOG) -eq 2 ]'
+check "...and started again with no wait (long runs)" '[ $(count $T/st/sleeps.2) -eq 0 ]'
+$SH $T/S90fathom stop
+# 19c. Killed with the log not written to the card (here a folder in its place; on the H2 the
+# card not mounted yet): nothing kept, and the next kill keeps it (it was taken as kept, and no
+# later kill in that run wrote one)
+fresh; player; started
+mkdir $CRASH
+echo "300.00 90.00" > $R/proc/uptime
+kill -9 "$(cat $T/st/player.pid)"
+until_ '[ $(runs) -eq 2 ]'
+check "killed, the log not written: nothing kept" '[ $(runs) -eq 2 ] && [ -d $CRASH ]'
+rmdir $CRASH
+echo "450.00 90.00" > $R/proc/uptime
+kill -9 "$(cat $T/st/player.pid)"
+until_ '[ $(runs) -eq 3 ]'
+check "...killed again, the folder back: the log kept" '[ $(runs) -eq 3 ] && grep -q "exited (137)" $CRASH'
+$SH $T/S90fathom stop
 
 # --- an update's new player that can't start (fathom/player-new) ---
 # The one before: the same stand-in, saying "old" where the new one says "run"

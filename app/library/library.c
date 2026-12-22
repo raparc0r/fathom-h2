@@ -656,6 +656,9 @@ void library_close(library_t *lib)
 
 /* ---------- scanning ---------- */
 
+/* (an entry a file: 32 bytes on the H2, library_int.h says why; the H2's build checks) */
+_Static_assert(sizeof(void *) != 4 || sizeof(pent_t) == 32, "a listing's entry is 32 bytes on a 32-bit system");
+
 /* tags_v: 1 = the composer read; 2 = and the tags looked at for a CUE sheet */
 #define TAGS_V 2
 enum { ST_NEW, ST_SAME, ST_LOOK, ST_CHANGED };   /* not in it; as it is, nothing to do (tid); in it, look again; other date or size */
@@ -694,9 +697,12 @@ static char *pa_dup(pathvec_t *pv, const char *p)
 }
 
 /* A name no longer needed (its entry's p is cleared): its block goes when it was the last in it */
+static void held_sub(pathvec_t *pv, size_t n);
+
 static void pa_drop(pathvec_t *pv, pent_t *e)
 {
     if (!e->p) return;
+    held_sub(pv, strlen(e->p) + 1);
     pa_chunk_t *c = (pa_chunk_t *)((uintptr_t)e->p & ~(uintptr_t)(PA_CHUNK - 1));
     e->p = NULL;
     if (--c->live > 0 || c == pv->names) return;     /* (the one being filled stays) */
@@ -707,10 +713,244 @@ static void pa_drop(pathvec_t *pv, pent_t *e)
 
 static int known_same(struct known *k, const char *p, const struct stat *st);
 
+/* What a scan's lists hold now and the most they held (bytes: each entry,
+ * its name, and the known table below): library_scan_peak. Counted as they
+ * grow, not asked of the allocator: the same on the Mac as on the H2 (but
+ * for an entry's size), and what's measured is what the lists keep, not how
+ * the C library lays it out. */
+static _Thread_local struct { size_t now, most; } t_held;
+
+static void held_add(pathvec_t *pv, size_t n)
+{
+    if (pv) pv->bytes += n;
+    t_held.now += n;
+    if (t_held.now > t_held.most) t_held.most = t_held.now;
+}
+
+static void held_sub(pathvec_t *pv, size_t n)
+{
+    if (pv) pv->bytes -= n;
+    t_held.now = t_held.now > n ? t_held.now - n : 0;
+}
+
+/* ---------- a listing held to a size ----------
+ * A scan held every new file's entry and name from the listing until its
+ * songs were read: on a first scan, every file on the card. Measured on the
+ * H2, 50,000 songs with short names: the player's high-water mark 11.4 MB,
+ * reached at the end of the listing, with 1.8 MB of the system's left; a
+ * card of real rips (names three times as long, covers, scans, sheets) needs
+ * 60 % more (tools/fathom-scan, make_big.py --long), and the player was
+ * killed for want of memory, before anything was written: at every start
+ * again, listing the whole card each time.
+ * So the lists may hold `budget` bytes, less the library's table of songs
+ * (known_build: 21 bytes a song, those of the rounds before included; half
+ * the budget at least is the lists'). Past it, the music is sorted and the
+ * files that come last in path order are let go: the scan keeps the first
+ * ones, up to three quarters of it, and files listed after that one (the
+ * cut) are left for later. The scan reads and writes the songs it kept (a
+ * round), then lists the folder again: those are in the library now, ticked
+ * off by the table without their names, and the next ones are kept, up to
+ * the next cut. A round with nothing left is the scan as it always was, and
+ * does what needs the whole listing (what's gone, the groups, playlists,
+ * covers). Rounds come in path order, as a first scan's songs must to be
+ * grouped as they're added (direct_track).
+ * Images are only wanted for the covers, made in the last round: no names,
+ * a number for each folder that has any (imgnotes_t, 16 bytes), counted in
+ * the budget; every round makes them, the last one's are used.
+ * Files from before the round's start (lo) that aren't the library's tracks
+ * (unreadable, or split by a sheet) are held by name in every round (the
+ * last one's sheets and what's gone need them), not read again (kept_before
+ * in scan_once); the music after them is a quarter of the budget at least,
+ * so the rounds always move on. */
+#define LIB_PATH_MAX 1023                  /* (the longest path the library holds: path_too_long says why) */
+
+typedef struct listcut {
+    size_t budget;              /* bytes the lists may hold, with the table (0: no limit) */
+    size_t first;               /* the budget the scan started with (listcut_short: back up to it) */
+    size_t table;               /* of it, the known table's this round */
+    pathvec_t *music, *images;
+    char lo[LIB_PATH_MAX + 1];  /* the round before's cut: files up to it were read then ("": the first round) */
+    char cut[LIB_PATH_MAX + 1]; /* this round's ("": none so far): files after it are the next round's, and a round
+                                 * with one isn't the last */
+    int left;                   /* music files left for the next round */
+    size_t look_at;             /* (the music's bytes at which it's looked at again: no cut was possible) */
+    int told;                   /* (files from before held said in the log, this round) */
+    int pushes;                 /* (files listed: memory looked at every LIST_LOOK_EVERY) */
+} listcut_t;
+
+/* The first entry of a sorted list after `p` */
+static int pv_upper(const pathvec_t *pv, const char *p)
+{
+    int lo = 0, hi = pv->n;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (strcmp(pv->v[mid].p, p) <= 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+/* Entry e let go: its name, and its place's size (the caller closes the gap) */
+static void pv_drop(pathvec_t *pv, pent_t *e)
+{
+    pa_drop(pv, e);
+    held_sub(pv, sizeof *e);
+}
+
+/* What the lists may hold this round: the budget less the table, half of it at least */
+static size_t listcut_room(const listcut_t *lc)
+{
+    return lc->table < lc->budget / 2 ? lc->budget - lc->table : lc->budget / 2;
+}
+
+/* A listing begins (a round's, or the slow walk's after the quick one gave
+ * way): nothing cut yet */
+static void listcut_begin(listcut_t *lc, pathvec_t *pv, pathvec_t *iv, size_t table)
+{
+    lc->music = pv;
+    lc->images = iv;
+    lc->cut[0] = '\0';
+    lc->left = lc->told = 0;
+    lc->look_at = 0;
+    lc->table = table;
+    pv->cut = iv->cut = lc;
+}
+
+/* The lists over the budget: the music sorted, those after the cut let go */
+static void listcut_trim(listcut_t *lc)
+{
+    pathvec_t *m = lc->music, *im = lc->images;
+    size_t room = listcut_room(lc);
+    if (!lc->budget || m->bytes + (im ? im->bytes : 0) <= room) return;
+    /* (little music: this can be the last round, its images held all the same) */
+    if (m->bytes <= room / 4 || m->bytes < lc->look_at) return;
+    qsort(m->v, (size_t)m->n, sizeof *m->v, cmp_pent);
+    int least = lc->lo[0] ? pv_upper(m, lc->lo) : 0;   /* (from before the round: held) */
+    size_t sum = 0;
+    for (int i = 0; i < least; i++) sum += sizeof *m->v + strlen(m->v[i].p) + 1;
+    if (sum > room / 2 && !lc->told) {
+        lc->told = 1;
+        fprintf(stderr, "library: the listing holds %d files from before by name (unreadable, or split by a sheet): %zu KB\n",
+                least, sum / 1024);
+    }
+    /* the music after them: up to three quarters of the room with them, a quarter at least */
+    size_t room_new = sum + room / 4 < room / 4 * 3 ? room / 4 * 3 - sum : room / 4, got = 0;
+    int k = least;
+    while (k < m->n && (k == least || got + sizeof *m->v + strlen(m->v[k].p) + 1 <= room_new))
+        got += sizeof *m->v + strlen(m->v[k++].p) + 1;
+    if (k >= m->n) {                    /* (none to leave: this may be the last round) */
+        lc->look_at = m->bytes + room / 8;
+        return;
+    }
+    snprintf(lc->cut, sizeof lc->cut, "%s", m->v[k - 1].p);
+    lc->left += m->n - k;
+    for (int i = k; i < m->n; i++) pv_drop(m, &m->v[i]);
+    m->n = k;
+}
+
+/* What a listing may hold (struct listcut), in bytes: the memory the system
+ * has available as the scan starts less 3 MB, 4 MB at most, 256 KB at least.
+ * Measured on the H2 (44,000 long names, 0.29.0): with under 1 MB available
+ * the kernel wasn't killing the player but taking back its code's pages and
+ * reading them again from the card, 160 times a second, for as long as it
+ * listed (13 minutes and not done): the screen still, the player not even
+ * answering. So the listing keeps the system 3 MB (LIST_RESERVE_KB): it
+ * looks at what's available every 256 files (110 us a look on the H2), and
+ * under that halves its budget, again each time, down to the least, and
+ * doubles it back with that much to spare again (listcut_short). And half what the last listing was let hold if the
+ * player stopped during it (killed: the note "list" left in RAM,
+ * library_trying), again each time, down to the least. */
+#define LIST_MAX_KB 4096
+#define LIST_LEAST_KB 256
+#define LIST_RESERVE_KB 3072
+#define LIST_LOOK_EVERY 256
+#define LIST_NOTE "the music folder's listing, held to "
+static long g_test_list_kb;
+static long (*g_test_avail)(void);
+static int g_test_cancel_round;
+void library_test_cancel_round(int round) { g_test_cancel_round = round; }
+static int g_test_stop_after_comp;                 /* (tests: a stop just after compilations are merged) */
+void library_test_stop_after_comp(int on) { g_test_stop_after_comp = on; }
+static int g_tags_reads;                           /* (tests: the files whose tags the last scan read) */
+int library_test_tags_reads(void) { return g_tags_reads; }
+static char g_test_push_fail[256];                 /* (tests: files a round's listing fails to note) */
+static int g_test_push_round, g_list_round;
+void library_test_push_fail(const char *part, int round)
+{
+    snprintf(g_test_push_fail, sizeof g_test_push_fail, "%s", part ? part : "");
+    g_test_push_round = round;
+}
+
+void library_test_list_budget(long kb) { g_test_list_kb = kb; }
+void library_test_mem_available(long (*fn)(void)) { g_test_avail = fn; }
+
+static long list_avail(void) { return g_test_avail ? g_test_avail() : mem_available_kb(); }
+
+/* (tests: a few files a round) */
+static long list_least(void) { return g_test_list_kb > 0 ? 1 : LIST_LEAST_KB; }
+
+static size_t list_budget(void)
+{
+    long kb = g_test_list_kb, least = list_least();
+    if (kb <= 0) {
+        long avail = list_avail();
+        kb = avail > 0 ? avail - LIST_RESERVE_KB : LIST_MAX_KB;
+        if (kb > LIST_MAX_KB) kb = LIST_MAX_KB;
+    }
+    char was[256];
+    const char *at;
+    if (trying_left("list", was, sizeof was) && (at = strstr(was, LIST_NOTE))) {
+        long died = atol(at + strlen(LIST_NOTE));
+        if (died > 0 && died / 2 < kb) kb = died / 2;
+        if (kb < least) kb = least;
+        fprintf(stderr, "library: the player stopped during the last listing (held to %ld KB): this one is held to %ld KB\n",
+                died, kb);
+    }
+    if (kb < least) kb = least;
+    return (size_t)kb * 1024;
+}
+
+/* Every LIST_LOOK_EVERY files listed: the system short of memory (under
+ * LIST_RESERVE_KB available), the budget halved from here (this round's and
+ * the next ones'), again at each look, down to the least; with the budget's
+ * worth to spare over the line again, doubled, again at each look, up to
+ * what the scan started with. (Halved to half what was held, one low
+ * reading early in a first scan left the whole scan at the least: rounds of
+ * a few hundred songs, each listing the whole card.) */
+static void listcut_short(listcut_t *lc)
+{
+    long avail = list_avail();
+    if (avail < 0 || !lc->budget) return;
+    size_t to = lc->budget, least = (size_t)list_least() * 1024;
+    if (avail < LIST_RESERVE_KB) to = lc->budget / 2 > least ? lc->budget / 2 : least;
+    else if ((size_t)(avail - LIST_RESERVE_KB) * 1024 >= lc->budget && lc->budget < lc->first)
+        to = lc->budget * 2 < lc->first ? lc->budget * 2 : lc->first;
+    if (to == lc->budget) return;
+    fprintf(stderr, "library: %ld KB of memory available while listing: the listing held to %zu KB from here\n", avail,
+            to / 1024);
+    lc->budget = to;
+    lc->look_at = 0;
+}
+
+static int imgnotes_add(pathvec_t *pv, const char *p, const struct stat *st);
+
 static int pv_push(pathvec_t *pv, const char *p, const struct stat *st)
 {
+    listcut_t *lc = pv->cut;
+    if (pv->notes) {                                 /* (an image: no name kept) */
+        if (lc && ++lc->pushes % LIST_LOOK_EVERY == 0) listcut_short(lc);
+        return imgnotes_add(pv, p, st);
+    }
     /* (in the library as it is: noted there, its name not kept) */
     if (pv->known && st && known_same(pv->known, p, st)) return 0;
+    if (g_test_push_fail[0] && g_list_round == g_test_push_round && strstr(p, g_test_push_fail)) {
+        pv->failed = 1;                              /* (tests: as out of memory) */
+        return -1;
+    }
+    if (lc && lc->cut[0] && strcmp(p, lc->cut) > 0) {   /* (the next round's) */
+        lc->left++;
+        return 0;
+    }
     pent_t *nv = vec_room(pv->v, pv->n, &pv->cap, 1024, sizeof *nv);
     if (!nv) { pv->failed = 1; return -1; }
     pv->v = nv;
@@ -722,6 +962,11 @@ static int pv_push(pathvec_t *pv, const char *p, const struct stat *st)
     e->cue = -1;
     if (!e->p) { pv->failed = 1; return -1; }
     pv->n++;
+    held_add(pv, sizeof *e + strlen(e->p) + 1);
+    if (lc) {
+        if (++lc->pushes % LIST_LOOK_EVERY == 0) listcut_short(lc);
+        listcut_trim(lc);
+    }
     return 0;
 }
 
@@ -748,6 +993,7 @@ static int file_kind(const char *path)
 
 static void pv_free(pathvec_t *pv)
 {
+    held_sub(NULL, pv->bytes);
     for (pa_chunk_t *c = pv->names, *next; c; c = next) {
         next = c->next;
         free(c);
@@ -756,9 +1002,13 @@ static void pv_free(pathvec_t *pv)
     memset(pv, 0, sizeof *pv);
 }
 
-/* A scan's four lists (music, playlists, sheets, images) freed */
+static void imgnotes_reset(struct imgnotes *in);
+
+/* A scan's four lists (music, playlists, sheets, images) freed (the images'
+ * notes emptied, and no longer the list's) */
 static void lists_free(pathvec_t *pv, pathvec_t *plv, pathvec_t *cv, pathvec_t *iv)
 {
+    if (iv->notes) imgnotes_reset(iv->notes);
     pv_free(pv);
     pv_free(plv);
     pv_free(cv);
@@ -784,6 +1034,29 @@ int idset_has(const idset_t *s, int64_t id)
 {
     size_t byte = (size_t)(id >> 3);
     return id > 0 && byte < s->cap && (s->bits[byte] >> (id & 7)) & 1;
+}
+
+static void idset_del(idset_t *s, int64_t id)
+{
+    size_t byte = (size_t)(id >> 3);
+    if (id > 0 && byte < s->cap) s->bits[byte] &= (unsigned char)~(1u << (id & 7));
+}
+
+/* Every id of `from` added to `into` (no memory for them: into->failed, and
+ * then nothing is taken for gone) */
+static void idset_merge(idset_t *into, const idset_t *from)
+{
+    if (from->failed) into->failed = 1;
+    size_t last = from->cap;
+    while (last && !from->bits[last - 1]) last--;
+    if (into->cap < last) {
+        unsigned char *nb = realloc(into->bits, last);
+        if (!nb) { into->failed = 1; return; }
+        memset(nb + into->cap, 0, last - into->cap);
+        into->bits = nb;
+        into->cap = last;
+    }
+    for (size_t k = 0; k < last; k++) into->bits[k] |= from->bits[k];
 }
 
 /* A prepared statement run again with ?1 = id: the step's result (no caller
@@ -813,9 +1086,15 @@ static void idset_store(sqlite3_stmt *ins, const idset_t *set)
  * ticked off by its id and its name is never kept. Only the others (new,
  * changed, or to be looked at again) go into the scan's lists, as before.
  *
- * Not when the library has CUE sheets or files split by one (a sheet names
- * music files, which are then looked for in the list), and given up, the
- * folder listed again the old way, if the listing turns up a sheet.
+ * CUE sheets: a file split by one, or set aside as unreadable, has a row in
+ * `cues` and no track of its own path, so it is never ticked off: it's held
+ * by name, as a sheet's files must be to be found (cue_claim). Only a sheet
+ * that is new or changed can make a song that was a track of its own a split
+ * one: the songs in its folder that were ticked off are put back in the list
+ * by name (known_sheets). (The table was not made at all for a library with
+ * any sheet, split file or unreadable file, and given up when the listing
+ * turned up a sheet: a rescan of 90 GB of rips with their .cue files held
+ * every name again, as much as a first scan.)
  * A file is taken for one the library has only if the 64-bit hash of its
  * whole path, its date and its size all match a track's: a new or changed
  * file can't be missed short of that. Two tracks with the same hash: neither
@@ -829,6 +1108,8 @@ typedef struct known {
     idset_t same;           /* found as they are: their ids */
     int n_same;
     uint64_t sum, count;    /* ...and their part of the listing's signature (listing_sig) */
+    size_t bytes;           /* what it takes (t_held) */
+    int sheets_failed;      /* known_sheets couldn't look: the folder is listed again the old way */
 } known_t;
 
 static int g_known = 1;
@@ -839,6 +1120,113 @@ static int cue_in_tags(const char *path);
 #define SIG_SEED FNV64_START
 #define SIG_MIX 0x9E3779B97F4A7C15ULL
 
+static int cmp_u64(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+/* ---------- the images, as the covers need them (imgnotes_t) ---------- */
+static int cmp_imgcur(const void *a, const void *b)
+{
+    return strcmp(((const struct imgcur *)a)->name, ((const struct imgcur *)b)->name);
+}
+
+static int cmp_imgnote(const void *a, const void *b)
+{
+    uint64_t x = ((const imgnote_t *)a)->dir, y = ((const imgnote_t *)b)->dir;
+    return x < y ? -1 : x > y;
+}
+
+static uint64_t imgnotes_dir(const char *dir) { return fnv64(FNV64_START, dir, strlen(dir)); }
+
+/* The folder whose images came in: its number, made as images_sig made it
+ * from the names (in name order, only those right in the folder) */
+static void imgnotes_close(pathvec_t *pv)
+{
+    imgnotes_t *in = pv->notes;
+    if (!in->ncur) return;
+    qsort(in->cur, (size_t)in->ncur, sizeof *in->cur, cmp_imgcur);
+    uint64_t sig = 0;
+    for (int i = 0; i < in->ncur; i++) {
+        const struct imgcur *c = &in->cur[i];
+        sig = fnv64(sig ^ FNV64_START, c->name, strlen(c->name));
+        sig = fnv64(sig, &c->size, sizeof c->size);
+        sig = fnv64(sig, &c->mtime, sizeof c->mtime);
+        held_sub(pv, sizeof *c + strlen(c->name) + 1);
+        free(c->name);
+    }
+    in->ncur = 0;
+    imgnote_t *nv = vec_room(in->v, in->n, &in->cap, 64, sizeof *nv);
+    if (!nv) { in->failed = pv->failed = 1; return; }
+    in->v = nv;
+    in->v[in->n++] = (imgnote_t){imgnotes_dir(in->dir), sig};
+    held_add(pv, sizeof *nv);
+}
+
+static int imgnotes_add(pathvec_t *pv, const char *p, const struct stat *st)
+{
+    imgnotes_t *in = pv->notes;
+    int64_t mtime = st ? (int64_t)st->st_mtime : 0, size = st ? (int64_t)st->st_size : 0;
+    /* (its share of the listing's signature, as listing_sig counted it from the list: the third) */
+    uint64_t h = fnv64(SIG_SEED + 2, p, strlen(p));
+    h = fnv64(h, &mtime, sizeof mtime);
+    h = fnv64(h, &size, sizeof size);
+    in->sum += h * SIG_MIX;
+    in->count++;
+    const char *slash = strrchr(p, '/');
+    size_t dl = slash ? (size_t)(slash - p) : 0;
+    if (dl >= sizeof in->dir) { in->failed = pv->failed = 1; return -1; }
+    if (in->ncur && (strlen(in->dir) != dl || strncmp(in->dir, p, dl))) imgnotes_close(pv);
+    if (!in->ncur) {
+        memcpy(in->dir, p, dl);
+        in->dir[dl] = '\0';
+    }
+    struct imgcur *nc = vec_room(in->cur, in->ncur, &in->ccur, 16, sizeof *nc);
+    if (!nc) { in->failed = pv->failed = 1; return -1; }
+    in->cur = nc;
+    const char *name = slash ? slash + 1 : p;
+    char *nm = strdup(name);
+    if (!nm) { in->failed = pv->failed = 1; return -1; }
+    in->cur[in->ncur++] = (struct imgcur){nm, size, mtime};
+    held_add(pv, sizeof *nc + strlen(name) + 1);
+    return 0;
+}
+
+/* The listing ended: the last folder's number, and the numbers in order. A
+ * folder whose images came in two parts (not expected of any walk) has the
+ * two numbers made one: its cover is only looked at again. */
+static void imgnotes_end(pathvec_t *pv)
+{
+    imgnotes_t *in = pv->notes;
+    if (!in) return;
+    imgnotes_close(pv);
+    qsort(in->v, (size_t)in->n, sizeof *in->v, cmp_imgnote);
+    int w = 0;
+    for (int i = 0; i < in->n; i++) {
+        if (w && in->v[w - 1].dir == in->v[i].dir) in->v[w - 1].sig = fnv64(in->v[w - 1].sig, &in->v[i].sig, 8);
+        else in->v[w++] = in->v[i];
+    }
+    in->n = w;
+}
+
+uint64_t imgnotes_sig(const imgnotes_t *in, const char *dir)
+{
+    if (!in || !in->n) return 0;
+    imgnote_t key = {imgnotes_dir(dir), 0};
+    const imgnote_t *at = bsearch(&key, in->v, (size_t)in->n, sizeof *in->v, cmp_imgnote);
+    return at ? at->sig : 0;
+}
+
+/* Emptied for the next listing (its memory counted in the images' list's) */
+static void imgnotes_reset(struct imgnotes *in)
+{
+    for (int i = 0; i < in->ncur; i++) free(in->cur[i].name);
+    free(in->cur);
+    free(in->v);
+    memset(in, 0, sizeof *in);
+}
+
 static int cmp_kent(const void *a, const void *b)
 {
     uint64_t x = ((const kent_t *)a)->h, y = ((const kent_t *)b)->h;
@@ -848,6 +1236,7 @@ static int cmp_kent(const void *a, const void *b)
 static void known_free(known_t *k)
 {
     if (!k) return;
+    held_sub(NULL, k->bytes);
     free(k->v);
     free(k->same.bits);
     free(k);
@@ -870,17 +1259,44 @@ static known_t *known_build(sqlite3 *db)
     if (!g_known) return NULL;
     sqlite3_stmt *q = NULL;
     int64_t rows = -1;
-    if (sqlite3_prepare_v2(db, "SELECT (SELECT COUNT(*) FROM tracks), EXISTS(SELECT 1 FROM cues),"
-                               " EXISTS(SELECT 1 FROM tracks WHERE cue<>0)", -1, &q, NULL) == SQLITE_OK &&
-        sqlite3_step(q) == SQLITE_ROW && !sqlite3_column_int(q, 1) && !sqlite3_column_int(q, 2))
+    /* (a sheet's tracks, path "file::NN@...", are no file the listing gives) */
+    if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM tracks WHERE cue=0", -1, &q, NULL) == SQLITE_OK &&
+        sqlite3_step(q) == SQLITE_ROW)
         rows = sqlite3_column_int64(q, 0);
     sqlite3_finalize(q);
     if (rows <= 0 || rows > 4000000) return NULL;
     known_t *k = calloc(1, sizeof *k);
     if (!k || !(k->v = malloc((size_t)rows * sizeof *k->v))) { free(k); return NULL; }
+    /* A file with a row in `cues` (split by a sheet, or unreadable) is never
+     * one of the table's, even with a track of its own path: it has both for
+     * a while when a sheet splits it (its old track goes at the scan's end;
+     * a scan stopped before, or a round before the last, struct listcut, left
+     * it so), and ticked off, it was missing from the list its sheet looks in,
+     * and its row was dropped as gone. Their paths' hashes, sorted. */
+    uint64_t *other = NULL;
+    int nother = 0, capother = 0;
+    if (sqlite3_prepare_v2(db, "SELECT path FROM cues WHERE kind<>0", -1, &q, NULL) != SQLITE_OK) {
+        known_free(k);
+        return NULL;
+    }
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        const char *p = (const char *)sqlite3_column_text(q, 0);
+        uint64_t *nv = vec_room(other, nother, &capother, 64, sizeof *other);
+        if (!nv) { nother = -1; break; }
+        other = nv;
+        if (p) other[nother++] = fnv64(SIG_SEED, p, strlen(p));
+    }
+    sqlite3_finalize(q);
     q = NULL;
+    if (nother < 0) {
+        free(other);
+        known_free(k);
+        return NULL;
+    }
+    qsort(other, (size_t)nother, sizeof *other, cmp_u64);
     int got = 0;
-    if (sqlite3_prepare_v2(db, "SELECT path, mtime, size, id, tags_v FROM tracks", -1, &q, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, "SELECT path, mtime, size, id, tags_v FROM tracks WHERE cue=0", -1, &q, NULL) != SQLITE_OK) {
+        free(other);
         known_free(k);
         return NULL;
     }
@@ -893,8 +1309,11 @@ static known_t *known_build(sqlite3 *db)
          * don't fit 32 bits go the old way) */
         if (!p || id <= 0 || id > UINT32_MAX || mt < 0 || mt > UINT32_MAX || sz < 0 || sz > UINT32_MAX) continue;
         if (!(v >= TAGS_V || (v >= 1 && !cue_in_tags(p))) || k->n >= rows) continue;
-        k->v[k->n++] = (kent_t){fnv64(SIG_SEED, p, strlen(p)), (uint32_t)id, (uint32_t)mt, (uint32_t)sz};
+        uint64_t h = fnv64(SIG_SEED, p, strlen(p));
+        if (nother && bsearch(&h, other, (size_t)nother, sizeof *other, cmp_u64)) continue;
+        k->v[k->n++] = (kent_t){h, (uint32_t)id, (uint32_t)mt, (uint32_t)sz};
     }
+    free(other);
     sqlite3_finalize(q);
     k->rows = got;
     qsort(k->v, (size_t)k->n, sizeof *k->v, cmp_kent);
@@ -906,7 +1325,18 @@ static known_t *known_build(sqlite3 *db)
         i = j;
     }
     k->n = w;
+    k->bytes = (size_t)rows * sizeof *k->v + (size_t)rows / 8;   /* (the table, and the ids ticked off) */
+    held_add(NULL, k->bytes);
     return k;
+}
+
+/* A file's part of the listing's signature (as listing_sig adds it up) */
+static uint64_t known_sig(const char *p, int64_t mt, int64_t sz)
+{
+    uint64_t h = fnv64(SIG_SEED, p, strlen(p));
+    h = fnv64(h, &mt, sizeof mt);
+    h = fnv64(h, &sz, sizeof sz);
+    return h * SIG_MIX;
 }
 
 /* The music file p as the listing gives it: 1 if the library has it so
@@ -927,12 +1357,110 @@ static int known_same(known_t *k, const char *p, const struct stat *st)
     if (idset_has(&k->same, id)) return 0;      /* (listed twice?: the second the old way) */
     idset_add(&k->same, id);
     if (!idset_has(&k->same, id)) return 0;     /* (no memory to note it: the old way) */
-    h = fnv64(h, &mt, sizeof mt);
-    h = fnv64(h, &sz, sizeof sz);
-    k->sum += h * SIG_MIX;
+    k->sum += known_sig(p, mt, sz);
     k->count++;
     k->n_same++;
     return 1;
+}
+
+/* The listing's new and changed sheets (in cv, a sheet the library has with
+ * another date or size, or not at all): the songs in each one's folder and
+ * below that the listing ticked off as tracks of their own are put in pv by
+ * name, as a listing without the table would have them, so that the sheet
+ * finds them (cue_claim: a song it splits stops being a track of its own).
+ * Their date and size are the library's, which the listing's matched. 0, or
+ * -1 if the library couldn't be looked at (k->sheets_failed: the folder is
+ * listed again the old way). */
+/* The library's tracks under `dir` ticked off by the table put back by name
+ * (known_sheets): how many, or -1 */
+static int known_put_back(sqlite3_stmt *under, known_t *k, pathvec_t *pv, const char *dir, const char *lo)
+{
+    int put = 0, step;
+    sqlite3_bind_text(under, 1, dir, -1, SQLITE_TRANSIENT);
+    while ((step = sqlite3_step(under)) == SQLITE_ROW) {
+        const char *p = (const char *)sqlite3_column_text(under, 0);
+        int64_t id = sqlite3_column_int64(under, 3);
+        if (!p || !idset_has(&k->same, id)) continue;   /* (not ticked off: listed by name already, or gone) */
+        if (lo[0] && strcmp(p, lo) <= 0) continue;
+        struct stat st = {0};
+        st.st_mtime = (time_t)sqlite3_column_int64(under, 1);
+        st.st_size = (off_t)sqlite3_column_int64(under, 2);
+        if (pv_push(pv, p, &st)) { put = -1; break; }
+        idset_del(&k->same, id);
+        k->sum -= known_sig(p, (int64_t)st.st_mtime, (int64_t)st.st_size);
+        k->count--;
+        k->n_same--;
+        put++;
+    }
+    if (step != SQLITE_DONE && step != SQLITE_ROW) put = -1;
+    sqlite3_reset(under);
+    return put;
+}
+
+/* The folders a new or changed sheet's FILE lines name outside its own
+ * (cue_resolve: a name with "../" in it), each put back (known_put_back):
+ * its files stayed ticked off, never split by it. Returns how many, or -1 */
+static int known_sheet_away(sqlite3_stmt *under, known_t *k, pathvec_t *pv, const char *sheet, const char *dir,
+                            const char *lo, cue_sheet_t **buf)
+{
+    if (!*buf && !(*buf = malloc(sizeof **buf))) return -1;   /* (65 KB, for the scan's few changed sheets) */
+    if (cue_read(sheet, *buf) <= 0) return 0;  /* (not a sheet: it splits nothing) */
+    int put = 0;
+    size_t dl = strlen(dir);
+    for (int f = 0; f < (*buf)->nfiles && put >= 0; f++) {
+        char want[300], at[LIB_PATH_MAX + 1];
+        snprintf(want, sizeof want, "%s", (*buf)->files[f]);
+        for (char *c = want; *c; c++)
+            if (*c == '\\') *c = '/';
+        char *slash = strrchr(want, '/');
+        if (want[0] == '/' || (want[0] && want[1] == ':') || !slash || !strstr(want, "..")) continue;   /* (its own folder, or below it) */
+        *slash = '\0';
+        if ((size_t)snprintf(at, sizeof at, "%s/%s", dir, want) >= sizeof at) continue;
+        path_normalize(at);
+        if (!strncmp(at, dir, dl) && (at[dl] == '/' || !at[dl])) continue;   /* (below it: put back already) */
+        int got = known_put_back(under, k, pv, at, lo);
+        put = got < 0 ? -1 : put + got;
+    }
+    return put;
+}
+
+static int known_sheets(sqlite3 *db, known_t *k, pathvec_t *pv, const pathvec_t *cv)
+{
+    if (!k || !cv->n) return 0;
+    /* (a round before this one, struct listcut, read the songs up to lo with
+     * the sheet in its listing: those are as the sheet has them) */
+    const char *lo = pv->cut ? pv->cut->lo : "";
+    sqlite3_stmt *sheet = prep(db, "SELECT 1 FROM cues WHERE path=?1 AND kind=0 AND mtime=?2 AND size=?3");
+    /* (the paths under "dir/": from "dir/" up to "dir0", '0' being the character after '/') */
+    sqlite3_stmt *under = prep(db, "SELECT path, mtime, size, id FROM tracks WHERE cue=0 AND path>=?1||'/' AND path<?1||'0'");
+    int rc = sheet && under ? 0 : -1, put = 0;
+    cue_sheet_t *buf = NULL;
+    pv->known = NULL;                           /* (pv_push: these by name, not ticked off again) */
+    for (int i = 0; !rc && i < cv->n; i++) {
+        const pent_t *e = &cv->v[i];
+        sqlite3_reset(sheet);
+        sqlite3_bind_text(sheet, 1, e->p, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(sheet, 2, e->mtime);
+        sqlite3_bind_int64(sheet, 3, e->size);
+        int step = sqlite3_step(sheet);
+        sqlite3_reset(sheet);
+        if (step == SQLITE_ROW) continue;       /* (as it was: what it splits isn't a track of its own) */
+        if (step != SQLITE_DONE) { rc = -1; break; }
+        char dir[LIB_PATH_MAX + 1];
+        if (!dir_of(e->p, dir, sizeof dir)) continue;   /* (a path with no folder: none) */
+        /* (its folder's, and those its FILE lines name above it: "../") */
+        int got = known_put_back(under, k, pv, dir, lo);
+        int away = got < 0 ? -1 : known_sheet_away(under, k, pv, e->p, dir, lo, &buf);
+        if (got < 0 || away < 0) rc = -1;
+        else put += got + away;
+    }
+    free(buf);
+    pv->known = k;
+    sqlite3_finalize(sheet);
+    sqlite3_finalize(under);
+    if (put) fprintf(stderr, "library: a new or changed CUE sheet: %d songs in its folder looked at again\n", put);
+    if (rc) k->sheets_failed = 1;
+    return rc;
 }
 
 /* While a write holds the lock, the thread runs at normal priority: a scan
@@ -1065,14 +1593,13 @@ static void look_tell(int checking)
     else t_look.cb(t_look.found, 0, "looking", t_look.ctx);
 }
 
-/* A file's path the library can hold: 1,023 bytes. Each folder's name, a CUE
+/* A file's path the library can hold: 1,023 bytes (LIB_PATH_MAX). Each folder's name, a CUE
  * track's ("::NN@start-end" after it), a playlist's entry and a favourite's key
  * are kept in buffers that hold it, and each cut a longer one short without a
  * word (a CUE sheet's tracks folded into one row, a song in a folder above its
  * own, an entry gone from its playlist). Longer: left out, and said, the
  * first few of a walk. (The walks' own 2,048 bytes: a path cut there is over
  * this too.) */
-#define LIB_PATH_MAX 1023
 static _Thread_local int t_too_long;
 
 static int path_too_long(const char *path)
@@ -1088,6 +1615,15 @@ static int walk_error(int e)
     return e == EIO || e == ENOMEM || e == EMFILE || e == ENFILE;
 }
 
+static int cmp_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+/* A folder's own files first, then its folders in name order, as the quick
+ * listings go (fatwalk, exfatwalk): near enough the order the scan sorts the
+ * files in that names dropped in path order free whole blocks of them (pa_drop:
+ * as a first scan's songs come in, and when a listing is held to a size,
+ * struct listcut). In the card's own order a folder copied over last could
+ * come anywhere, and its names were spread over every block. (The folder is
+ * closed before its folders are gone into: one open at a time, not 16.) */
 static void walk(const char *dir, pathvec_t *pv, pathvec_t *plv, pathvec_t *cv, pathvec_t *iv, int depth,
                  const volatile int *cancel)
 {
@@ -1099,6 +1635,8 @@ static void walk(const char *dir, pathvec_t *pv, pathvec_t *plv, pathvec_t *cv, 
     }
     struct dirent *e;
     char path[2048];
+    char **sub = NULL;
+    int nsub = 0, capsub = 0;
     for (;;) {
         errno = 0;
         if (!(e = readdir(d))) {
@@ -1117,7 +1655,12 @@ static void walk(const char *dir, pathvec_t *pv, pathvec_t *plv, pathvec_t *cv, 
             if (walk_error(errno)) pv->failed = 1;
             continue;
         }
-        if (S_ISDIR(st.st_mode)) walk(path, pv, plv, cv, iv, depth + 1, cancel);
+        if (S_ISDIR(st.st_mode)) {
+            char **ns = vec_room(sub, nsub, &capsub, 16, sizeof *sub);
+            if (ns) sub = ns;
+            if (!ns || !(sub[nsub] = strdup(e->d_name))) pv->failed = 1;   /* (a folder not walked: the list isn't whole) */
+            else nsub++;
+        }
         else if (S_ISREG(st.st_mode) && kind == FILE_MUSIC) {
             pv_push(pv, path, &st);
             t_look.found++;
@@ -1128,6 +1671,13 @@ static void walk(const char *dir, pathvec_t *pv, pathvec_t *plv, pathvec_t *cv, 
         else if (S_ISREG(st.st_mode) && kind == FILE_IMAGE) pv_push(iv, path, &st);
     }
     closedir(d);
+    if (nsub > 1) qsort(sub, (size_t)nsub, sizeof *sub, cmp_name);
+    for (int i = 0; i < nsub; i++) {
+        snprintf(path, sizeof path, "%s/%s", dir, sub[i]);
+        walk(path, pv, plv, cv, iv, depth + 1, cancel);
+        free(sub[i]);
+    }
+    free(sub);
 }
 
 int cmp_pent(const void *a, const void *b) { return strcmp(((const pent_t *)a)->p, ((const pent_t *)b)->p); }
@@ -1209,6 +1759,8 @@ void library_test_against_fails(int at_row) { g_test_against_fails = at_row; }
 static int against_library(library_t *lib, pathvec_t *pv, pathvec_t *cv, int verify)
 {
     int changed = 0, gone = 0, added = 0, bad = 0;
+    /* (a round's listing, struct listcut: the music after its cut is the next round's) */
+    const char *cut = pv->cut && pv->cut->cut[0] ? pv->cut->cut : NULL;
     for (int i = 0; i < pv->n; i++) pv->v[i].st = ST_NEW;
     for (int i = 0; i < cv->n; i++) cv->v[i].st = ST_NEW;
     for (int pass = 0; pass < 2 && !bad; pass++) {
@@ -1219,6 +1771,7 @@ static int against_library(library_t *lib, pathvec_t *pv, pathvec_t *cv, int ver
         while (!bad && (rc = g_test_against_fails && ++rows == g_test_against_fails ? SQLITE_IOERR : sqlite3_step(s)) == SQLITE_ROW) {
             const char *p = (const char *)sqlite3_column_text(s, 0);
             if (!p) continue;
+            if (cut && (pass == 0 || sqlite3_column_int(s, 5) != 0) && strcmp(p, cut) > 0) continue;
             pent_t *e = NULL;
             int j = pass == 1 && sqlite3_column_int(s, 5) == 0 ? -1 : pv_find(pv, p);   /* (kind 0: a .cue) */
             if (j >= 0) e = &pv->v[j];
@@ -1282,8 +1835,14 @@ static int against_library(library_t *lib, pathvec_t *pv, pathvec_t *cv, int ver
 static uint64_t listing_sig(const pathvec_t *const *v, int nv)
 {
     /* (v[0]: the music; those ticked off as the library has them aren't in
-     * it, and their part was added up as they were: known_same) */
+     * it, and their part was added up as they were: known_same; the
+     * images' part added up as they came: imgnotes_add) */
     uint64_t sum = v[0]->known ? v[0]->known->sum : 0, n = v[0]->known ? v[0]->known->count : 0;
+    for (int k = 0; k < nv; k++)
+        if (v[k]->notes) {
+            sum += v[k]->notes->sum;
+            n += v[k]->notes->count;
+        }
     for (int k = 0; k < nv; k++)
         for (int i = 0; i < v[k]->n; i++, n++) {
             const pent_t *e = &v[k]->v[i];
@@ -1319,27 +1878,38 @@ static int fast_walk(library_t *lib, const char *root, pathvec_t *pv, pathvec_t 
     fw_ctx_t c = {pv, plv, cv, iv, &lib->cancel};
     known_t *known = pv->known;
     if ((g_fatwalk ? g_fatwalk : fatwalk)(lib->fw_dev, lib->fw_mount, rel, fw_file, &c) == 0 && !lib->cancel) {
+        if (known_sheets(lib->db, known, pv, cv)) return 1;   /* (listed again the old way, by the scan) */
         qsort(pv->v, (size_t)pv->n, sizeof *pv->v, cmp_pent);
         qsort(cv->v, (size_t)cv->n, sizeof *cv->v, cmp_pent);
         /* every track ticked off and no other music file or sheet: the
          * library's files are the listing's (no second pass over the table) */
         if (known && !pv->n && !cv->n && !pv->failed && known->n_same == known->rows) return 1;
-        if (known && cv->n) return 1;            /* (a sheet: listed again the old way, by the scan) */
         if (against_library(lib, pv, cv, 1) >= 0) return 1;
     }
+    struct listcut *lc = pv->cut;
+    imgnotes_t *notes = iv->notes;
     lists_free(pv, plv, cv, iv);
     known_reset(known);
     pv->known = known;
+    if (lc) listcut_begin(lc, pv, iv, lc->table);   /* (the slow walk held to the budget too) */
+    iv->notes = notes;
     return 0;
 }
 
 /* The music folder listed: the fast walk if it may be used and will do (1),
- * else the folder walked (0). */
+ * else the folder walked (0). Each listing counts its songs from nothing (the
+ * "looking" count): a fast walk that failed and the walk after it counted on
+ * from one another, and the screen said twice the songs there are. */
 static int list_music(library_t *lib, const char *root, int allow_fast, pathvec_t *pv, pathvec_t *plv, pathvec_t *cv,
                       pathvec_t *iv)
 {
+    t_look.found = 0;
     int fast = allow_fast ? fast_walk(lib, root, pv, plv, cv, iv) : 0;
-    if (!fast) walk(root, pv, plv, cv, iv, 0, &lib->cancel);
+    if (!fast) {
+        t_look.found = 0;
+        walk(root, pv, plv, cv, iv, 0, &lib->cancel);
+        if (!lib->cancel) known_sheets(lib->db, pv->known, pv, cv);
+    }
     return fast;
 }
 
@@ -1729,6 +2299,7 @@ static void cue_claim(cue_stmts_t *c, pathvec_t *pv, pathvec_t *cv, cue_sheet_t 
         e->cue = !same;
         e->want = want;
         e->put = (!same || want != had) && !(unread && !there);   /* (a new one not read: not noted as read) */
+        if (e->put && !there) e->put = 2;          /* (new: cue_put_round may write it before the end) */
     }
 }
 
@@ -1746,6 +2317,34 @@ static void cue_put_sheets(cue_stmts_t *c, const pathvec_t *cv)
         sqlite3_step(c->put_sheet);
         sqlite3_reset(c->put_sheet);
     }
+}
+
+/* A round with a cut ends (struct listcut): the rows of the new sheets whose
+ * files are all split now (this round's, or before), written at once, not
+ * at the scan's end. Each round lists the card again: a new sheet's folder
+ * is put back by name for it every time (known_sheets), and every new sheet
+ * read again (cue_claim), for every round, and at every start after a
+ * stop: 6,948 songs looked at again in each round on the Mac's 44,000-song
+ * library. A new sheet only: a changed one's old tracks go at the scan's
+ * end, and noted as it is before, a stop would leave them for good. */
+static void cue_put_round(cue_stmts_t *c, pathvec_t *pv, pathvec_t *cv)
+{
+    int *claimed = calloc((size_t)cv->n + 1, sizeof *claimed);
+    if (!claimed) return;                          /* (no memory: at the end, as before) */
+    for (int i = 0; i < pv->n; i++)
+        if (pv->v[i].cue >= 0 && pv->v[i].cue < cv->n) claimed[pv->v[i].cue]++;
+    for (int k = 0; k < cv->n; k++) {
+        pent_t *e = &cv->v[k];
+        if (e->put != 2 || claimed[k] != e->want) continue;
+        sqlite3_reset(c->put_sheet);
+        sqlite3_bind_text(c->put_sheet, 1, e->p, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(c->put_sheet, 2, e->mtime);
+        sqlite3_bind_int64(c->put_sheet, 3, e->size);
+        sqlite3_bind_int(c->put_sheet, 4, e->want);
+        sqlite3_step(c->put_sheet);
+        sqlite3_reset(c->put_sheet);
+    }
+    free(claimed);
 }
 
 /* Track `path`, just written: found. */
@@ -2036,7 +2635,20 @@ static void direct_close(scan_t *sc)
     }
 }
 
-static void direct_open(scan_t *sc, const pathvec_t *pv)
+/* A first scan stopped (the player killed, the H2 switched off) and carried
+ * on: its songs so far were all grouped as they were added (none without an
+ * album: the old way leaves that to the end) and nothing ended it since
+ * (meta first_scan, set as it set its indexes aside). Carried on as a first
+ * scan, its songs grouped as added from where it was: it used to be taken
+ * as a rescan, every song's groups made again at the end (on the H2, 30,000
+ * songs: 12 minutes of the 40 that start took). */
+static int first_resumes(library_t *lib)
+{
+    return meta_get(lib->db, "first_scan") == 1 && !library_empty(lib) &&
+           !db_int(lib->db, "SELECT EXISTS(SELECT 1 FROM tracks WHERE album_id IS NULL)", 0, 1);
+}
+
+static void direct_open(scan_t *sc, const pathvec_t *pv, int resume)
 {
     sqlite3 *db = sc->db;
     if (!g_grp_direct || pv->n < 1 || grp_open(&sc->d_g, db)) return;
@@ -2060,7 +2672,7 @@ static void direct_open(scan_t *sc, const pathvec_t *pv)
     sc->d_fget = prep(db, FOLDER_GET_SQL);
     sc->d_next = db_int(db, "SELECT COALESCE(MAX(id), 0) + 1 FROM tracks", 0, 0);
     if (!sc->d_row || !sc->d_ins || !sc->d_genre || !sc->d_gget || !sc->d_comp || !sc->d_cget || !sc->d_fup ||
-        !sc->d_fget || sc->d_next != 1) {
+        !sc->d_fget || (sc->d_next != 1 && !resume) || (resume && grp_resume(&sc->d_g, db))) {
         direct_close(sc);
         return;
     }
@@ -2074,6 +2686,12 @@ static void direct_open(scan_t *sc, const pathvec_t *pv)
     sc->d_fid = sc->d_gid = sc->d_cid = 0;
     sc->d_last = NULL;
     sc->d_n = 0;
+    if (resume) {                                  /* (after the songs there: in path order, counted) */
+        db_text(db, "SELECT MAX(path) FROM tracks", 0, sc->d_lastbuf, sizeof sc->d_lastbuf);
+        sc->d_last = sc->d_lastbuf;
+        sc->d_n = (int)db_int(db, "SELECT COUNT(*) FROM tracks", 0, 0);
+        fprintf(stderr, "library: a first scan stopped, carried on: %d songs in, grouped as they were added\n", sc->d_n);
+    }
     sc->direct = 1;
 }
 
@@ -2290,7 +2908,9 @@ static void bulk_begin(library_t *lib)
     if (sqlite3_exec(db, "BEGIN IMMEDIATE;"
                          "CREATE TABLE IF NOT EXISTS bulk_idx(name TEXT, sql TEXT);"
                          "INSERT INTO bulk_idx SELECT name, sql FROM sqlite_master"
-                         " WHERE type='index' AND tbl_name='tracks' AND sql IS NOT NULL AND name<>'tracks_row';", NULL, NULL, NULL) != SQLITE_OK) {
+                         " WHERE type='index' AND tbl_name='tracks' AND sql IS NOT NULL AND name<>'tracks_row';"
+                         /* (a first scan until one ends: one stopped is carried on as one, first_resumes) */
+                         "INSERT OR REPLACE INTO meta(key, value) VALUES('first_scan', 1);", NULL, NULL, NULL) != SQLITE_OK) {
         fprintf(stderr, "library: indexes not set aside: %s\n", sqlite3_errmsg(db));
         sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
         return;
@@ -2368,6 +2988,7 @@ static int scan_once(library_t *lib, const char *root, lib_progress_cb cb, void 
 int library_scan(library_t *lib, const char *root, lib_progress_cb cb, void *ctx)
 {
     lib->fw_bad = 0;
+    t_held.now = t_held.most = 0;
     int n = scan_once(lib, root, cb, ctx, 1);
     if (lib->fw_bad && !lib->cancel) {             /* the FAT reading named a file that isn't there */
         fprintf(stderr, "library: fast walk: a new file it listed isn't there: walking the folder\n");
@@ -2375,6 +2996,7 @@ int library_scan(library_t *lib, const char *root, lib_progress_cb cb, void *ctx
         n = scan_once(lib, root, cb, ctx, 0);
     }
     t_look.cb = NULL;                              /* (however the listing ended: nothing of this scan's is called later) */
+    lib->scan_peak = (long)t_held.most;
     grp_unwatch(lib->db);
     lib->retry_unread = 0;                         /* (asked of one scan) */
     /* (stopped before its indexes were built, and carrying on: now. On the
@@ -2400,12 +3022,15 @@ static int moved_from(const int64_t *pairs, int n, int64_t id)
 static int scan_once(library_t *lib, const char *root, lib_progress_cb cb, void *ctx, int allow_fast)
 {
     double t0 = clock_fsec(), t_walk, t_files, t_groups, t_pl, t_art, t_tags = 0, tt;
+    double t_lists = 0;                            /* (the listings' time, every round's: the log's "walk") */
     pathvec_t pv = {0}, plv = {0}, cv = {0}, iv = {0}, none = {0}, nocue = {0};
     /* No music folder (renamed, or the card's away): every track would look
      * deleted, with its play counts. The library stays as it is instead. */
     struct stat rst;
     if (stat(root, &rst) != 0 || !S_ISDIR(rst.st_mode)) return -1;
     lib->cancel = 0;
+    lib->scan_rounds = 0;
+    g_tags_reads = 0;
     art_migrate(lib);                              /* (covers from before the store, once) */
     /* playlists made from here on are kept */
     int64_t pl_before = db_int(lib->db, "SELECT COALESCE(MAX(id), 0) FROM playlists", 0, INT64_MAX);
@@ -2415,18 +3040,69 @@ static int scan_once(library_t *lib, const char *root, lib_progress_cb cb, void 
     t_look.found = t_look.checked = 0;
     t_too_long = 0;
     t_look.at = clock_fsec();
+    sqlite3 *db = lib->db;
+    /* The listing held to a size: the songs read in rounds (struct listcut).
+     * What the rounds share is made before the first: the scan's state and
+     * statements (sc, look: set up in the first round), the songs read so
+     * far (base), the changes. */
+    listcut_t *lc = calloc(1, sizeof *lc);
+    if (lc) lc->budget = lc->first = list_budget();
+    char list_note[128];
+    int list_fd = -1, rounds = 0, base = 0;
+    scan_t sc = {.db = db, .b = {.db = db}};
+    sqlite3_stmt *look = NULL;
+    cue_sheet_t *sheet = NULL;
+    int ok = 1, first = 0, first_resumed = 0, retry_unread = 0, n_listed = 0, trying = -1;
+    int changed = 0;   /* tracks added, changed or gone */
+    int extra = 0;     /* unchanged tracks that got a tag read later (a composer) */
+    char died[2048];
+    int died_times = -1;                           /* (the file the player died reading: not asked yet) */
+    char round_lo[LIB_PATH_MAX + 1] = "";          /* (the last round's cut: files up to it were read this scan) */
+    /* Files of the rounds before held again by name (split by a sheet,
+     * unreadable, or not read for now): done in their round, never again
+     * (a sheet's new parts made there, the old ones going at the end: kept
+     * again, they stayed beside the new ones for good; and a slow file read
+     * again at every round). Whether each kept its row in `cues` is kept
+     * here, by its name's hash (8 bytes, not its name), for the last round's
+     * look at what's gone. And a round whose listing failed: nothing is
+     * gone at the end. */
+    imgnotes_t notes = {0};                        /* (the images: iv's, each round) */
+    uint64_t *kept_before = NULL;
+    int nkept_before = 0, ckept_before = 0, list_failed = 0;
+    known_t *known;
+    int fast;
+next_round:
+    g_list_round = rounds + 1;
     /* the library's files as they are aren't held by name (known_build) */
-    known_t *known = known_build(lib->db);
+    known = known_build(db);
     pv.known = known;
-    int fast = list_music(lib, root, allow_fast, &pv, &plv, &cv, &iv);
-    if (known && cv.n && !lib->cancel) {           /* a sheet where there was none: every file by name, as before */
+    iv.notes = &notes;
+    if (lc) listcut_begin(lc, &pv, &iv, known ? known->bytes : 0);
+    double t_list = clock_fsec();
+    /* (noted in RAM while it lists: the player killed now, the next start
+     * holds the listing to half this) */
+    snprintf(list_note, sizeof list_note, LIST_NOTE "%zu KB", lc ? lc->budget / 1024 : 0);
+    library_trying("list", &list_fd, list_note);
+    fast = list_music(lib, root, allow_fast, &pv, &plv, &cv, &iv);
+    if (known && known->sheets_failed && !lib->cancel) {   /* (the sheets' folders couldn't be looked at: every file by name) */
         lists_free(&pv, &plv, &cv, &iv);
         known_free(known);
         known = NULL;
+        if (lc) listcut_begin(lc, &pv, &iv, 0);
+        iv.notes = &notes;
         fast = list_music(lib, root, allow_fast, &pv, &plv, &cv, &iv);
     }
+    imgnotes_end(&iv);
+    library_trying_done("list", &list_fd);
+    /* files left past the cut: this is a round, and the folder is listed again after it */
+    int cut_round = lc && lc->cut[0];
+    pv.cut = iv.cut = NULL;
+    if (!cut_round) {
+        free(lc);
+        lc = NULL;
+    }
     lib->quick = fast;
-    lib->scan_held = pv.n;
+    if (pv.n > lib->scan_held || !rounds) lib->scan_held = pv.n;
     if (lib->pl_dir[0]) walk(lib->pl_dir, &none, &plv, &nocue, NULL, 0, &lib->cancel);   /* your own playlists (no music in there) */
     plv.failed |= pv.failed | cv.failed | none.failed;   /* (playlists: none dropped then) */
     pv_free(&none);
@@ -2434,29 +3110,50 @@ static int scan_once(library_t *lib, const char *root, lib_progress_cb cb, void 
     if (lib->cancel) {
         lists_free(&pv, &plv, &cv, &iv);
         known_free(known);
+        free(lc);
+        if (rounds) {                              /* (stopped between two rounds: what they wrote is kept) */
+            library_trying_done("tags", &trying);  /* (paused at the round's end: the run is over) */
+            direct_close(&sc);
+            sqlite3_update_hook(db, NULL, NULL);
+            free(sheet);
+            sqlite3_finalize(look);
+            scan_state_free(&sc);
+        }
+        free(kept_before);
         return -1;
     }
     pv.known = known;                              /* (pv_free forgets it) */
     qsort(iv.v, (size_t)iv.n, sizeof *iv.v, cmp_pent);
     qsort(pv.v, (size_t)pv.n, sizeof *pv.v, cmp_pent);
     qsort(cv.v, (size_t)cv.n, sizeof *cv.v, cmp_pent);
+    /* (the files from before this round, read in one before it: held again
+     * only for the last round's sheets and what's gone; not counted, and
+     * an unreadable one not tried again) */
+    int nold = round_lo[0] ? pv_upper(&pv, round_lo) : 0;
+    list_failed |= pv.failed | cv.failed;
     /* The whole listing as the last finished scan saw it, and nothing left to
      * do from before (a scan cut short, tags or covers a newer version reads):
      * the library is as it should be. Nothing more is read (with 50,000 songs,
-     * 15 s of looking every file up and every album's cover over). */
+     * 15 s of looking every file up and every album's cover over). (A round
+     * is a part of it; and after one, there's the rest to do.) */
     const pathvec_t *const lists[4] = {&pv, &cv, &iv, &plv};
-    uint64_t sig = pv.failed || cv.failed || iv.failed || plv.failed ? 0 : listing_sig(lists, 4);
+    /* (none either after a round whose listing failed: files it missed before
+     * its cut count as done in the rounds after it, and the next scan, its
+     * listing the same, would never read them) */
+    uint64_t sig = cut_round || list_failed || iv.failed || plv.failed ? 0 : listing_sig(lists, 4);
     /* A scan asked to try the unread files again (library_scan_retry_unread:
      * Rescan): those that are simply damaged, and, when a helper does the
      * reading (reader.h), those a reader stopped on as well: one that dies
      * again costs a helper, where it used to cost the player. With any to
      * try, the listing being as it was settles nothing. */
-    int retry_unread = !lib->retry_unread ? 0 : reader_on() ? 2 : 1;
-    if (retry_unread && !get_int_col(lib, retry_unread == 2 ? "SELECT EXISTS(SELECT 1 FROM cues WHERE kind=3)"
-                                                            : "SELECT EXISTS(SELECT 1 FROM cues WHERE kind=3 AND sheet IS NULL)", 0))
-        retry_unread = 0;
-    if (retry_unread) fprintf(stderr, "library: reading again the files that couldn't be read\n");
-    if (sig && !retry_unread && (int64_t)sig == meta_get64(lib->db, "scan_sig") && !meta_get(lib->db, "scan_pending") &&
+    if (!rounds) {
+        retry_unread = !lib->retry_unread ? 0 : reader_on() ? 2 : 1;
+        if (retry_unread && !get_int_col(lib, retry_unread == 2 ? "SELECT EXISTS(SELECT 1 FROM cues WHERE kind=3)"
+                                                                : "SELECT EXISTS(SELECT 1 FROM cues WHERE kind=3 AND sheet IS NULL)", 0))
+            retry_unread = 0;
+        if (retry_unread) fprintf(stderr, "library: reading again the files that couldn't be read\n");
+    }
+    if (sig && !rounds && !retry_unread && (int64_t)sig == meta_get64(lib->db, "scan_sig") && !meta_get(lib->db, "scan_pending") &&
         !library_needs_tags(lib) && !library_needs_art(lib) &&
         (g_no_comp_merge || meta_get(lib->db, "comp_merged") == 1) &&   /* (compilations looked for once: comp_merge) */
         !get_int_col(lib, "SELECT EXISTS(SELECT 1 FROM albums WHERE art_sig=0)", 0) &&   /* (every cover's source noted) */
@@ -2473,56 +3170,60 @@ static int scan_once(library_t *lib, const char *root, lib_progress_cb cb, void 
     /* (the fast walk's lists are marked already; with every file ticked off
      * there's none to mark: what's gone is what wasn't found, at the end) */
     if (!fast && (pv.n || cv.n)) against_library(lib, &pv, &cv, 0);
-    idset_t seen0 = {0};                           /* the tracks ticked off by the listing: found */
-    if (known) {
-        seen0 = known->same;
-        memset(&known->same, 0, sizeof known->same);
+    if (known) {                                   /* the tracks ticked off by the listing: found */
+        if (!rounds) {
+            sc.seen = known->same;
+            memset(&known->same, 0, sizeof known->same);
+        } else idset_merge(&sc.seen, &known->same);
         known_free(known);                         /* (the table's megabyte back before the songs are read) */
         known = NULL;
         pv.known = NULL;
     }
     t_look.cb = NULL;                              /* (listed: the songs' own count from here) */
-    int first = 0;                                 /* a first scan, its indexes set aside just now */
-    if (!lib->bulk && pv.n >= g_bulk_min && library_empty(lib)) { bulk_begin(lib); first = lib->bulk; }
+    /* a first scan, its indexes set aside just now (and kept so through its rounds) */
+    /* (with rounds: all the songs to read, not the first round's alone) */
+    if (!rounds && !lib->bulk && pv.n + (cut_round ? lc->left : 0) >= g_bulk_min &&
+        (library_empty(lib) || (first_resumed = first_resumes(lib)))) {
+        bulk_begin(lib);
+        first = lib->bulk;
+    }
     t_walk = clock_fsec();
+    t_lists += t_walk - t_list;
 
     /* Nothing is written for a file as it was (the usual case: a scan that
      * finds nothing new writes nothing at all); tracks found are noted in
      * memory, and those not found are dropped only at the end, after a
      * whole walk: a scan stopped half way keeps what it has written, and
      * never drops music. */
-    sqlite3 *db = lib->db;
-    scan_t sc = {.db = db, .b = {.db = db}, .seen = seen0};
-    sc.pending = meta_get(db, "scan_pending");
-    sc.new_from = db_int(db, "SELECT COALESCE(MAX(id), 0) + 1 FROM tracks", 0, 0);
-    sc.cs.seen = &sc.seen;
-    sc.pend = malloc(PEND_MAX * sizeof *sc.pend);
-    sqlite3_stmt *look = prep(db, "SELECT id, mtime, size, tags_v FROM tracks WHERE path=? AND cue=0");
-    sc.later = prep(db, "UPDATE tracks SET composer=?2, tags_v=2 WHERE id=?1");
-    /* A file read again keeps its measured levelling while its sound is the same as far
-     * as can be told (the same length, rate, channels and codec) and its tags give no
-     * gains now: a retagged song (a title corrected on the computer), or one the schema
-     * 12 upgrade read again, was measured again, minutes of CPU an album. */
+    if (!rounds) {                                 /* (the scan's state and statements: once) */
+        sc.pending = meta_get(db, "scan_pending");
+        sc.new_from = db_int(db, "SELECT COALESCE(MAX(id), 0) + 1 FROM tracks", 0, 0);
+        sc.cs.seen = &sc.seen;
+        sc.pend = malloc(PEND_MAX * sizeof *sc.pend);
+        look = prep(db, "SELECT id, mtime, size, tags_v FROM tracks WHERE path=? AND cue=0");
+        sc.later = prep(db, "UPDATE tracks SET composer=?2, tags_v=2 WHERE id=?1");
+        /* A file read again keeps its measured levelling while its sound is the same as far
+         * as can be told (the same length, rate, channels and codec) and its tags give no
+         * gains now: a retagged song (a title corrected on the computer), or one the schema
+         * 12 upgrade read again, was measured again, minutes of CPU an album. */
 #define FILE_KEEP_RG "(tracks.rg_state=2 AND excluded.rg_state=0 AND tracks.duration_ms IS excluded.duration_ms" \
                      " AND tracks.rate IS excluded.rate AND tracks.channels IS excluded.channels" \
                      " AND tracks.codec IS excluded.codec)"
-    sc.up = prep(db,
-        "INSERT INTO tracks(" TRACK_COLS ", sort)"
-        " VALUES(" TRACK_VALS ",songkey(?4))"
-        " ON CONFLICT(path) DO UPDATE SET " TRACK_SET_TAGS ","
-        RG_KEEP_SET_SQL(FILE_KEEP_RG, "", "excluded.") ","
-        " composer=excluded.composer, tags_v=2, sort=excluded.sort, search=NULL");
-    cue_sheet_t *sheet = NULL;
-    int ok = look && sc.later && sc.up && sc.pend && cue_stmts_prep(db, &sc.cs) == 0;
-    sc.cs.retry = retry_unread;
-    if (ok && first) direct_open(&sc, &pv);        /* (each song's groups as it's added) */
+        sc.up = prep(db,
+            "INSERT INTO tracks(" TRACK_COLS ", sort)"
+            " VALUES(" TRACK_VALS ",songkey(?4))"
+            " ON CONFLICT(path) DO UPDATE SET " TRACK_SET_TAGS ","
+            RG_KEEP_SET_SQL(FILE_KEEP_RG, "", "excluded.") ","
+            " composer=excluded.composer, tags_v=2, sort=excluded.sort, search=NULL");
+        ok = look && sc.later && sc.up && sc.pend && cue_stmts_prep(db, &sc.cs) == 0;
+        sc.cs.retry = retry_unread;
+        if (ok && first) direct_open(&sc, &pv, first_resumed);   /* (each song's groups as it's added) */
+        sqlite3_update_hook(db, scan_wrote, &sc);
+    }
     sc.d_free = sc.direct == 1 && !cv.n;           /* (with sheets, files are looked for by name to the end) */
-    int n_listed = pv.n;
-    sqlite3_update_hook(db, scan_wrote, &sc);
+    n_listed = base + pv.n - nold;
     if (ok) cue_claim(&sc.cs, &pv, &cv, &sheet);
 
-    int changed = 0;   /* tracks added, changed or gone */
-    int extra = 0;     /* unchanged tracks that got a tag read later (a composer) */
     {   /* The file the player died reading, last time: not read again. It's
          * written down now, in a batch of its own: left to go with the next
          * songs', it was lost when the player died on the very next file (the
@@ -2531,9 +3232,10 @@ static int scan_once(library_t *lib, const char *root, lib_progress_cb cb, void 
          * the scan never got past them. And after one in a folder, the others
          * there get no second chance: an album of twelve is twelve starts,
          * not twenty-four. */
-        char died[2048];
-        int times = trying_left("tags", died, sizeof died);
-        int j = ok && times ? pv_find(&pv, died) : -1;
+        if (died_times < 0) died_times = trying_left("tags", died, sizeof died);
+        int times = died_times;
+        int j = ok && times ? pv_find(&pv, died) : -1;   /* (in a round of its own: struct listcut) */
+        if (j >= 0) died_times = 0;
         if (j >= 0) {                              /* (in the library as it is: it was read, and something else stopped the player) */
             sqlite3_bind_text(look, 1, died, -1, SQLITE_STATIC);
             if (sqlite3_step(look) == SQLITE_ROW && sqlite3_column_int64(look, 1) == pv.v[j].mtime &&
@@ -2549,13 +3251,18 @@ static int scan_once(library_t *lib, const char *root, lib_progress_cb cb, void 
             batch_end(&sc.b);
         }
     }
-    int trying = -1;
     for (int i = 0; ok && i < pv.n; i++) {
         if (lib->cancel) { ok = 0; break; }
         pent_t *f = &pv.v[i];
         const char *path = f->p;
         int n;
-        if (cb && (i % 25) == 0) cb(i + 1, pv.n, path, ctx);
+        /* (of all to read: those of the rounds before, and the ones left for after this one) */
+        if (cb && (i % 25) == 0) cb(base + (i > nold ? i - nold : 0) + 1, base + pv.n - nold + (lc ? lc->left : 0), path, ctx);
+        if (i < nold) {                        /* (done in a round before this one: see kept_before) */
+            uint64_t h = fnv64(SIG_SEED, path, strlen(path));
+            f->kept = nkept_before && bsearch(&h, kept_before, (size_t)nkept_before, sizeof h, cmp_u64);
+            continue;
+        }
         if (f->cue >= 0) {                     /* split by a .cue */
             const pent_t *e = &cv.v[f->cue];
             if (!e->cue && cue_unchanged(&sc.cs, f, 1, e->p)) continue;
@@ -2615,6 +3322,7 @@ static int scan_once(library_t *lib, const char *root, lib_progress_cb cb, void 
         tt = clock_fsec();
         library_trying("tags", &trying, path);
         int later = 0;
+        g_tags_reads++;
         int rr = f->skip ? -1 : rd_tags(path, &e->t, &later);
         if (rr == READER_DIED && !later) {         /* (the helper, not the player: the scan carries on) */
             f->skip = 1;
@@ -2648,9 +3356,55 @@ static int scan_once(library_t *lib, const char *root, lib_progress_cb cb, void 
         }
         changed++;
     }
-    library_trying_done("tags", &trying);
+    /* (between two rounds the note is cleared, the run still careful if it was) */
+    if (cut_round && ok && !lib->cancel) library_trying_pause("tags", &trying);
+    else library_trying_done("tags", &trying);
     if (sc.pend) scan_flush(&sc, &pv);         /* (stopped too: what's read is kept) */
     batch_end(&sc.b);
+    if (cut_round && ok && !lib->cancel && !sc.cs.db_failed) {   /* (the new sheets done with: noted) */
+        batch_write(&sc.b);
+        if (sc.b.open) cue_put_round(&sc.cs, &pv, &cv);
+        batch_end(&sc.b);
+    }
+    if (cut_round) {                           /* (this round's files that kept their row in `cues`) */
+        for (int i = nold; i < pv.n; i++) {
+            if (!pv.v[i].kept) continue;
+            uint64_t *nk = vec_room(kept_before, nkept_before, &ckept_before, 64, sizeof *nk);
+            if (!nk) { list_failed = 1; break; }   /* (none dropped as gone, then) */
+            kept_before = nk;
+            kept_before[nkept_before++] = fnv64(SIG_SEED, pv.v[i].p, strlen(pv.v[i].p));
+        }
+        qsort(kept_before, (size_t)nkept_before, sizeof *kept_before, cmp_u64);
+    }
+    if (cut_round && g_test_cancel_round == rounds + 1) lib->cancel = 1;   /* (tests: a stop as the round's songs are written) */
+    /* A round that isn't the last, stopped (here, or reading its songs: the
+     * loop looks only at its top) is the scan stopped: nothing of the last
+     * round's work. What's gone needs the whole listing: taken from the
+     * rounds so far, the songs after the cut, changed or split by a sheet,
+     * were dropped, and came back with new ids, without their plays. */
+    if (cut_round && (!ok || lib->cancel)) {
+        library_trying_done("tags", &trying);   /* (stopped after its pause: the run is over) */
+        ok = 0;
+    }
+    else if (cut_round) {                      /* a round: the folder listed again, from its cut on */
+        fprintf(stderr, "library: the listing held to %zu KB: round %d listed in %.1f s, read %d files, %d left after %.60s\n",
+                lc->budget / 1024, rounds + 1, t_walk - t_list, pv.n - nold, lc->left, lc->cut);
+        base += pv.n - nold;
+        rounds++;
+        lib->scan_rounds = rounds;
+        snprintf(lc->lo, sizeof lc->lo, "%s", lc->cut);
+        snprintf(round_lo, sizeof round_lo, "%s", lc->cut);
+        /* (while it lists again, the songs read so far of those known: not
+         * the listing's count, which would climb to the whole card again at
+         * each round) */
+        if (cb) cb(base, base + lc->left, lc->cut, ctx);
+        lists_free(&pv, &plv, &cv, &iv);
+        goto next_round;
+    }
+    free(lc);
+    lc = NULL;
+    free(kept_before);
+    kept_before = NULL;
     direct_close(&sc);
     /* compilations among the songs (with the flag, and without it), before any group is
      * made from them (the songs it changes noted as written, as the scan's own); grouped
@@ -2671,8 +3425,13 @@ static int scan_once(library_t *lib, const char *root, lib_progress_cb cb, void 
             if (fails) meta_set(db, "comp_fails", fails);
             if (fails >= 3) fprintf(stderr, "library: compilations without the flag couldn't be looked for (3 tries): given up\n");
             if ((n >= 0 || fails >= 3) && comp_once) meta_set(db, "comp_merged", 1);
+            /* (songs moved to a compilation's album: a first scan's groups as
+             * added no longer what the songs say, all made again below; a stop
+             * before that isn't carried on as one, first_resumes) */
+            if (n > 0) meta_set(db, "first_scan", 0);
         }
         batch_end(&sc.b);
+        if (n > 0 && g_test_stop_after_comp) lib->cancel = 1;
         if (n > 0) {
             fprintf(stderr, "library: %d songs of compilations: one album each\n", n);
             if (sc.direct == 1) sc.direct = -1;
@@ -2683,6 +3442,7 @@ static int scan_once(library_t *lib, const char *root, lib_progress_cb cb, void 
         int w = 0;
         for (int i = 0; i < pv.n; i++)
             if (pv.v[i].p) pv.v[w++] = pv.v[i];
+        held_sub(&pv, (size_t)(pv.n - w) * sizeof *pv.v);
         pv.n = w;
     }
     sqlite3_update_hook(db, NULL, NULL);
@@ -2701,7 +3461,7 @@ static int scan_once(library_t *lib, const char *root, lib_progress_cb cb, void 
     char **cgone = NULL;
     int ncgone = 0, ccap = 0, listed = 0;
     if (sc.cs.db_failed) fprintf(stderr, "library: a lookup failed during the scan: nothing dropped as gone this time\n");
-    if (!pv.failed && !cv.failed && !sc.seen.failed && !sc.cs.db_failed) {
+    if (!pv.failed && !cv.failed && !list_failed && !sc.seen.failed && !sc.cs.db_failed) {
         sqlite3_stmt *all = prep(db, "SELECT id FROM tracks");
         while (all && sqlite3_step(all) == SQLITE_ROW) {
             int64_t id = sqlite3_column_int64(all, 0);
@@ -2828,7 +3588,9 @@ static int scan_once(library_t *lib, const char *root, lib_progress_cb cb, void 
             if (had) {
                 char under[1024];              /* (the folder every song is under: as the songs' folders took it?) */
                 folders_root(db, under, sizeof under);
-                if (groups_counts(lib, NULL, strcmp(under, sc.d_root) ? 1 : 2)) {
+                /* (carried on: the folders the stopped scan made were under its
+                 * own first round's folder, which this one doesn't know: made again) */
+                if (groups_counts(lib, NULL, first_resumed || strcmp(under, sc.d_root) ? 1 : 2)) {
                     batch_undo(&sc.b);         /* (a pass that stopped: none of it kept; all made now, below) */
                     had = 0;
                 } else index_search(lib, 1);   /* (albums and artists: the songs' was set as they were added) */
@@ -2886,6 +3648,13 @@ static int scan_once(library_t *lib, const char *root, lib_progress_cb cb, void 
         grp_watch(db, cb, ctx);
         bulk_end(lib);
     }
+    /* (the groups in: a first scan's done with what it carries on; stopped
+     * now, at its playlists or covers, the next isn't carried on as one) */
+    if (groups_ok && !lib->cancel && meta_get(db, "first_scan")) {
+        batch_write(&sc.b);
+        if (sc.b.open) meta_set(db, "first_scan", 0);
+        batch_end(&sc.b);
+    }
     grp_unwatch(db);
     t_groups = clock_fsec();
     int pl_left = scan_playlists(lib, &plv, groups, &sc.b, pl_before);   /* (playlists left as they were: again next time) */
@@ -2900,11 +3669,13 @@ static int scan_once(library_t *lib, const char *root, lib_progress_cb cb, void 
     /* every scan: new albums, and any whose folder's images or tracks changed
      * (an image added or replaced doesn't change any track) */
     lib->art_later = 0;
-    if (!lib->cancel && !lib->defer_art) build_art(lib, &iv, &sc.b, cb, ctx);
+    if (!lib->cancel && !lib->defer_art) build_art(lib, &notes, &sc.b, cb, ctx);
+    imgnotes_reset(&notes);
     pv_free(&iv);
     t_art = clock_fsec();
+    /* (with rounds: walk, every round's listing; files, the rest up to the groups, every round's songs) */
     fprintf(stderr, "library: scan %.1f s, %d changes: %swalk %.1f, files %.1f (tags %.1f), groups %.1f, playlists %.1f, art %.1f\n",
-            t_art - t0, changed, fast ? "fast " : "", t_walk - t0, t_files - t_walk, t_tags, t_groups - t_files,
+            t_art - t0, changed, fast ? "fast " : "", t_lists, t_files - t0 - t_lists, t_tags, t_groups - t_files,
             t_pl - t_groups, t_art - t_pl);
     /* the listing this scan made the library match (none: files still to be read) */
     if (!lib->cancel) {
@@ -2962,6 +3733,8 @@ int library_scan_changes(const library_t *lib) { return lib->scan_changes; }
 
 int library_scan_quick(const library_t *lib) { return lib ? lib->quick : 0; }
 int library_scan_held(const library_t *lib) { return lib ? lib->scan_held : 0; }
+long library_scan_peak(const library_t *lib) { return lib ? lib->scan_peak : 0; }
+int library_scan_rounds(const library_t *lib) { return lib ? lib->scan_rounds : 0; }
 
 int library_scan_groups(const library_t *lib) { return lib ? lib->groups_how : 0; }
 

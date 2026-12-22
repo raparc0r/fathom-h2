@@ -32,6 +32,8 @@ struct library {
     int tiny_fd;            /* covers' previews, 6x6 (tiny.pack; -1: not open) */
     int quick;              /* the last scan's listing was the fast walk's */
     int scan_held;          /* files whose names the last scan held in memory (library_scan_held) */
+    long scan_peak;         /* the most its lists held, bytes (library_scan_peak) */
+    int scan_rounds;        /* the listings it read its songs in, past the first (library_scan_rounds) */
     int plays_trimmed;      /* the play log's year-old entries removed since it was opened (library_played) */
     int fw_bad;             /* ...and named a new file that isn't there: the scan stops, and walks the folder instead */
     int bulk;               /* a first scan in progress with the tracks' indexes set aside (bulk_begin) */
@@ -133,10 +135,12 @@ void track_keys(const char *artist, const char *aa, const char *album, tkeys_t *
 /* ---- library.c: a scan's lists and its writes ---- */
 /* Files found by the walk, with the date and size it saw (one lookup each:
  * on the card's FAT, looking a file up again by path costs as much as the
- * whole walk). */
+ * whole walk). The date and size come first: after the name's pointer they
+ * left 4 bytes of padding on the H2 (32-bit, 8-byte aligned), and an entry
+ * was 40 bytes, not 32 (a first scan holds one a file: 350 KB for 44,000). */
 typedef struct {
-    char *p;
     int64_t mtime, size;
+    char *p;
     int cue;   /* music: the .cue (its index in the sheets' list) splitting it, or -1;
                 * a .cue: 1 if it changed since the last scan */
     union {
@@ -144,16 +148,46 @@ typedef struct {
         uint32_t tid;  /* music, st == ST_SAME: its track */
     };
     unsigned char kept;   /* music: its row in `cues` stays; a playlist: its rows stay */
-    unsigned char put;    /* a .cue: its row in `cues` is written at the end */
+    unsigned char put;    /* a .cue: its row in `cues` is written at the end (2: a new one, maybe at a round's end) */
     unsigned char st;     /* against the library (against_library): ST_... */
     unsigned char skip;   /* music: the player died reading it last time (trying_left): not read */
 } pent_t;
 /* failed: a file or folder the walk couldn't note (no memory, a folder that
  * can't be listed): the list isn't the whole folder, so nothing is taken
- * for deleted */
+ * for deleted. bytes: what its entries and their names take (counted for
+ * the listing's size at its largest: library_scan_peak); cut: the scan's
+ * limit on it (struct listcut, library.c), or NULL; notes: the images'
+ * list keeps no names, only what the covers need of them (imgnotes_t). */
 struct known;
 struct pa_chunk;
-typedef struct { pent_t *v; int n, cap, failed; struct known *known; struct pa_chunk *names; } pathvec_t;
+struct listcut;
+struct imgnotes;
+typedef struct {
+    pent_t *v;
+    int n, cap, failed;
+    struct known *known;
+    struct pa_chunk *names;
+    size_t bytes;
+    struct listcut *cut;
+    struct imgnotes *notes;
+} pathvec_t;
+/* The images beside the music, as the covers need them: a number for each
+ * folder that has any (its images' names, sizes and dates: images_sig in
+ * library_covers.c, the same number it made from the names), 16 bytes, not
+ * each image's name (a scan holding 40,000 of them, 7 MB, with rips that
+ * keep their scans). Made as the listing goes: a folder's images come
+ * together (the walks list a folder's files before its folders). sum, count:
+ * the images' share of the listing's signature (listing_sig). */
+typedef struct { uint64_t dir, sig; } imgnote_t;
+typedef struct imgnotes {
+    imgnote_t *v;
+    int n, cap, failed;
+    uint64_t sum, count;
+    char dir[1024];                /* the folder whose images are coming in */
+    struct imgcur { char *name; int64_t size, mtime; } *cur;
+    int ncur, ccur;
+} imgnotes_t;
+uint64_t imgnotes_sig(const imgnotes_t *in, const char *dir);   /* (0: no images there) */
 int cmp_pent(const void *a, const void *b);            /* (by path) */
 int pv_find(const pathvec_t *pv, const char *p);       /* (where p is in a sorted list, or -1) */
 
@@ -179,7 +213,7 @@ void art_open(library_t *lib);                         /* (the covers' store ope
 void art_del(library_t *lib, int64_t album_id);        /* (an album's covers gone) */
 int art_get(library_t *lib, int64_t album_id, int size, uint16_t *px);
 void art_migrate(library_t *lib);                      /* (covers from before the store moved into it) */
-void build_art(library_t *lib, const pathvec_t *iv, batch_t *b, lib_progress_cb cb, void *ctx);
+void build_art(library_t *lib, const imgnotes_t *im, batch_t *b, lib_progress_cb cb, void *ctx);
 unsigned char *art_from_file(const char *file, int *w, int *h);
 unsigned char *art_from_track(const char *track, int *w, int *h);
 extern _Thread_local int g_art_later;                  /* (a cover not made, and not for what the picture is) */
@@ -237,6 +271,9 @@ typedef struct {
     int64_t out_album, out_artist; /* the last track's album and artist */
 } grp_t;
 int grp_open(grp_t *g, sqlite3 *db);
+/* A pass carried on (a first scan stopped, grouping its songs as added):
+ * what the tracks in the table told it, from the albums and artists they made */
+int grp_resume(grp_t *g, sqlite3 *db);
 void grp_track(grp_t *g, sqlite3_stmt *q);
 void grp_close(grp_t *g);
 void grp_watch(sqlite3 *db, lib_progress_cb cb, void *ctx);

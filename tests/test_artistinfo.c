@@ -293,6 +293,16 @@ static void test_parse(void)
     CHECK(ai_parse_credit(pd, strlen(pd), credit, sizeof credit, lic, sizeof lic) == 0);   /* (a licence alone will do) */
     CHECK_STR(credit, "");
     CHECK_STR(lic, "Public domain");
+    /* Commons' "Unknown author" template: the name again, hidden (it read "Unknown authorUnknown author") */
+    const char *hid = "{\"query\":{\"pages\":[{\"imageinfo\":[{\"extmetadata\":{\"Artist\":{\"value\":"
+                      "\"Unknown author<span style=\\\"display: none;\\\">Unknown author</span>\"},"
+                      "\"LicenseShortName\":{\"value\":\"Public domain\"}}}]}]}}";
+    CHECK(ai_parse_credit(hid, strlen(hid), credit, sizeof credit, lic, sizeof lic) == 0);
+    CHECK_STR(credit, "Unknown author");
+    const char *nest = "{\"query\":{\"pages\":[{\"imageinfo\":[{\"extmetadata\":{\"Artist\":{\"value\":"
+                       "\"<a href=\\\"x\\\">Ana</a> <DIV STYLE='DISPLAY:NONE'>a<br>b<span>c</span>d</DIV>Lu<img src=x/>z\"}}}]}]}}";
+    CHECK(ai_parse_credit(nest, strlen(nest), credit, sizeof credit, lic, sizeof lic) == 0);
+    CHECK_STR(credit, "Ana Luz");               /* (what it holds hidden, nested and all; then the rest) */
     free(j);
 }
 

@@ -136,6 +136,10 @@ void library_set_trying_dir(const char *dir);
 void library_set_trying_keep(const char *dir);
 void library_trying(const char *what, int *fd, const char *text);
 void library_trying_done(const char *what, int *fd);
+/* A pause in a run (a scan between two rounds of songs, its listing next):
+ * no item is noted and the run's mark on the card goes (a stop now isn't an
+ * item's), but a careful run (library_set_trying_keep) stays careful */
+void library_trying_pause(const char *what, int *fd);
 int  library_trying_left(const char *what, char *out, size_t cap);
 /* The helper that reads files for a scan (library/reader.h: set with
  * reader_set_helper): the one request it serves, for the program that is the
@@ -172,8 +176,33 @@ int library_scan_quick(const library_t *lib);
  * first scan, only the new and changed ones afterwards (the rest are ticked
  * off against a table of the library's files as the folder is listed). */
 int library_scan_held(const library_t *lib);
+/* The most the last scan's lists of files held at once, in bytes: the
+ * entries, their names, and the table of the library's files they are ticked
+ * off against (counted as they're made, the same way on the Mac as on the H2:
+ * tools/fathom-scan prints it). Its largest moment is the end of the listing. */
+long library_scan_peak(const library_t *lib);
+/* The rounds the last scan read its songs in, past the first: its listing was
+ * held to a size (library.c, struct listcut). 0: all at once. */
+int library_scan_rounds(const library_t *lib);
+/* (tests) the scan stopped (library_cancel) just as round `round` ends, its
+ * songs written; 0: never */
+void library_test_cancel_round(int round);
+/* (tests) the files whose tags the last scan read */
+int library_test_tags_reads(void);
+/* (tests) round `round`'s listing fails to note the files whose path has
+ * `part` (as if out of memory: the listing marked failed); NULL: none */
+void library_test_push_fail(const char *part, int round);
+/* (tests) a scan stopped just after it merged compilations (comp_merge) */
+void library_test_stop_after_comp(int on);
 /* (tests) 0: every file held by name, as scans did before */
 void library_test_known(int on);
+/* (tests) what a listing may hold, in kB, before the scan reads its songs in
+ * rounds (library.c, struct listcut); 0: what the system has (the memory
+ * available less 3 MB, 256 to 4096 kB: list_budget) */
+void library_test_list_budget(long kb);
+/* (tests) what the system has available, in kB, as the listing looks at it
+ * (/proc/meminfo's MemAvailable: mem_available_kb); NULL: that */
+void library_test_mem_available(long (*fn)(void));
 /* How the last scan rebuilt albums, artists and folders: 0 not at all
  * (nothing changed), 1 only where songs changed, 2 all of them. */
 int library_scan_groups(const library_t *lib);

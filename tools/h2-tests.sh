@@ -59,6 +59,10 @@ docker/run.sh sh -c '
     # than the H2 has (the decoder it tests keeps to the H2s limits, as the
     # Mac run checks)
     all=$(echo $all | tr " " "\n" | grep -vx test_art)
+    # test_exfat_boot and test_exfatboot hold whole exFAT card images (about
+    # 12 MB) to test the bootloaders code: beside the player, the kernel kills
+    # them for memory (2026-12-19); they are tests for the Mac
+    all=$(echo $all | tr " " "\n" | grep -vx -e test_exfat_boot -e test_exfatboot)
     # (short: without the long ones)
     for s in $2; do all=$(echo $all | tr " " "\n" | grep -vx $s); done
     tests=${1:-$all}

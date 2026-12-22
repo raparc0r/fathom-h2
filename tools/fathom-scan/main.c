@@ -43,6 +43,11 @@ int main(int argc, char **argv)
     }
     setenv("SQLITE_TMPDIR", slash ? dir : ".", 0);
 
+    /* FATHOM_LIST_KB: what the listing may hold before the songs are read in
+     * rounds (the player: half the memory available, 512 KB to 4 MB; here,
+     * with no /proc/meminfo, 4 MB); a large one, all at once */
+    const char *list_kb = getenv("FATHOM_LIST_KB");
+    if (list_kb) library_test_list_budget(atol(list_kb));
     library_t *lib = library_open(db, art);
     if (!lib) return 1;
     clock_t t0 = clock();
@@ -55,6 +60,10 @@ int main(int argc, char **argv)
     library_list(lib, LIB_ARTISTS, 0, &artists);
     library_list(lib, LIB_SONGS, 0, &songs);
     printf("%d tracks, %d albums, %d artists (CPU %.1f s)\n", n, albums.n, artists.n, secs);
+    /* (what the scan's lists of files held at their largest: the memory a
+     * big first scan needs on top of the player's own) */
+    printf("the listing held at most %ld KB (%d names held), %d rounds after the first\n", library_scan_peak(lib) / 1024,
+           library_scan_held(lib), library_scan_rounds(lib));
 
     int with_art = 0;
     static uint16_t px[LIB_ART_LARGE * LIB_ART_LARGE];

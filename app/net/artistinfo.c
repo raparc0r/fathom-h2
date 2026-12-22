@@ -787,7 +787,32 @@ int ai_parse_wiki(const char *json, size_t len, char *text, size_t tcap, char *i
     return 0;
 }
 
-/* HTML as plain text into out: tags dropped, the few entities a name has
+/* (an opening tag that hides what it holds: style="display: none", as
+ * Commons' "Unknown author<span style=\"display: none;\">Unknown author</span>") */
+static int tag_hides(const char *t, size_t n)
+{
+    char sq[200];
+    size_t o = 0;
+    for (size_t i = 0; i < n && o + 1 < sizeof sq; i++)
+        if (t[i] != ' ' && t[i] != '\t') sq[o++] = (char)tolower((unsigned char)t[i]);
+    sq[o] = '\0';
+    return strstr(sq, "display:none") != NULL;
+}
+
+/* (a tag that holds nothing: <br>, <img ...>, <x/>) */
+static int tag_empty(const char *t, size_t n)
+{
+    static const char *const v[] = {"br", "img", "hr", "wbr", "meta", "link", "input"};
+    if (n && t[n - 1] == '/') return 1;
+    size_t w = 0;
+    while (w < n && isalnum((unsigned char)t[w])) w++;
+    for (size_t i = 0; i < sizeof v / sizeof *v; i++)
+        if (w == strlen(v[i]) && !strncasecmp(t, v[i], w)) return 1;
+    return 0;
+}
+
+/* HTML as plain text into out: tags dropped, and what a hidden element
+ * (display: none) holds with them; the few entities a name has
  * (&amp; &quot; &#39; &lt; &gt; &nbsp;) as their characters, spaces single */
 static void strip_html(const char *in, char *out, size_t cap)
 {
@@ -795,11 +820,23 @@ static void strip_html(const char *in, char *out, size_t cap)
         {"&amp;", "&"}, {"&quot;", "\""}, {"&#39;", "'"}, {"&#039;", "'"}, {"&lt;", "<"}, {"&gt;", ">"}, {"&nbsp;", " "},
     };
     size_t o = 0;
-    int tag = 0;
+    int hidden = 0;                               /* (how deep inside a hidden element) */
     if (!cap) return;
     for (const char *p = in; *p && o + 1 < cap;) {
-        if (*p == '<') { tag = 1; p++; continue; }
-        if (tag) { if (*p == '>') tag = 0; p++; continue; }
+        if (*p == '<') {
+            const char *t = p + 1, *e = strchr(t, '>');
+            if (!e) break;                        /* (a tag never closed: nothing after it is text) */
+            size_t n = (size_t)(e - t);
+            if (*t == '/') {
+                if (hidden) hidden--;
+            } else if (*t != '!' && !tag_empty(t, n)) {
+                if (hidden) hidden++;
+                else if (tag_hides(t, n)) hidden = 1;
+            }
+            p = e + 1;
+            continue;
+        }
+        if (hidden) { p++; continue; }
         char c = *p;
         size_t step = 1;
         if (c == '&')

@@ -573,34 +573,13 @@ static int make_art(library_t *lib, sqlite3_stmt *others, int64_t album_id, cons
 
 /* What an album's cover comes from (or could), as one number: the images in
  * its folder (and a disc's album folder) by name, size and date, as the walk
- * saw them, and its tracks (how many, their times, how many have a picture).
- * The same next scan: nothing to look at again. */
-static uint64_t images_sig(const pathvec_t *iv, const char *dir)
-{
-    uint64_t sig = 0;
-    size_t dl = strlen(dir);
-    int lo = 0, hi = iv->n;                    /* the first path at or after "dir/" (iv is sorted) */
-    while (lo < hi) {
-        int m = (lo + hi) / 2;
-        int c = strncmp(iv->v[m].p, dir, dl);
-        if (c < 0 || (c == 0 && iv->v[m].p[dl] < '/')) lo = m + 1;
-        else hi = m;
-    }
-    for (int i = lo; i < iv->n && !strncmp(iv->v[i].p, dir, dl) && iv->v[i].p[dl] == '/'; i++) {
-        const char *name = iv->v[i].p + dl + 1;
-        if (strchr(name, '/')) continue;       /* (in a folder below) */
-        sig = fnv64(sig ^ FNV64_START, name, strlen(name));
-        sig = fnv64(sig, &iv->v[i].size, sizeof iv->v[i].size);
-        sig = fnv64(sig, &iv->v[i].mtime, sizeof iv->v[i].mtime);
-    }
-    return sig;
-}
-
-static int64_t art_sig(const pathvec_t *iv, sqlite3_stmt *tracks, int64_t album_id, const char *dir)
+ * saw them (imgnotes_sig), and its tracks (how many, their times, how many
+ * have a picture). The same next scan: nothing to look at again. */
+static int64_t art_sig(const imgnotes_t *im, sqlite3_stmt *tracks, int64_t album_id, const char *dir)
 {
     char up[2048];
-    uint64_t sig = images_sig(iv, dir);
-    if (disc_folder(dir) && parent_dir(dir, up, sizeof up) == 0) sig = fnv64(sig, "^", 1) ^ images_sig(iv, up);
+    uint64_t sig = imgnotes_sig(im, dir);
+    if (disc_folder(dir) && parent_dir(dir, up, sizeof up) == 0) sig = fnv64(sig, "^", 1) ^ imgnotes_sig(im, up);
     sqlite3_reset(tracks);
     sqlite3_bind_int64(tracks, 1, album_id);
     if (sqlite3_step(tracks) == SQLITE_ROW) {
@@ -633,7 +612,7 @@ static void art_mark(sqlite3_stmt *u, int state, int64_t sig, int64_t id)
 /* (an album's other songs with a picture, up to four: ?1 the album, ?2 its first song's path) */
 #define ART_OTHERS_SQL "SELECT path FROM tracks WHERE album_id=? AND has_pic=1 AND path<>? ORDER BY disc, track LIMIT 4"
 
-void build_art(library_t *lib, const pathvec_t *iv, batch_t *b, lib_progress_cb cb, void *ctx)
+void build_art(library_t *lib, const imgnotes_t *im, batch_t *b, lib_progress_cb cb, void *ctx)
 {
     sqlite3_stmt *q = prep(lib->db,
         "SELECT al.id, al.dir, t.path, al.art, al.art_sig, al.key FROM albums al LEFT JOIN tracks t ON t.id=al.first_track"
@@ -681,7 +660,7 @@ void build_art(library_t *lib, const pathvec_t *iv, batch_t *b, lib_progress_cb 
             int64_t id = page[k].id, was = page[k].was;
             int art = page[k].art;
             const char *dir = page[k].dir ? page[k].dir : "";
-            int64_t sig = art_sig(iv, tracks, id, dir);
+            int64_t sig = art_sig(im, tracks, id, dir);
             if (art != 0 && sig == was) continue;   /* nothing new to look at */
             int r = 0;
             if (!(art == 1 && was == 0)) {          /* (found before signatures: kept, its signature noted) */

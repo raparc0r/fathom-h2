@@ -548,6 +548,46 @@ int grp_open(grp_t *g, sqlite3 *db)
     return 0;
 }
 
+static int grp_mark(grp_t *g, int64_t artist, unsigned char bit);
+#define GRP_AA 1      /* seen as an album artist (its first spelling there wins) */
+#define GRP_NAMED 2   /* has a name from this pass */
+
+int grp_resume(grp_t *g, sqlite3 *db)
+{
+    /* every artist there was named by the pass; an album's artist was seen as
+     * one; an album's year is the one the pass wrote (0: none yet) */
+    sqlite3_stmt *a = prep(db, "SELECT id FROM artists WHERE name IS NOT NULL");
+    sqlite3_stmt *b = prep(db, "SELECT id, artist_id, COALESCE(year, 0) FROM albums");
+    int rc = a && b ? 0 : -1;
+    /* (a mark not made, short of memory: that artist named again, unlike the
+     * pass: not carried on) */
+#define GRP_MARKED(id) ((id) <= 0 || (size_t)(id) < g->aa_cap)
+    while (!rc && sqlite3_step(a) == SQLITE_ROW) {
+        int64_t id = sqlite3_column_int64(a, 0);
+        grp_mark(g, id, GRP_NAMED);
+        if (!GRP_MARKED(id)) rc = -1;
+    }
+    while (!rc && sqlite3_step(b) == SQLITE_ROW) {
+        int64_t id = sqlite3_column_int64(b, 0), artist = sqlite3_column_int64(b, 1);
+        grp_mark(g, artist, GRP_AA);
+        if (!GRP_MARKED(artist)) { rc = -1; break; }
+        if (id <= 0) continue;
+        if ((size_t)id >= g->alb_cap) {
+            size_t cap = (size_t)id * 2 + 64;
+            int *grown = realloc(g->alb_year, cap * sizeof *grown);
+            if (!grown) { rc = -1; break; }
+            for (size_t i = g->alb_cap; i < cap; i++) grown[i] = -1;
+            g->alb_year = grown;
+            g->alb_cap = cap;
+        }
+        g->alb_year[id] = sqlite3_column_int(b, 2);
+    }
+    sqlite3_finalize(a);
+    sqlite3_finalize(b);
+    return rc;
+#undef GRP_MARKED
+}
+
 /* upsert_key, the last one asked in `slot` remembered */
 static int64_t grp_key(grp_t *g, int slot, upsert_t *u, const char *key)
 {
@@ -576,8 +616,6 @@ static int grp_mark(grp_t *g, int64_t artist, unsigned char bit)
     g->aa_named[artist] |= bit;
     return was;
 }
-#define GRP_AA 1      /* seen as an album artist (its first spelling there wins) */
-#define GRP_NAMED 2   /* has a name from this pass */
 
 /* An artist's row given its name and key (un: g->ur, which keeps a name it has,
  * or g->ura, which takes this one); it sorts by its key with accents off (sort_key) */
