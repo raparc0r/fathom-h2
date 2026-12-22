@@ -87,6 +87,7 @@
 #define RETRY_MAX_MS  120000
 
 static int g_cfg1 = -1, g_cfg0 = -1;
+static int g_sink_only;         /* no CFG0 (hw2): the port stays a sink */
 static char g_vbus_state[300];   /* /sys/class/regulator/regulator.N/state of "usb-vbus" */
 static volatile sig_atomic_t g_quit;
 
@@ -396,14 +397,24 @@ int main(void)
     /* Start as the bootloader leaves the chip: sink. */
     g_cfg1 = gpio_line_request("GPIOB", 30, 0, "tcs1421-cfg1");
     g_cfg0 = gpio_line_request("GPIOD", 5, 0, "tcs1421-cfg0");
-    if (g_cfg1 < 0 || g_cfg0 < 0) {
+    if (g_cfg1 < 0) {
         /* (the card is still looked after: that's not the pins' business) */
         syslog(LOG_ERR, "CFG pins: %m: the port's role is left as it is");
         while (!g_quit) sleep_ms(60000);
         return 1;
     }
+    if (g_cfg0 < 0) {
+        /* hw2 (stock V1.4-V1.6): PD5 is the Back key; the TCS1421 has only
+         * CFG1 there, so the port is a sink. Keep watching the card. */
+        g_sink_only = 1;
+        say("%s", "no TCS1421 CFG0 (hw2): sink only");
+    }
     find_vbus_regulator();
     if (!g_vbus_state[0]) say("%s", "no usb-vbus regulator: host detection off");
+    if (g_sink_only) {
+        while (!g_quit) sleep_ms(60000);
+        return 0;
+    }
 
     int drp = 0, no_vbus_ms = 0, host_ms = 0;
     int wait_ms = NO_VBUS_MS;        /* how long without VBUS before DRP */

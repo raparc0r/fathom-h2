@@ -1,0 +1,50 @@
+From: Fathom <fathom@localhost>
+Subject: [PATCH] drm/tiny: x1000-slcd: invert colours only when the board needs it
+
+Patch 0034 sends "invert on" whenever the panel was told by its ID, for
+the ILI9342C on a Surfans F20 v3.6 (an AXP2101 board). The original
+ILI9342C on an AXP192 board (H2 hw2) is set up without inversion, so
+that would turn its screen negative. Make it a device-tree property,
+"ingenic,invert-panel"; hw4 sets it, hw2 doesn't.
+
+Signed-off-by: Fathom
+---
+diff -Naur a/arch/mips/boot/dts/ingenic/hifiwalker-h2.dts b/arch/mips/boot/dts/ingenic/hifiwalker-h2.dts
+--- a/arch/mips/boot/dts/ingenic/hifiwalker-h2.dts	2026-12-09 22:45:10.267585376 -0500
++++ b/arch/mips/boot/dts/ingenic/hifiwalker-h2.dts	2026-12-09 22:45:46.745089396 -0500
+@@ -168,6 +168,7 @@
+ 		rd-gpios = <&gpb 16 GPIO_ACTIVE_LOW>;
+ 		backlight = <&backlight>;
+ 		ingenic,panel = "gc9308";
++		ingenic,invert-panel;	/* an ILI9342C on a v3.6 F20 needs its colours inverted */
+ 		status = "okay";
+ 	};
+ 
+diff -Naur a/drivers/gpu/drm/tiny/x1000-slcd.c b/drivers/gpu/drm/tiny/x1000-slcd.c
+--- a/drivers/gpu/drm/tiny/x1000-slcd.c	2026-12-09 22:45:10.261830601 -0500
++++ b/drivers/gpu/drm/tiny/x1000-slcd.c	2026-12-09 22:45:46.744854982 -0500
+@@ -153,6 +153,7 @@
+ 	void __iomem *gpio;		/* ports A and B (the panel read) */
+ 	enum x1000_slcd_panel panel;
+ 	bool panel_read;		/* told by its ID (x1000_slcd_identify) */
++	bool invert_panel;		/* "ingenic,invert-panel": its colours are inverted */
+ 	/*
+ 	 * The panel is set up and awake (by the bootloader, which leaves the
+ 	 * boot logo on it, or by an earlier enable): an enable keeps it as it
+@@ -812,7 +813,7 @@
+ 	 * panel nor, for the ILI9342C, sets its inversion). Only for a panel
+ 	 * told by its ID: on a guess, a wrong one would invert.
+ 	 */
+-	if (s->panel_read)
++	if (s->panel_read && s->invert_panel)
+ 		slcd_cmd(&s->dbidev.dbi, MIPI_DCS_ENTER_INVERT_MODE);
+ 	x1000_slcd_window(&s->dbidev.dbi, fb->width, fb->height);
+ 	s->front = 0;
+@@ -1061,6 +1062,7 @@
+ 	s->panel = PANEL_GC9308;
+ 	if (!device_property_read_string(dev, "ingenic,panel", &panel) && !strcmp(panel, "ili9342c"))
+ 		s->panel = PANEL_ILI9342C;
++	s->invert_panel = device_property_read_bool(dev, "ingenic,invert-panel");
+ 
+ 	/* mipi_dbi convention: logical 1 = running, 0 = held in reset */
+ 	dbidev->dbi.reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
